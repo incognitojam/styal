@@ -11,6 +11,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
+import { routineSpan } from "@t3tools/shared/observability";
 
 const secretStoreErrorContext = {
   resource: Schema.String,
@@ -184,7 +185,7 @@ export const make = Effect.gen(function* () {
               }),
             ),
       ),
-      Effect.withSpan("ServerSecretStore.get"),
+      Effect.withSpan("ServerSecretStore.get", { attributes: routineSpan }),
     );
 
   const set: ServerSecretStore["Service"]["set"] = (name, value) => {
