@@ -44,10 +44,12 @@ import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../../../vcs/VcsProcess.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
+import { liveThreadShell } from "../../McpToolAccess.testkit.ts";
 import * as ProjectHandlers from "./handlers.ts";
 import { ProjectToolkit } from "./tools.ts";
 
 const clientLaunchHarness = (input: {
+  readonly thread?: McpInvocationContext.McpThreadCaller | undefined;
   readonly runtimeModeCeiling: RuntimeMode;
   readonly defaultRuntimeMode?: RuntimeMode;
   readonly fallbackModel?: ModelSelection;
@@ -104,19 +106,28 @@ const clientLaunchHarness = (input: {
     Layer.succeed(McpInvocationContext.McpInvocationContext, {
       environmentId: EnvironmentId.make("environment"),
       requestNamespace: "client:session-1",
-      thread: undefined,
-      client: {
-        sessionId: "session-1",
-        label: "Claude Code",
-        access: input.runtimeModeCeiling,
-        hostedAppUrl: input.hostedAppUrl,
-      },
+      thread: input.thread,
+      client:
+        input.thread === undefined
+          ? {
+              sessionId: "session-1",
+              label: "Claude Code",
+              access: input.runtimeModeCeiling,
+              hostedAppUrl: input.hostedAppUrl,
+            }
+          : undefined,
       issuedAt: 0,
       capabilities: new Set(["orchestration" as const]),
     }),
     Layer.mock(ThreadManagement.ThreadManagementService)({
       // A thread exists once a launch started it.
       getThreadShell: (threadId) => {
+        if (threadId === input.thread?.threadId)
+          return Effect.succeed({
+            ...liveThreadShell(threadId),
+            projectId,
+            providerInstanceId: input.thread.providerInstanceId,
+          });
         const launch = input.launched.find((candidate) => candidate.threadId === threadId);
         return Effect.succeed(
           launch === undefined
@@ -420,7 +431,7 @@ it.effect("a launch with a model its provider does not advertise creates no thre
   }),
 );
 
-it.effect("a model-only launch resolves the only provider enabled for the project", () =>
+it.effect("a model-only launch uses the sole match or the calling session", () =>
   Effect.gen(function* () {
     const makeProvider = (input: {
       readonly instanceId: string;
@@ -460,6 +471,7 @@ it.effect("a model-only launch resolves the only provider enabled for the projec
         Record<string, { readonly driver: ProviderDriverKind; readonly enabled?: boolean }>
       >;
       readonly projectProviderInstances?: Readonly<Record<string, { readonly enabled: boolean }>>;
+      readonly thread?: McpInvocationContext.McpThreadCaller;
       readonly rawModelSelection: {
         readonly model: string;
         readonly options?: Readonly<Record<string, string>>;
@@ -471,6 +483,7 @@ it.effect("a model-only launch resolves the only provider enabled for the projec
         runtimeModeCeiling: "auto",
         launched,
         providers: input.providers,
+        thread: input.thread,
         ...(input.providerInstances === undefined
           ? {}
           : { providerInstances: input.providerInstances }),
@@ -533,6 +546,20 @@ it.effect("a model-only launch resolves the only provider enabled for the projec
       },
     });
     expect(unique.launched).toHaveLength(1);
+
+    const tied = yield* launchRaw({
+      providers: [
+        makeProvider({ instanceId: "codex", driver: "codex", models: [claudeModel] }),
+        makeProvider({ instanceId: "claudeAgent", driver: "claudeAgent", models: [claudeModel] }),
+      ],
+      thread: {
+        threadId: ThreadId.make("thread:caller"),
+        providerSessionId: "session:caller",
+        providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      },
+      rawModelSelection: { model: "opus" },
+    });
+    expect(tied.launched[0]?.modelSelection.instanceId).toBe("claudeAgent");
   }),
 );
 
