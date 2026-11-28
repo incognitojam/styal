@@ -283,6 +283,14 @@
         "base": "8bd7f466ccdb3f53e46aed9ec084c015f45811d6",
         "head": "92844182b04b3e4bf629633223aec29a8cd37bd5"
       }
+    },
+    {
+      "pr": 43896,
+      "reason": "Provisionally imported the reset guard to reduce checkpoint index writes for fork #1774, retaining the fork’s streaming copy and sparse-config lookup. Compare the final upstream change with this snapshot and reconcile before clearing the marker. If closed unmerged, review whether to retain or remove the guard.",
+      "snapshot": {
+        "base": "b4d3a6b27099085e42241f45354e1fff64a778b3",
+        "head": "89c5e1d017465d7c666b3898c6dac3f07a8176ed"
+      }
     }
   ]
 }
