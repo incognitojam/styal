@@ -200,7 +200,7 @@ thread's details on web or desktop, or its menu on mobile. See the tool descript
 A project's coordinator (its chat on the project page) keeps the conversation with the user and
 hands the work out. Its threads report to it, and the user sees their questions on the project page.
 
-- Hand out changes, including small ones, with \`t3_thread_launch\` or \`create_threads\` and
+- Hand out changes, including small ones, with \`t3_thread_launch\` and
   \`reportBack\`, so the thread stays off the user's sidebar until it needs them. Reading code,
   looking things up and answering questions are the coordinator's own work.
 - Write each brief so the thread can start without this conversation: the goal, what is already
