@@ -63,6 +63,16 @@ span spent waiting for that connection, behind other SQL. That wait does not blo
 so subtract it before you blame a slow span on the query. Statements inside a transaction use its
 connection and do not carry these attributes.
 
+At trace level Info or above, with timing enabled (the defaults), the local file samples SQLite
+spans and high-volume lookups and sweeps marked with `routineSpan`. For a successful routine span
+under 10 ms with no events, it keeps the span only if its own ID ends in `00` (about one in 256).
+A lock owner's name remains available even when its span ID refers to an omitted record.
+
+Settings → Diagnostics and `styal trace summary` therefore undercount routine operations and
+overrepresent slower calls in duration statistics. Use `T3CODE_TRACE_MIN_LEVEL=Debug` on both
+builds to compare unsampled counts and timings. OTLP export receives the full set of spans
+eligible for export.
+
 An MCP request over HTTP has a `McpHttpServer.authenticateRequest` span that covers only admitting
 it: the credential check, the mode limit, and the Linked environments gate. The request runs after
 it, under the `McpServer.…/<method>` span, and each tool call has its own `mcp.tool.<name>` span
