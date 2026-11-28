@@ -310,8 +310,9 @@ Agents in other threads can send to the project's current chat with `t3_thread_s
 or report to the user in the current thread.
 
 With every session, the coordinator gets instructions to hand changes to other threads instead of
-making them itself, unless you ask it to. Claude, Codex, Cursor, Grok and OpenCode receive them, as
-they do the project's Additional instructions. Threads started in
+making them itself, unless you ask it to. It asks how you want work delivered if you have not
+already said so, including in the project's Additional instructions. Claude, Codex, Cursor, Grok
+and OpenCode receive them, as they do the project's Additional instructions. Threads started in
 the project on the same machine report to it, including threads you start: it hears when one fails,
 stays stuck on an approval or question, or finishes its first turn with nothing else pending. A
 thread the coordinator launched with reports on reports once, and threads you keep talking to stay
