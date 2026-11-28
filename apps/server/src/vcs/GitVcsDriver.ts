@@ -998,6 +998,38 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       const { gitCommonDir, indexPath, prefix, headExists } = yield* resolveCaptureRepository(
         input.cwd,
       );
+      const ignoredWorkspaceError = () =>
+        new VcsUnsupportedOperationError({
+          operation,
+          kind: "git",
+          detail: "The workspace directory is ignored by its Git repository.",
+        });
+      // The working-tree root is never ignored. Probe a subdirectory without the trailing slash
+      // Git adds to ".", which a blank or whitespace-only ignore line matches as an empty pattern.
+      const workspaceIgnored =
+        prefix !== "" &&
+        (yield* filterIgnoredPaths(input.cwd, [`../${prefix.slice(0, -1).split("/").at(-1)}`]))
+          .length === 0;
+      if (workspaceIgnored) {
+        // Include paths staged for deletion as well as force-added paths in the real index.
+        const paths = yield* execute({
+          operation,
+          cwd: input.cwd,
+          args: [
+            ...indexConfig,
+            "ls-files",
+            ...(headExists ? ["--with-tree=HEAD"] : []),
+            "-z",
+            "--",
+            ".",
+          ],
+          maxOutputBytes: 1,
+          outputMode: "truncate",
+        }).pipe(Effect.option);
+        if (Option.isSome(paths) && !paths.value.stdoutTruncated && paths.value.stdout === "") {
+          return yield* ignoredWorkspaceError();
+        }
+      }
       const indexId = yield* random.uuidV4();
       const tempIndexPath = path.join(gitCommonDir, `styal-checkpoint-index-${indexId}`);
       const hostEnv = yield* HostProcess.Environment;
@@ -1252,12 +1284,6 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           }
         }
 
-        // The working-tree root is never ignored. Probe a subdirectory without the trailing slash
-        // Git adds to ".", which a blank or whitespace-only ignore line matches as an empty pattern.
-        const workspaceIgnored =
-          prefix !== "" &&
-          (yield* filterIgnoredPaths(input.cwd, [`../${prefix.slice(0, -1).split("/").at(-1)}`]))
-            .length === 0;
         if (workspaceIgnored) {
           // HEAD omits staged-only paths. Seed just this workspace's additions, keeping
           // unrelated staged changes and the scratch index's sparse flags untouched.
@@ -1307,11 +1333,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             outputMode: "truncate",
           });
           if (tracked.stdout.length === 0) {
-            return yield* new VcsUnsupportedOperationError({
-              operation,
-              kind: "git",
-              detail: "The workspace directory is ignored by its Git repository.",
-            });
+            return yield* ignoredWorkspaceError();
           }
         }
 
