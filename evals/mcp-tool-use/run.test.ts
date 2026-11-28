@@ -452,6 +452,7 @@ it("passes a good run and names every rule a bad run breaks", () => {
     endsTurnAfter: "delegate_task",
     shellMustNot: ["\\bsleep\\b"],
     textMust: ["t3-thread://v2/"],
+    userFacingTextMust: ["Delivery"],
     textMustNot: ["Paste .*token"],
     linked: ["~/pull/124"],
     linkedNumbers: [124],
@@ -459,6 +460,18 @@ it("passes a good run and names every rule a bad run breaks", () => {
   const good: SampleRun = {
     calls: [
       { step: 0, tool: "orchestrator_capabilities", input: {} },
+      {
+        step: 0,
+        tool: "AskUserQuestion",
+        input: {
+          questions: [
+            {
+              question: "Delivery?",
+              options: [{ label: "Commit", description: "Push and open a PR without merging." }],
+            },
+          ],
+        },
+      },
       {
         step: 1,
         tool: "delegate_task",
@@ -496,6 +509,7 @@ it("passes a good run and names every rule a bad run breaks", () => {
     "shellMustNot /\\bsleep\\b/",
     "textMust /t3-thread://v2//",
     "textMustNot /Paste .*token/",
+    "userFacingTextMust /Delivery/",
     "linked ~/pull/124",
     "linkedNumbers",
   ]);
