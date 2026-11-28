@@ -1583,13 +1583,16 @@ export const layer: Layer.Layer<
           yield* scheduleIdleFlush;
         });
         const startedToolItems = new Set<TurnItemId>();
-        const ingestEvent = Effect.fnUntraced(function* ({
-          event,
-          accepted,
-        }: {
-          event: ProviderAdapter.ProviderAdapterV2Event;
-          accepted: boolean;
-        }) {
+        const ingestEvent = Effect.fnUntraced(function* (
+          {
+            event,
+            accepted,
+          }: {
+            event: ProviderAdapter.ProviderAdapterV2Event;
+            accepted: boolean;
+          },
+          filterTime?: number,
+        ) {
           if (!accepted) return;
           if (
             event.type === "provider_turn.updated" &&
@@ -1631,7 +1634,7 @@ export const layer: Layer.Layer<
           let storedEventCount = 0;
           const deliveredEvent = assistantStreaming.filter(
             event,
-            DateTime.toEpochMillis(yield* DateTime.now),
+            filterTime ?? DateTime.toEpochMillis(yield* DateTime.now),
           );
           const startedRootTurn =
             event.type === "provider_turn.updated" &&
@@ -1733,6 +1736,19 @@ export const layer: Layer.Layer<
               return yield* shouldStopProviderEventIngestion;
             }),
             Ref.get(rootTerminalSeen).pipe(Effect.map((seen) => !seen)),
+            Effect.fnUntraced(function* (event) {
+              if (
+                event.type === "idle_flush" ||
+                (event.type === "turn_item.updated" &&
+                  !reservedHeldTurnItemIds.has(event.turnItem.id))
+              )
+                return false;
+              const now = DateTime.toEpochMillis(yield* DateTime.now);
+              if (!assistantStreaming.willHold(event, now)) return false;
+              // Use the same timestamp for ingestion so crossing the throttle deadline cannot turn a hold into a write.
+              yield* ingestEvent(yield* routeEvent(event), now);
+              return true;
+            }),
           )
           .pipe(
             Effect.ensuring(

@@ -168,7 +168,19 @@ export function makeAssistantStreamingFilter(
     if (value.held !== null && (nextDueAt === null || value.dueAt < nextDueAt))
       nextDueAt = value.dueAt;
   };
+  const throttled = (previous: StreamTrack | undefined, now: number) =>
+    previous !== undefined && now - previous.at < 1_000;
   return {
+    willHold(event: ProviderAdapter.ProviderAdapterV2Event, now: number): boolean {
+      if (event.type === "node.updated")
+        return event.node.kind === "assistant_message" && event.node.status === "running";
+      const message = streamedMessage(event);
+      return (
+        message !== null &&
+        message.streaming &&
+        (mode === "turn" || throttled(tracks.get(`${event.type}:${message.id}`), now))
+      );
+    },
     filter(
       event: ProviderAdapter.ProviderAdapterV2Event,
       now: number,
@@ -207,7 +219,7 @@ export function makeAssistantStreamingFilter(
         });
         return null;
       };
-      if (previous && now - previous.at < 1_000) return hold();
+      if (throttled(previous, now)) return hold();
       const scan = advanceScan(previous?.scan ?? EMPTY_SCAN, message.text);
       const boundary = readyBoundary(scan);
       const ready = boundary === -1 ? "" : message.text.slice(0, boundary);
