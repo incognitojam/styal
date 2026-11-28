@@ -227,8 +227,8 @@ const boxProjects: ReadonlyArray<Project> = [
   },
 ];
 
-const serveBox = (thread: BoxThread) => {
-  return servePeer(box, boxToolkitLayer(thread));
+const serveBox = (thread: BoxThread, providers = [boxClaude]) => {
+  return servePeer(box, boxToolkitLayer(thread, providers));
 };
 
 const boxRunId = RunId.make("run:box");
@@ -236,7 +236,7 @@ const boxLaterRunId = RunId.make("run:box-later");
 const boxQueuedRunId = RunId.make("run:box-queued");
 const continuationOf = (runId: RunId) => RunId.make(`${runId}:restarted`);
 
-const boxToolkitLayer = (thread: BoxThread) => {
+const boxToolkitLayer = (thread: BoxThread, providers: ServerProvider[]) => {
   const runId = boxRunId;
   const interrupts = new Set<string>();
   const shellOf = (threadId: ThreadId) =>
@@ -605,12 +605,12 @@ const boxToolkitLayer = (thread: BoxThread) => {
     ),
     Layer.provide(
       Layer.mock(ProviderRegistry.ProviderRegistry)({
-        getProviders: Effect.succeed([boxClaude]),
+        getProviders: Effect.succeed(providers),
       }),
     ),
     Layer.provide(
       Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
-        list: () => Effect.succeed([boxClaude.instanceId]),
+        list: () => Effect.succeed(providers.map((provider) => provider.instanceId)),
       }),
     ),
     Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
@@ -646,7 +646,6 @@ const mcpClient = McpSchema.McpServerClient.of({
   getClient: Effect.die("unused"),
 });
 
-/** The box's only provider: a Claude instance, under its own id. */
 const boxClaude: ServerProvider = {
   instanceId: ProviderInstanceId.make("claude-box"),
   driver: ProviderDriverKind.make("claudeAgent"),
@@ -952,10 +951,15 @@ it.effect(
     Effect.scoped(
       Effect.gen(function* () {
         const thread = yield* makeBoxThread;
-        const b = yield* serveBox(thread);
+        const sharedModel = { ...boxClaude.models[0]!, slug: "shared-model" };
+        const b = yield* serveBox(thread, [
+          { ...boxClaude, models: [...boxClaude.models, sharedModel] },
+          { ...boxClaude, instanceId, driver, models: [sharedModel] },
+        ]);
         yield* b.settings.updateSettings({
           providerInstances: {
             [boxClaude.instanceId]: { driver: boxClaude.driver, enabled: true },
+            [instanceId]: { driver, enabled: true },
           },
         });
         const offers = yield* SubscriptionRef.make<
@@ -965,6 +969,13 @@ it.effect(
         const a = yield* makeLaptop(database, offers);
         yield* linkTo(a.links, b, "full-access");
         yield* seedParent(a);
+        const ambiguous = yield* a.call("delegate_task", {
+          task: "Review the diff.",
+          target: { environmentId: box.environmentId, model: "shared-model" },
+          mode: "async",
+        });
+        expect(ambiguous.isError).toBe(true);
+        expect(JSON.stringify(ambiguous.content)).toContain("claude-box, codex");
         const result = yield* a.call("delegate_task", {
           task: "Review the diff.",
           target: { environmentId: box.environmentId, model: "claude-sonnet-4-6" },

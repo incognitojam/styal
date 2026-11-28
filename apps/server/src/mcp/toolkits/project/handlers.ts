@@ -215,6 +215,7 @@ export const declarations = {
             );
             const provider = yield* OrchestrationMcp.resolveInstanceForModel({
               providers: enabledProviders,
+              callerInstanceId: scope.thread?.providerInstanceId,
               model,
               instanceField: "instanceId",
             });

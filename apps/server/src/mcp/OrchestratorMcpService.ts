@@ -56,6 +56,7 @@ import {
   type OrchestratorMcpThreadTimelineItem,
   type OrchestratorMcpThreadWaitInput,
   type OrchestratorMcpThreadWaitResult,
+  type ProviderInstanceId,
   type ProviderInteractionMode,
   type ProviderOptionDescriptor,
   type ProviderOptionSelection,
@@ -380,10 +381,10 @@ export const requireAdvertisedModel = (provider: ServerProvider, model: string) 
       )
     : Effect.void;
 
-/** Resolves an enabled provider instance uniquely offering `model`, naming valid instances otherwise. */
 export const resolveInstanceForModel = (input: {
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly model: string;
+  readonly callerInstanceId: ProviderInstanceId | undefined;
   readonly instanceField: "instanceId" | "providerInstanceId";
 }): Effect.Effect<ServerProvider, OrchestratorMcpFailure> => {
   const matches = input.providers.filter(
@@ -391,6 +392,8 @@ export const resolveInstanceForModel = (input: {
   );
   if (matches.length === 1) return Effect.succeed(matches[0]!);
   if (matches.length > 1) {
+    const caller = matches.find((provider) => provider.instanceId === input.callerInstanceId);
+    if (caller !== undefined) return Effect.succeed(caller);
     const names = matches.map((provider) => provider.instanceId).join(", ");
     return Effect.fail(
       failure(
@@ -1427,6 +1430,7 @@ const make = Effect.gen(function* () {
   };
 
   const resolveTarget = Effect.fn("OrchestratorMcpService.resolveTarget")(function* (input: {
+    readonly callerInstanceId: ProviderInstanceId;
     readonly parent: Pick<OrchestrationV2ThreadProjection, "thread">;
     readonly target: OrchestratorMcpTarget | undefined;
     readonly providers: ReadonlyArray<ServerProvider>;
@@ -1501,6 +1505,7 @@ const make = Effect.gen(function* () {
       }
       instanceId = (yield* resolveInstanceForModel({
         providers: enabledCandidates,
+        callerInstanceId: input.callerInstanceId,
         model: requestedModel,
         instanceField: "providerInstanceId",
       })).instanceId;
@@ -2619,6 +2624,7 @@ const make = Effect.gen(function* () {
             .pipe(Effect.mapError(threadManagementFailure))
         : null;
       const target = yield* resolveTargetRechecking({
+        callerInstanceId: scope.thread.providerInstanceId,
         parent,
         target:
           committedChild === null
@@ -3014,6 +3020,7 @@ const make = Effect.gen(function* () {
                     .pipe(Effect.mapError(threadManagementFailure))
                 : null;
               const target = yield* resolveTargetRechecking({
+                callerInstanceId: scope.thread.providerInstanceId,
                 parent,
                 target:
                   committedThread === null
