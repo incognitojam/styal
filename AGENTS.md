@@ -66,7 +66,7 @@ We need to be on the same page with terminology. When communicating, use this la
 
 Before implementing a feature or bug fix, investigate whether upstream has already implemented it or has relevant work in progress. Check the current `pingdotgg/t3code` code, commits, and open or merged pull requests rather than relying on the fork's current upstream baseline.
 
-Use that investigation to choose the implementation path deliberately. When upstream already has a suitable change, either wait for the normal intake queue to reach it or incorporate the relevant upstream patch into the fork with its authorship and provenance preserved, following [the upstream intake runbook](docs/operations/upstream-tracking.md). Adapt the patch only where maintained fork differences require it. Do not independently reimplement the same change before deciding whether to wait for or import the upstream work.
+Use that investigation to choose the implementation path deliberately. When upstream already has a suitable change, bring the relevant upstream patch into the fork with its authorship and provenance preserved, as the note at the top of [the upstream intake runbook](docs/operations/upstream-tracking.md) says while intake is closed. Adapt the patch only where maintained fork differences require it. Do not independently reimplement the same change before deciding whether to import the upstream work.
 
 ## Hit every surface
 
@@ -170,7 +170,7 @@ For mobile verification, a missing or outdated native client is an install step,
 - Body: the problem in a sentence or two, then what happens now as a short table or list of situations and what the user or maintainer sees in each, not as prose paragraphs. A reviewer should be able to decide from the first screen; when the body runs longer, begin it with a `> [!NOTE]` callout containing a TL;DR.
 - Leave constants, limits, field names and function names in the code; name one only when a reviewer needs it to judge the change. Name a test only when it is the evidence for a claim the reader would otherwise doubt; otherwise list the scenarios exercised and what was not verified.
 - Describe the final change, never review rounds or earlier states of the PR. End with the model and harness that did the work.
-- **Upstream intake follows [the upstream intake runbook](docs/operations/upstream-tracking.md).** Upstream is never auto-synced. Intake batches land on `intake/**` branches through the promotion workflow, never through a pull request. Never rebase `main` onto upstream or force-push it.
+- **Upstream intake follows [the upstream intake runbook](docs/operations/upstream-tracking.md), whose opening note says what to do while intake is closed.** Upstream is never auto-synced. Intake batches land on `intake/**` branches through the promotion workflow, never through a pull request, and pushing any `intake/...` branch starts that promotion. Never rebase `main` onto upstream or force-push it.
 - Referencing upstream:
   - A bare #123 always means a fork PR or issue, and styal and GitHub both link it to the fork. For an upstream one, write the plain URL with no link text; it is shown as pingdotgg/t3code#123.
   - In replies to the maintainer, reference upstream freely. Nothing is sent to upstream.

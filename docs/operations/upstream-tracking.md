@@ -1,5 +1,10 @@
 # Upstream intake
 
+> [!IMPORTANT]
+> **Intake is closed until the maintainer reopens it.** There is no queue to wait for. Do not push an `intake/...` branch: pushing one still starts Fork CI and a promotion onto `main`. The **Upstream lag report** workflow is disabled, so the daily lag, divergence and tracked PR reports this runbook describes are not published; run `node scripts/upstream/divergence-report.ts` or `node scripts/upstream/tracked-prs-report.ts` locally instead, and turn the workflow back on with `gh workflow enable upstream-lag-report.yml` when intake reopens.
+>
+> To bring in an upstream change the maintainer asked for, import it as an ordinary fork pull request from a branch off `main` whose name does not start with `intake/`. Plan it and write its commits as [early imports](#early-imports) describes: the `Upstream-PR`, `Early-Import` and `Fork adaptation:` lines, and for an open PR the single squash-style commit and its `snapshot` tracking entry, both in this pull request. Skip what that section says about publishing, promoting and approval, and sections 2 to 4 of this runbook: validate and merge it like any other fork pull request. The intake audit does not run on pull requests, so compare the import with the upstream diff yourself. The repository's squash merge copies commit messages into the merged commit's body, where the queue reads those lines, and credits commit authors as co-authors; check both survive the merge.
+
 **Queue → apply in order → validate the batch → promote without a PR → advance the baseline.**
 
 Use an `intake/<batch>` branch based on fork `main`. Preserve upstream authorship, commit messages, and chronological order, adding provenance and the smallest necessary fork adaptations. Publish the branch for CI, then fast-forward `main` to its reviewed tip through **Promote upstream intake**. Do not open a PR for the batch or squash merged upstream history: retaining that history is valuable, and attaching those commits to a PR creates unwanted upstream cross-references and participants. An explicitly requested import of an open PR uses one provisional snapshot commit, as described under [early imports](#early-imports).
@@ -213,6 +218,8 @@ node scripts/upstream/queue.ts next --count 20
 Commit the target change too. Neither command promotes code.
 
 ## Early imports
+
+While intake is closed, import through a fork pull request as the [note at the top](#upstream-intake) says, not on an `intake/upstream-<PR>` branch.
 
 Intake stays chronological by default. Import a change ahead of the queue only when a maintainer asks for it.
 

@@ -4017,7 +4017,14 @@ describe("OrchestratorMcpService provider resolution", () => {
             layerOrchestratorService.pipe(
               Layer.provide(
                 makeDeps({
-                  providers: uniqueProviders,
+                  providers: [
+                    ...uniqueProviders.slice(1),
+                    providerSnapshot({
+                      instanceId: codexInstanceId,
+                      driver: codexDriver,
+                      model: "claude-opus-5-5",
+                    }),
+                  ],
                   adapters: [codexInstanceId, claudeId, antigravityId],
                   commands: createCommands,
                 }),
@@ -4025,20 +4032,11 @@ describe("OrchestratorMcpService provider resolution", () => {
             ),
           ),
         );
-        assert.equal(created.threads[0]?.providerInstanceId, claudeId);
+        assert.equal(created.threads[0]?.providerInstanceId, codexInstanceId);
         assert.equal(created.threads[0]?.model, "claude-opus-5-5");
 
         const ambiguousProviders = [
-          providerSnapshot({
-            instanceId: codexInstanceId,
-            driver: codexDriver,
-            model: "claude-opus-5-5",
-          }),
-          providerSnapshot({
-            instanceId: claudeId,
-            driver: claudeDriver,
-            model: "claude-opus-5-5",
-          }),
+          ...uniqueProviders.slice(0, 2),
           providerSnapshot({
             instanceId: antigravityId,
             driver: antigravityDriver,
@@ -4068,7 +4066,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         assert.equal(ambiguousDelegate.code, "invalid_request");
         assert.include(ambiguousDelegate.message, "claudeAgent");
         assert.include(ambiguousDelegate.message, "antigravity");
-        assert.include(ambiguousDelegate.message, "codex");
+        assert.notInclude(ambiguousDelegate.message, "codex");
 
         assert.deepEqual(ambiguousCommands, []);
 

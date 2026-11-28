@@ -275,6 +275,14 @@
         "base": "bfec2754b8bc4a6451cfd21cb128545ab138b795",
         "head": "2ad9381e0c987f42c1b28dd4dc1495a5312e0e6c"
       }
+    },
+    {
+      "pr": 36861,
+      "reason": "Provisionally imported guarded upserts for four streamed projections to reduce SQLite index writes. Turn items retain the fork's explicit NULL fallback for missing provider thread IDs. If merged, compare the frozen diff with the final change and reconcile before clearing this marker. If closed unmerged, review whether to keep or remove the snapshot.",
+      "snapshot": {
+        "base": "8bd7f466ccdb3f53e46aed9ec084c015f45811d6",
+        "head": "92844182b04b3e4bf629633223aec29a8cd37bd5"
+      }
     }
   ]
 }
