@@ -2,6 +2,7 @@ import { McpAttachmentInput } from "../attachment/input.ts";
 import {
   NonNegativeInt,
   ModelSelection,
+  ModelSelectionInput,
   TrimmedNonEmptyString,
   ThreadId,
   RunId,
@@ -135,7 +136,7 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
       }),
     ),
     title: TrimmedNonEmptyString,
-    modelSelection: Schema.optional(ModelSelection),
+    modelSelection: Schema.optional(ModelSelectionInput),
     runtimeMode: Schema.optional(RuntimeMode),
     interactionMode: Schema.optional(ProviderInteractionMode),
     workspaceStrategy: Schema.optional(

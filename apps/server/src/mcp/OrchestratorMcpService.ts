@@ -380,6 +380,36 @@ export const requireAdvertisedModel = (provider: ServerProvider, model: string) 
       )
     : Effect.void;
 
+/** Resolves an enabled provider instance uniquely offering `model`, naming valid instances otherwise. */
+export const resolveInstanceForModel = (input: {
+  readonly providers: ReadonlyArray<ServerProvider>;
+  readonly model: string;
+  readonly instanceField: "instanceId" | "providerInstanceId";
+}): Effect.Effect<ServerProvider, OrchestratorMcpFailure> => {
+  const matches = input.providers.filter(
+    (provider) => advertisedModel(provider, input.model) !== undefined,
+  );
+  if (matches.length === 1) return Effect.succeed(matches[0]!);
+  if (matches.length > 1) {
+    const names = matches.map((provider) => provider.instanceId).join(", ");
+    return Effect.fail(
+      failure(
+        "invalid_request",
+        `Model ${input.model} is offered by multiple enabled provider instances: ${names}. Pass ${input.instanceField} to choose one.`,
+      ),
+    );
+  }
+  const enabled = input.providers.map((provider) => provider.instanceId).join(", ");
+  return Effect.fail(
+    failure(
+      "model_unavailable",
+      enabled.length > 0
+        ? `Model ${input.model} is not offered by any enabled provider instance. Enabled instances: ${enabled}.`
+        : `Model ${input.model} is not offered by any enabled provider instance.`,
+    ),
+  );
+};
+
 function providerConstraints(
   provider: ServerProvider | undefined,
   supportsOrchestrationV2: boolean,
@@ -1451,6 +1481,30 @@ const make = Effect.gen(function* () {
         );
       }
     }
+    const requestedModel = input.target?.model;
+    if (instanceId === undefined && requestedDriver === undefined && requestedModel !== undefined) {
+      const enabledCandidates: Array<ServerProvider> = [];
+      for (const candidate of input.providers) {
+        if (
+          providerConstraints(candidate, orchestrationCapableInstanceIds.has(candidate.instanceId))
+            .length > 0
+        ) {
+          continue;
+        }
+        const enabledForProject =
+          input.skipProjectEnablementFilter === true ||
+          (yield* threadManagement.isProviderInstanceEnabledForProject({
+            projectId: input.parent.thread.projectId,
+            instanceId: candidate.instanceId,
+          }));
+        if (enabledForProject) enabledCandidates.push(candidate);
+      }
+      instanceId = (yield* resolveInstanceForModel({
+        providers: enabledCandidates,
+        model: requestedModel,
+        instanceField: "providerInstanceId",
+      })).instanceId;
+    }
     instanceId ??= input.parent.thread.modelSelection.instanceId;
 
     const provider = input.providers.find((candidate) => candidate.instanceId === instanceId);
@@ -1478,7 +1532,6 @@ const make = Effect.gen(function* () {
     }
 
     const inheritedSelection = input.parent.thread.modelSelection;
-    const requestedModel = input.target?.model;
     const model =
       requestedModel ??
       (instanceId === inheritedSelection.instanceId
@@ -2560,9 +2613,17 @@ const make = Effect.gen(function* () {
         operation: "delegate-task",
       });
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
+      const committedChild = isRetryOfAcceptedDelegation
+        ? yield* threadManagement
+            .getThreadShell(derive.delegatedTaskThread({ commandId }))
+            .pipe(Effect.mapError(threadManagementFailure))
+        : null;
       const target = yield* resolveTargetRechecking({
         parent,
-        target: input.target,
+        target:
+          committedChild === null
+            ? input.target
+            : { ...input.target, providerInstanceId: committedChild.modelSelection.instanceId },
         providers,
         skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
       });

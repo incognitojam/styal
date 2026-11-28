@@ -52,6 +52,10 @@ const clientLaunchHarness = (input: {
   readonly defaultRuntimeMode?: RuntimeMode;
   readonly fallbackModel?: ModelSelection;
   readonly providers?: readonly ServerProvider[];
+  readonly providerInstances?: Readonly<
+    Record<string, { readonly driver: ProviderDriverKind; readonly enabled?: boolean }>
+  >;
+  readonly projectProviderInstances?: Readonly<Record<string, { readonly enabled: boolean }>>;
   /** Where Settings saves a project's model; the legacy project field stays null. */
   readonly overrideModel?: ModelSelection;
   readonly launched: Array<ThreadLaunch.ThreadLaunchInput>;
@@ -70,6 +74,12 @@ const clientLaunchHarness = (input: {
   const projectDefaults: { model: ModelSelection | null } = {
     model: input.overrideModel === undefined ? modelSelection : null,
   };
+  const projectOverride = {
+    ...(input.overrideModel === undefined ? {} : { defaultModelSelection: input.overrideModel }),
+    ...(input.projectProviderInstances === undefined
+      ? {}
+      : { providerInstances: input.projectProviderInstances }),
+  };
   const layerDependencies = Layer.mergeAll(
     Layer.mock(ProviderRegistry.ProviderRegistry)({
       getProviders: Effect.succeed(input.providers ?? []),
@@ -79,12 +89,15 @@ const clientLaunchHarness = (input: {
       ...(input.defaultRuntimeMode === undefined
         ? {}
         : { defaultRuntimeMode: input.defaultRuntimeMode }),
-      ...(input.overrideModel === undefined
+      ...(input.providerInstances === undefined
+        ? {}
+        : { providerInstances: input.providerInstances }),
+      ...(Object.keys(projectOverride).length === 0
         ? {}
         : {
             projectSettingsFolded: true,
             projectSettingsOverrides: {
-              [projectId]: { defaultModelSelection: input.overrideModel },
+              [projectId]: projectOverride,
             },
           }),
     }),
@@ -404,6 +417,122 @@ it.effect("a launch with a model its provider does not advertise creates no thre
       modelSelection: { instanceId: "claudeAgent", model: "Opus" },
     });
     expect(launched).toHaveLength(1);
+  }),
+);
+
+it.effect("a model-only launch resolves the only provider enabled for the project", () =>
+  Effect.gen(function* () {
+    const makeProvider = (input: {
+      readonly instanceId: string;
+      readonly driver: string;
+      readonly enabled?: boolean;
+      readonly models: ServerProvider["models"];
+    }): ServerProvider => ({
+      instanceId: ProviderInstanceId.make(input.instanceId),
+      driver: ProviderDriverKind.make(input.driver),
+      enabled: input.enabled ?? true,
+      installed: true,
+      status: input.enabled === false ? "disabled" : "ready",
+      version: null,
+      auth: { status: "authenticated" },
+      checkedAt: "2026-01-01T00:00:00Z",
+      models: input.models,
+      slashCommands: [],
+      skills: [],
+    });
+    const claudeModel = {
+      slug: "claude-opus-5-5",
+      name: "Opus",
+      aliases: ["opus"],
+      isCustom: false,
+      capabilities: null,
+    };
+    const codexModel = {
+      slug: "gpt-6-astra",
+      name: "Astra",
+      isCustom: false,
+      capabilities: null,
+    };
+
+    const launchRaw = Effect.fn("test.launchRaw")(function* (input: {
+      readonly providers: readonly ServerProvider[];
+      readonly providerInstances?: Readonly<
+        Record<string, { readonly driver: ProviderDriverKind; readonly enabled?: boolean }>
+      >;
+      readonly projectProviderInstances?: Readonly<Record<string, { readonly enabled: boolean }>>;
+      readonly rawModelSelection: {
+        readonly model: string;
+        readonly options?: Readonly<Record<string, string>>;
+      };
+      readonly clientRequestId?: string;
+    }) {
+      const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const { projectId, dependencies } = clientLaunchHarness({
+        runtimeModeCeiling: "auto",
+        launched,
+        providers: input.providers,
+        ...(input.providerInstances === undefined
+          ? {}
+          : { providerInstances: input.providerInstances }),
+        ...(input.projectProviderInstances === undefined
+          ? {}
+          : { projectProviderInstances: input.projectProviderInstances }),
+      });
+      const toolkit = yield* ProjectToolkit.pipe(
+        Effect.provide(
+          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+            Layer.provide(dependencies),
+          ),
+        ),
+      );
+      const raw = {
+        title: "Fix",
+        projectId,
+        modelSelection: input.rawModelSelection,
+        ...(input.clientRequestId === undefined ? {} : { clientRequestId: input.clientRequestId }),
+      };
+      const result = yield* toolkit.handle("t3_thread_launch", raw).pipe(
+        Stream.unwrap,
+        Stream.runCollect,
+        Effect.map((items) => items.at(-1)?.result),
+        Effect.provide(dependencies),
+      );
+      return { result, launched };
+    });
+
+    const unique = yield* launchRaw({
+      providers: [
+        makeProvider({ instanceId: "claudeAgent", driver: "claudeAgent", models: [claudeModel] }),
+        makeProvider({
+          instanceId: "antigravity",
+          driver: "antigravity",
+          enabled: false,
+          models: [claudeModel],
+        }),
+        makeProvider({
+          instanceId: "claude-work",
+          driver: "claudeAgent",
+          enabled: true,
+          models: [claudeModel],
+        }),
+        makeProvider({ instanceId: "codex", driver: "codex", models: [codexModel] }),
+      ],
+      providerInstances: {
+        "claude-work": { driver: ProviderDriverKind.make("claudeAgent"), enabled: true },
+      },
+      projectProviderInstances: {
+        "claude-work": { enabled: false },
+      },
+      rawModelSelection: { model: "claude-opus-5-5", options: { effort: "high" } },
+    });
+    expect(unique.result).toMatchObject({
+      modelSelection: {
+        instanceId: "claudeAgent",
+        model: "claude-opus-5-5",
+        options: [{ id: "effort", value: "high" }],
+      },
+    });
+    expect(unique.launched).toHaveLength(1);
   }),
 );
 

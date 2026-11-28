@@ -19,23 +19,23 @@ const ModelSelectionSource = Schema.Struct({
   options: Schema.optional(Schema.Unknown),
 });
 
-export const ModelSelection = ModelSelectionSource.pipe(
+const ModelSelectionInputWire = Schema.Struct({
+  ...ModelSelectionWire.fields,
+  instanceId: Schema.optionalKey(ProviderInstanceId),
+});
+
+export const ModelSelectionInput = ModelSelectionSource.pipe(
   Schema.decodeTo(
-    ModelSelectionWire,
+    ModelSelectionInputWire,
     SchemaTransformation.transformEffect({
       decode: (raw) => {
-        const instanceIdSource =
-          raw.instanceId !== undefined
-            ? raw.instanceId
-            : typeof raw.provider === "string"
-              ? raw.provider
-              : undefined;
+        const instanceIdSource = raw.instanceId !== undefined ? raw.instanceId : raw.provider;
         const base: Record<string, unknown> = {
-          instanceId: instanceIdSource,
+          ...(instanceIdSource === undefined ? {} : { instanceId: instanceIdSource }),
           model: raw.model,
         };
         if (raw.options !== undefined) base.options = raw.options;
-        return Effect.succeed(base as typeof ModelSelectionWire.Encoded);
+        return Effect.succeed(base as typeof ModelSelectionInputWire.Encoded);
       },
       encode: (value) => {
         const base: Record<string, unknown> = {
@@ -48,4 +48,7 @@ export const ModelSelection = ModelSelectionSource.pipe(
     }),
   ),
 );
+export type ModelSelectionInput = typeof ModelSelectionInput.Type;
+
+export const ModelSelection = ModelSelectionInput.pipe(Schema.decodeTo(ModelSelectionWire));
 export type ModelSelection = typeof ModelSelection.Type;
