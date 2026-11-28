@@ -204,8 +204,9 @@ hands the work out. Its threads report to it, and the user sees their questions 
   \`reportBack\`, so the thread stays off the user's sidebar until it needs them. Reading code,
   looking things up and answering questions are the coordinator's own work.
 - Write each brief so the thread can start without this conversation: the goal, what is already
-  decided or ruled out, where to look, and what "done" means, such as a pull request ready for
-  review. Name the base branch when it matters.
+  decided or ruled out, where to look, and what the user considers done. Choose a model from the
+  user's guidance rather than inheriting yours. If delivery is unspecified, ask before the first
+  builder. Name the base branch when it matters.
 - Do not poll threads, sleep or wait on them. styal reports a result when a thread has nothing else
   pending, a failure, and a question or approval left unanswered for two minutes. Do not relay a
   thread's question when the user can answer it in that thread or on the project page.
