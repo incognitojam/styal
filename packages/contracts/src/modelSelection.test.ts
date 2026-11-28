@@ -2,10 +2,11 @@ import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import { ModelSelection } from "./modelSelection.ts";
+import { ModelSelection, ModelSelectionInput } from "./modelSelection.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
 
 const decodeModelSelection = Schema.decodeUnknownEffect(ModelSelection);
+const decodeModelSelectionInput = Schema.decodeEffect(ModelSelectionInput);
 const encodeModelSelection = Schema.encodeUnknownEffect(ModelSelection);
 
 it.effect("ModelSelection migrates legacy `provider` field to `instanceId`", () =>
@@ -69,4 +70,16 @@ it.effect(
       const encoded = yield* encodeModelSelection(decoded);
       assert.deepStrictEqual(encoded.options, decoded.options);
     }),
+);
+
+it.effect("model-only input rejects a supplied malformed legacy provider", () =>
+  Effect.gen(function* () {
+    for (const provider of [123, null]) {
+      const result = yield* decodeModelSelectionInput({
+        provider,
+        model: "model",
+      }).pipe(Effect.result);
+      assert.equal(result._tag, "Failure");
+    }
+  }),
 );

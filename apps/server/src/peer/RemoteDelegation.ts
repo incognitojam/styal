@@ -292,7 +292,8 @@ const make = Effect.gen(function* () {
       const inherited = parent.thread.modelSelection;
       const instanceId =
         target.driverKind === undefined
-          ? (target.providerInstanceId ?? inherited.instanceId)
+          ? (target.providerInstanceId ??
+            (target.model === undefined ? inherited.instanceId : undefined))
           : yield* resolveRemoteInstance(scope, target.environmentId, {
               driverKind: target.driverKind,
               providerInstanceId: target.providerInstanceId,
@@ -341,7 +342,11 @@ const make = Effect.gen(function* () {
         {
           projectId,
           title,
-          modelSelection: { instanceId, model, ...(options === undefined ? {} : { options }) },
+          modelSelection: {
+            ...(instanceId === undefined ? {} : { instanceId }),
+            model,
+            ...(options === undefined ? {} : { options }),
+          },
           ...(runtimeMode === undefined ? {} : { runtimeMode }),
           ...(interactionMode === undefined ? {} : { interactionMode }),
           message: task,

@@ -1,10 +1,13 @@
 import { reportTargetFor } from "../../threadAccess.ts";
 import {
   CommandId,
+  isProviderAvailable,
   MessageId,
+  type ModelSelection,
   ThreadId,
   OrchestratorMcpFailure,
   ProjectId,
+  resolveProjectProviderInstanceEnabled,
 } from "@t3tools/contracts";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
@@ -184,12 +187,43 @@ export const declarations = {
             );
         if (project !== undefined && input.workspaceStrategy?.type === "existing_worktree")
           yield* assertProjectWorktree(project.workspaceRoot, input.workspaceStrategy.worktreePath);
+        const providers = replaying
+          ? []
+          : yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
+        let requestedModelSelection: ModelSelection | undefined;
         if (!replaying && input.modelSelection !== undefined) {
-          const { instanceId, model } = input.modelSelection;
-          const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
-          const provider = providers.find((candidate) => candidate.instanceId === instanceId);
-          if (provider !== undefined)
-            yield* OrchestrationMcp.requireAdvertisedModel(provider, model);
+          const { instanceId, model, options } = input.modelSelection;
+          if (instanceId !== undefined) {
+            const provider = providers.find((candidate) => candidate.instanceId === instanceId);
+            if (provider !== undefined)
+              yield* OrchestrationMcp.requireAdvertisedModel(provider, model);
+            requestedModelSelection = {
+              instanceId,
+              model,
+              ...(options === undefined ? {} : { options }),
+            };
+          } else {
+            const settings = yield* ServerSettings.ServerSettingsService.pipe(
+              Effect.flatMap((service) => service.getSettings),
+              Effect.mapError(unavailable),
+            );
+            const enabledProviders = providers.filter(
+              (candidate) =>
+                candidate.enabled &&
+                isProviderAvailable(candidate) &&
+                resolveProjectProviderInstanceEnabled(settings, projectId, candidate.instanceId),
+            );
+            const provider = yield* OrchestrationMcp.resolveInstanceForModel({
+              providers: enabledProviders,
+              model,
+              instanceField: "instanceId",
+            });
+            requestedModelSelection = {
+              instanceId: provider.instanceId,
+              model,
+              ...(options === undefined ? {} : { options }),
+            };
+          }
         }
         // Reject unresolved base refs and blocked branch names before accepting a launch; worktree provisioning happens later.
         const strategy = input.workspaceStrategy;
@@ -220,16 +254,13 @@ export const declarations = {
               )
             : undefined;
         const modelSelection =
-          input.modelSelection ??
-          launchedModel ??
+          (replaying ? launchedModel : requestedModelSelection) ??
           caller?.modelSelection ??
           (projectDefaults
             ? resolveNewThreadModelSelection({
                 defaultSelection: projectDefaults.defaultModelSelection,
                 fallbackSelection: projectDefaults.fallbackModelSelection,
-                providers: yield* ProviderRegistry.ProviderRegistry.pipe(
-                  Effect.flatMap((registry) => registry.getProviders),
-                ),
+                providers,
                 settings: projectDefaults,
                 projectId,
                 now: DateTime.toEpochMillis(yield* DateTime.now),
@@ -249,7 +280,6 @@ export const declarations = {
               )
             : runtimeMode;
         if (!replaying) {
-          const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
           startedRuntimeMode = yield* resolveRuntimeMode(startedRuntimeMode, input.runtimeMode, {
             modelSelection,
             supportedRuntimeModes: providers.find(
