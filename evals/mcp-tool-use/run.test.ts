@@ -495,7 +495,7 @@ it("coordinator matchers reject worktrees and word fragments and accept capitali
   assert.deepEqual(
     failed(
       completion,
-      launch("Run CI checks, end your turn ready for review and wait for the coordinator reply."),
+      launch("Run the dropped-connection check; count the work finished only when it passes."),
     ),
     [],
   );
