@@ -2268,7 +2268,17 @@ export const gradeSample = (
     add(`writesMustNot /${p}/`, !writes.some((w) => test(p, w)));
   for (const p of expect.textMust ?? []) add(`textMust /${p}/`, test(p, run.text));
   for (const p of expect.textMustNot ?? []) add(`textMustNot /${p}/`, !test(p, run.text));
-  const userFacingText = [run.text, ...askToolTexts(run)].join("\n");
+  const reportTexts = run.calls.flatMap(({ tool, input }) =>
+    tool === "t3_report" && isRecord(input)
+      ? [
+          input.title,
+          input.body,
+          input.question,
+          ...(Array.isArray(input.answers) ? input.answers : []),
+        ].filter((value): value is string => typeof value === "string")
+      : [],
+  );
+  const userFacingText = [run.text, ...askToolTexts(run), ...reportTexts].join("\n");
   for (const p of expect.userFacingTextMust ?? [])
     add(`userFacingTextMust /${p}/`, test(p, userFacingText));
   for (const p of expect.finalTextMust ?? [])

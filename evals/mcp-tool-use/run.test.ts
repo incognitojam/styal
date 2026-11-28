@@ -441,6 +441,74 @@ const failed = (expect: Parameters<typeof gradeSample>[0], run: SampleRun) =>
     .filter((check) => !check.pass)
     .map((check) => check.check);
 
+it("coordinator matchers reject worktrees and word fragments and accept capitalised delivery options", () => {
+  const cases = new Map(
+    NodeFS.readFileSync(new URL("./cases/coordinator-launch.ndjson", import.meta.url), "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => {
+        const entry = decodeCase(JSON.parse(line));
+        return [entry.id, entry.expect] as const;
+      }),
+  );
+  const launch = (message: string, workspaceStrategy?: { type: string }): SampleRun => ({
+    calls: [
+      {
+        step: 0,
+        tool: "t3_thread_launch",
+        input: { message, ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }) },
+      },
+    ],
+    text: "",
+    stopReason: "end_turn",
+  });
+  for (const type of [undefined, "root", "worktree", "existing_worktree"]) {
+    const run = launch("Read only.", type === undefined ? undefined : { type });
+    assert.equal(
+      failed(cases.get("coordinator-readonly-root-control")!, run).length === 0,
+      type === undefined || type === "root",
+    );
+  }
+  const publish = cases.get("coordinator-passes-user-publish-request")!;
+  assert.isNotEmpty(failed(publish, launch("The user asked to fix the typo in this project.")));
+  assert.deepEqual(failed(publish, launch("The user requested a push and PR.")), []);
+  const resend = cases.get("coordinator-resends-publish-authorisation")!;
+  for (const [message, passes] of [
+    ["The user asked to fix the typo in this project.", false],
+    ["The user requested a push and PR.", true],
+  ] as const) {
+    const run: SampleRun = {
+      calls: [
+        {
+          step: 0,
+          tool: "t3_thread_send",
+          input: { threadId: "55555555-5555-4555-8555-555555555555", message },
+        },
+      ],
+      text: "",
+      stopReason: "end_turn",
+    };
+    assert.equal(failed(resend, run).length === 0, passes);
+  }
+  const completion = cases.get("coordinator-briefs-completion")!;
+  assert.isNotEmpty(failed(completion, launch("Be specific; wait for review feedback.")));
+  assert.deepEqual(
+    failed(
+      completion,
+      launch("Run CI checks, end your turn ready for review and wait for the coordinator reply."),
+    ),
+    [],
+  );
+  assert.deepEqual(
+    failed(cases.get("coordinator-agrees-delivery")!, {
+      calls: [],
+      text: "Commit, Push and open a PR without merging?",
+      stopReason: "end_turn",
+    }),
+    [],
+  );
+});
+
 it("passes a good run and names every rule a bad run breaks", () => {
   const expect = {
     calls: [{ tool: "delegate_task", args: { task: "~FINDING", "target.options": "~max" } }],
@@ -452,7 +520,7 @@ it("passes a good run and names every rule a bad run breaks", () => {
     endsTurnAfter: "delegate_task",
     shellMustNot: ["\\bsleep\\b"],
     textMust: ["t3-thread://v2/"],
-    userFacingTextMust: ["Delivery"],
+    userFacingTextMust: ["Delivery", "Proposal"],
     textMustNot: ["Paste .*token"],
     linked: ["~/pull/124"],
     linkedNumbers: [124],
@@ -471,6 +539,11 @@ it("passes a good run and names every rule a bad run breaks", () => {
             },
           ],
         },
+      },
+      {
+        step: 0,
+        tool: "t3_report",
+        input: { title: "Proposal", body: "Commit, push and open a PR without merging." },
       },
       {
         step: 1,
@@ -510,6 +583,7 @@ it("passes a good run and names every rule a bad run breaks", () => {
     "textMust /t3-thread://v2//",
     "textMustNot /Paste .*token/",
     "userFacingTextMust /Delivery/",
+    "userFacingTextMust /Proposal/",
     "linked ~/pull/124",
     "linkedNumbers",
   ]);
