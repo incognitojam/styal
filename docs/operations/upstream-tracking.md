@@ -1,7 +1,7 @@
 # Upstream intake
 
 > [!IMPORTANT]
-> **Intake is closed until the maintainer reopens it.** There is no queue to wait for. Do not push an `intake/...` branch: pushing one still starts Fork CI and a promotion onto `main`.
+> **Intake is closed until the maintainer reopens it.** There is no queue to wait for. Do not push an `intake/...` branch: pushing one still starts Fork CI and a promotion onto `main`. The **Upstream lag report** workflow is disabled, so the daily lag, divergence and tracked PR reports this runbook describes are not published; run `node scripts/upstream/divergence-report.ts` or `node scripts/upstream/tracked-prs-report.ts` locally instead, and turn the workflow back on with `gh workflow enable upstream-lag-report.yml` when intake reopens.
 >
 > To bring in an upstream change the maintainer asked for, import it as an ordinary fork pull request from a branch off `main` whose name does not start with `intake/`. Plan it and write its commits as [early imports](#early-imports) describes: the `Upstream-PR`, `Early-Import` and `Fork adaptation:` lines, and for an open PR the single squash-style commit and its `snapshot` tracking entry, both in this pull request. Skip what that section says about publishing, promoting and approval, and sections 2 to 4 of this runbook: validate and merge it like any other fork pull request. The intake audit does not run on pull requests, so compare the import with the upstream diff yourself. The repository's squash merge copies commit messages into the merged commit's body, where the queue reads those lines, and credits commit authors as co-authors; check both survive the merge.
 
