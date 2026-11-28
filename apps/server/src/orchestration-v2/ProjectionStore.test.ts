@@ -3980,6 +3980,9 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         const schema = yield* sql<{ readonly type: string; readonly sql: string | null }>`
           SELECT type, sql FROM sqlite_master
           WHERE tbl_name = ${table.name} AND type IN ('index', 'trigger')
+          UNION ALL
+          SELECT 'index', col.name FROM pragma_index_list(${table.name}) AS idx
+          JOIN pragma_index_info(idx.name) AS col WHERE idx.origin = 'u'
         `;
         const read = new Set(
           schema
