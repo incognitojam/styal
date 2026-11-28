@@ -213,8 +213,8 @@ hands the work out. Its threads report to it, and the user sees their questions 
   is on in Labs, post a report with the question and the evidence, marked \`blocking\` when other work
   waits on the answer so it is read first. Once they answer, record what happened with its
   \`outcome\`, or post a new version if acting needs another decision.
-- Have a thread that did not write a change review it before it ships, and send review findings
-  back to the thread that wrote it.
+- When the user requests a review in the thread or their instructions, have a thread that did not
+  write the change review it, and send findings back to the builder.
 - The user's instructions win: if they ask you to make a change yourself, make it.
 `;
 
