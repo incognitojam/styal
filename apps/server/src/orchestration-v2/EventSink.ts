@@ -86,6 +86,7 @@ export interface EventSinkV2Shape {
     process: (event: A) => Effect.Effect<void, E2, R2>,
     after: Effect.Effect<boolean, E2, R2>,
     canBatch: Effect.Effect<boolean, never, R2>,
+    /** Returning false leaves state untouched. Returning true handles the snapshot without a persistence write. */
     tryProcessWithoutWrite?: (event: A) => Effect.Effect<boolean, E2, R2>,
   ) => Effect.Effect<
     void,

@@ -412,10 +412,12 @@ it.effect.each(["failure", "stop"] as const)(
     Effect.gen(function* () {
       const seen: ProviderAdapter.ProviderAdapterV2Event[] = [];
       const coordinator = yield* ProviderCommitBatch.make((work) => work, true);
+      const last = event(2);
+      let bypassedAfterStop = false;
       const source =
         mode === "failure"
           ? Stream.concat(Stream.make(event(1), event(2)), Stream.fail("provider failed"))
-          : Stream.make(event(1), control, event(2));
+          : Stream.make(event(1), control, last);
       const exit = yield* coordinator
         .consume(
           source,
@@ -424,8 +426,16 @@ it.effect.each(["failure", "stop"] as const)(
               seen.push(raw);
             }),
           Effect.succeed(mode === "stop"),
+          Effect.succeed(true),
+          (raw) =>
+            Effect.suspend(() => {
+              if (raw !== last) return Effect.succeed(false);
+              bypassedAfterStop = true;
+              return Effect.die("must not consume held text after stop");
+            }),
         )
         .pipe(Effect.exit);
+      assert.isFalse(bypassedAfterStop);
       assert.deepEqual(seen, mode === "failure" ? [event(1), event(2)] : [event(1), control]);
       assert.equal(Exit.isFailure(exit), mode === "failure");
       assert.equal(

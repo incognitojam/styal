@@ -4016,6 +4016,8 @@ function runBackgroundItemScenario(
     ) => Effect.Effect<void>;
     // Consumes through the real commit coordinator, as the event sink does.
     readonly batched?: boolean;
+    readonly settings?: Parameters<typeof ServerSettings.layerTest>[0];
+    readonly onAllocate?: (inSharedCommit: boolean) => void;
     readonly onBatch?: () => void;
     readonly keepEventStreamOpen?: boolean;
     readonly hasPendingBackgroundWorkForThread?: (
@@ -4067,7 +4069,13 @@ function runBackgroundItemScenario(
           McpAppModelContext.layerEmpty,
           Layer.succeed(PreviewAgentActivity.PreviewAgentActivity, previewActivity),
           Layer.mock(CheckpointService.CheckpointServiceV2)({ captureBaseline: () => Effect.void }),
-          layerTurnItemPositionsTest,
+          Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({
+            allocate: () =>
+              Effect.sync(() => {
+                options?.onAllocate?.(inSharedCommit);
+                return 1;
+              }),
+          }),
           mockEventSink({
             ...(coordinator === undefined ? {} : { consumeProviderEvents: coordinator.consume }),
             write: () => Effect.succeed([]),
@@ -4113,7 +4121,7 @@ function runBackgroundItemScenario(
               return coordinator === undefined ? write : coordinator.barrier(write);
             },
           }),
-          ServerSettings.layerTest(),
+          ServerSettings.layerTest(options?.settings),
         ),
       ),
     );
@@ -4440,6 +4448,34 @@ it.effect("holds throttled text without opening a batch and drains it before int
     yield* Fiber.join(scenario);
     assert.deepEqual(observed, ["First.\n\n", "First.\n\nPartial", "interrupted"]);
     assert.strictEqual(batches, before);
+  }),
+);
+
+it.effect("reserves the first held turn item inside a shared commit in turn mode", () =>
+  Effect.gen(function* () {
+    const allocations: boolean[] = [];
+    yield* runBackgroundItemScenario(
+      "first-held-position",
+      (ids) => [
+        {
+          type: "turn_item.updated",
+          driver,
+          turnItem: {
+            ...makeLinkedChildTurnItemFixture({ ids, driver, type: "assistant_message" }),
+            threadId: ids.threadId,
+            runId: ids.runId,
+            providerTurnId: ids.rootProviderTurnId,
+          },
+        },
+        rootTerminalEvent(ids, "completed"),
+      ],
+      {
+        batched: true,
+        settings: { responseStreamingMode: "turn" },
+        onAllocate: (inSharedCommit) => allocations.push(inSharedCommit),
+      },
+    );
+    assert.deepEqual(allocations, [true]);
   }),
 );
 
