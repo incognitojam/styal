@@ -387,6 +387,8 @@ it.effect.each([false, true])(
             ),
             recorder.process,
             Effect.succeed(false),
+            Effect.succeed(true),
+            () => Effect.die("must queue behind the busy writer"),
           )
           .pipe(Effect.forkScoped({ startImmediately: true })),
       );
@@ -410,10 +412,12 @@ it.effect.each(["failure", "stop"] as const)(
     Effect.gen(function* () {
       const seen: ProviderAdapter.ProviderAdapterV2Event[] = [];
       const coordinator = yield* ProviderCommitBatch.make((work) => work, true);
+      const last = event(2);
+      let bypassedAfterStop = false;
       const source =
         mode === "failure"
           ? Stream.concat(Stream.make(event(1), event(2)), Stream.fail("provider failed"))
-          : Stream.make(event(1), control, event(2));
+          : Stream.make(event(1), control, last);
       const exit = yield* coordinator
         .consume(
           source,
@@ -422,8 +426,16 @@ it.effect.each(["failure", "stop"] as const)(
               seen.push(raw);
             }),
           Effect.succeed(mode === "stop"),
+          Effect.succeed(true),
+          (raw) =>
+            Effect.suspend(() => {
+              if (raw !== last) return Effect.succeed(false);
+              bypassedAfterStop = true;
+              return Effect.die("must not consume held text after stop");
+            }),
         )
         .pipe(Effect.exit);
+      assert.isFalse(bypassedAfterStop);
       assert.deepEqual(seen, mode === "failure" ? [event(1), event(2)] : [event(1), control]);
       assert.equal(Exit.isFailure(exit), mode === "failure");
       assert.equal(
@@ -468,5 +480,15 @@ it.effect("settles calls made after the coordinator's scope closes", () =>
       .barrier(Effect.die("must not execute after shutdown"))
       .pipe(Effect.exit);
     assert.isTrue(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause));
+    const snapshot = yield* coordinator
+      .consume(
+        Stream.make(event(0)),
+        () => Effect.void,
+        Effect.succeed(false),
+        Effect.succeed(true),
+        () => Effect.die("must not process held text after shutdown"),
+      )
+      .pipe(Effect.exit);
+    assert.isTrue(Exit.isFailure(snapshot) && Cause.hasInterruptsOnly(snapshot.cause));
   }),
 );

@@ -235,6 +235,7 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
     process: (event: A) => Effect.Effect<void, E2, R2>,
     after: Effect.Effect<boolean, E2, R2>,
     canBatch: Effect.Effect<boolean, never, R2> = Effect.succeed(true),
+    tryProcessWithoutWrite?: (event: A) => Effect.Effect<boolean, E2, R2>,
   ) {
     if (!enabled)
       return yield* source.pipe(
@@ -259,6 +260,18 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
           const snapshot =
             signal._tag === "End" ||
             (event !== undefined && isSnapshot(event) && (yield* canBatch));
+          // Keep cross-consumer ordering whenever the shared coordinator already has work.
+          if (
+            snapshot &&
+            event !== undefined &&
+            token.active &&
+            !closed &&
+            pending.size === 0 &&
+            tryProcessWithoutWrite &&
+            (yield* tryProcessWithoutWrite(event))
+          ) {
+            return { reply: Effect.succeed(false), processed, check: false };
+          }
           const bytes =
             snapshot && event !== undefined ? Buffer.byteLength(yield* encodeQueue(event)) : 0;
           const work: Effect.Effect<boolean, E | E2, R2> =
