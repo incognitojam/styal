@@ -390,7 +390,16 @@ it.effect("checkpoint capture skips an ignored project while keeping its allowed
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const driver = yield* GitVcsDriver.makeVcsDriverShape();
+    const indexWrites: string[] = [];
+    const driver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
+      Effect.provideService(FileSystem.FileSystem, {
+        ...fs,
+        sink: (target, options) => {
+          indexWrites.push(target);
+          return fs.sink(target, options);
+        },
+      }),
+    );
     const parent = yield* fs.makeTempDirectoryScoped({ prefix: "t3-checkpoint-ignored-" });
     const { git } = yield* makeCheckpointFixture(driver, parent);
     yield* fs.writeFileString(
@@ -410,6 +419,7 @@ it.effect("checkpoint capture skips an ignored project while keeping its allowed
     const ignored = yield* Effect.result(
       driver.checkpoints.captureCheckpoint({ cwd: ignoredCwd, checkpointRef: ignoredRef }),
     );
+    assert.deepEqual(indexWrites, []);
     yield* driver.checkpoints.captureCheckpoint({ cwd: keepCwd, checkpointRef: keepRef });
 
     assert.strictEqual((yield* git(["show", `${keepRef}:keep/new.txt`])).stdout, "new\n");
@@ -454,11 +464,12 @@ it.effect.each([
 
 it.effect.each([
   { tracking: "committed-only", committed: ["committed.txt"], staged: [] },
+  { tracking: "staged for deletion", committed: ["committed.txt"], staged: [] },
   { tracking: "staged-only", committed: [], staged: ["staged.txt"] },
   { tracking: "mixed", committed: ["committed.txt"], staged: ["staged.txt"] },
 ])(
   "checkpoint capture keeps $tracking tracked edits but excludes new files in a project ignored later",
-  ({ committed, staged }) =>
+  ({ tracking, committed, staged }) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -474,6 +485,7 @@ it.effect.each([
       if (committed.length > 0) {
         yield* git(["commit", "-m", "track project"]);
       }
+      if (tracking === "staged for deletion") yield* git(["rm", "--cached", "sub/committed.txt"]);
       for (const file of staged) {
         yield* fs.writeFileString(path.join(cwd, file), "staged\n");
         yield* git(["add", `sub/${file}`]);
