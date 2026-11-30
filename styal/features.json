@@ -1,5 +1,9 @@
 [
   {
+    "name": "pending-required-checks",
+    "subject": "fix(github): wait for required checks that have not started yet"
+  },
+  {
     "name": "alert-sounds",
     "subject": "feat(web): choose sounds per thread alert"
   },
