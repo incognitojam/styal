@@ -170,5 +170,9 @@
     "name": "data-move-rehearsal",
     "subject": "feat(server): isolate moved-data rehearsals",
     "dependsOn": ["data-move-bridge"]
+  },
+  {
+    "name": "delegated-pr-watch",
+    "subject": "feat(server): let delegated children watch their pull requests"
   }
 ]

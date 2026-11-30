@@ -26,7 +26,7 @@ When asked to work on the PR and keep it green:
   Stop when checks and bots are green on the latest commit and no blocking review remains;
   call `unwatch_pull_request` and report readiness. Stop if the PR merges or closes.
 
-Delegated children cannot watch PRs: return findings and remaining work to the parent.
+A delegated child watches a PR only when asked.
 If the watch tool is unavailable, `gh pr checks --watch` can wait for checks, but it polls and
 cannot wake on reviews or comments. It is not a substitute for this workflow; report the missing
 watch capability rather than starting a polling loop.

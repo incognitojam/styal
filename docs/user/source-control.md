@@ -391,7 +391,7 @@ pull request itself with the host's CLI. A reopened pull request needs a new wat
 failed reads in a row, or when you press Stop on the thread. A rate limit only pauses watching.
 Settling or archiving a thread also ends all its watches. Unsettle the thread before starting a new
 watch. Watching a pull request again does not repeat check or conflict news its last
-watch already reported; unlinking the pull request clears that. Subagents cannot watch pull requests; the thread that delegated to them does. To start or stop
+watch already reported; unlinking the pull request clears that. A delegated child can watch its pull request when asked. Its parent receives the result after a watch wakes the child. Cancelling the delegated task ends its watches. To start or stop
 it yourself, use the row menu in the **Linked items** panel. In the thread details card, a
 watched pull request shows an eye; click it to stop watching.
 

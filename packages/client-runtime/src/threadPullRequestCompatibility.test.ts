@@ -80,6 +80,6 @@ describe("thread pull request capability negotiation", () => {
         ...active,
         lineage: { ...active.lineage, relationshipToParent: "subagent" },
       }),
-    ).toBe(false);
+    ).toBe(true);
   });
 });
