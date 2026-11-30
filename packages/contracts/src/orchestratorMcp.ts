@@ -6,6 +6,7 @@ import { AuthMcpClientAccess } from "./auth.ts";
 import {
   ContextTransferId,
   EnvironmentId,
+  GitRefName,
   IsoDateTime,
   MessageId,
   NodeId,
@@ -182,6 +183,14 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
     Schema.Literals(["shared", "worktree"]).annotate({
       description:
         "'shared' (default): parent checkout. 'worktree': new prepared checkout from the parent commit, for a separate checkout or PR per child. Uncommitted edits stay out.",
+    }),
+  ),
+  worktreeBase: Schema.optional(
+    Schema.Struct({
+      baseRef: GitRefName,
+      startFromOrigin: Schema.optional(Schema.Boolean),
+    }).annotate({
+      description: "Worktree only. Override the parent commit. startFromOrigin defaults to false.",
     }),
   ),
   mode: Schema.optional(

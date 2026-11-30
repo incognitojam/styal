@@ -2912,6 +2912,9 @@ const make = Effect.gen(function* () {
       };
     }),
     delegateTask: Effect.fn("OrchestratorMcpService.delegateTask")(function* (callerScope, input) {
+      if (input.worktreeBase && input.isolation !== "worktree") {
+        return yield* failure("invalid_request", "worktreeBase requires worktree isolation.");
+      }
       const environmentId =
         input.target === undefined
           ? undefined
@@ -2976,7 +2979,12 @@ const make = Effect.gen(function* () {
         input.interactionMode,
       );
       let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
-      if (
+      if (input.worktreeBase && !isRetryOfAcceptedDelegation) {
+        workspaceStrategy = { type: "worktree", ...input.worktreeBase };
+        yield* threadLaunch
+          .checkWorktreeBase({ projectId: parent.thread.projectId, workspaceStrategy })
+          .pipe(Effect.mapError((error) => failure("invalid_request", error.message)));
+      } else if (
         input.isolation === "worktree" &&
         !isRetryOfAcceptedDelegation &&
         (yield* threadLaunch.isNonGitProject(parent.thread.projectId))

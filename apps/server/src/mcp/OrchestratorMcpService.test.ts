@@ -2918,6 +2918,17 @@ describe("OrchestratorMcpService provider resolution", () => {
           Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({
             isNonGitProject: () => Effect.succeed(false),
+            checkWorktreeBase: ({ workspaceStrategy }) =>
+              workspaceStrategy?.type === "worktree" && workspaceStrategy.baseRef === "origin/mian"
+                ? Effect.fail(
+                    new ThreadLaunchService.ThreadLaunchBaseRefError({
+                      projectId,
+                      projectTitle: "parent",
+                      workspaceRoot,
+                      baseRef: workspaceStrategy.baseRef,
+                    }),
+                  )
+                : Effect.void,
           }),
           Layer.succeed(GitVcsDriver.GitVcsDriver, git),
         );
@@ -2936,6 +2947,28 @@ describe("OrchestratorMcpService provider resolution", () => {
             "release",
             "the child's workspace names only the parent's commit, so other repositories fall back to their default branch",
           );
+          const worktreeBase = { baseRef: "origin/main", startFromOrigin: true };
+          yield* service.delegateTask(scope, {
+            task: "Build from main.",
+            isolation: "worktree",
+            worktreeBase,
+            clientRequestId: "worktree-explicit-base",
+          });
+          assert.deepEqual((commands[1] as { workspaceStrategy: unknown }).workspaceStrategy, {
+            type: "worktree",
+            ...worktreeBase,
+          });
+          const invalid = yield* service
+            .delegateTask(scope, {
+              task: "Build from main.",
+              isolation: "worktree",
+              worktreeBase: { baseRef: "origin/mian" },
+              clientRequestId: "worktree-missing-base",
+            })
+            .pipe(Effect.flip);
+          assert.equal(invalid.code, "invalid_request");
+          assert.include(invalid.message, 'Base ref "origin/mian" does not resolve');
+          assert.lengthOf(commands, 2);
         }).pipe(Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provide(dependencies))));
       }).pipe(
         Effect.provide(

@@ -174,5 +174,10 @@
   {
     "name": "delegated-pr-watch",
     "subject": "feat(server): let delegated children watch their pull requests"
+  },
+  {
+    "name": "delegated-worktree-base",
+    "subject": "feat(server): choose a base for delegated worktrees",
+    "dependsOn": ["delegated-pr-watch"]
   }
 ]
