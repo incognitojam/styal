@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-03T00:56:57.506Z",
+  "updatedAt": "2026-12-03T20:58:28.220Z",
   "compatibility": [
     {
       "driver": "codex",
@@ -55,7 +55,7 @@
           "styal": "0.1.1-nightly.20261124.1653"
         },
         {
-          "version": "2.1.335",
+          "version": "2.1.336",
           "package": "@anthropic-ai/claude-code",
           "styal": "0.1.1-nightly.20261127.1681"
         }
