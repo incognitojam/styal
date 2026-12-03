@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-02T02:56:52.695Z",
+  "updatedAt": "2026-12-03T00:56:57.506Z",
   "compatibility": [
     {
       "driver": "codex",
@@ -45,11 +45,6 @@
       "recommendedRange": ">=2.1.301",
       "autoUpdates": [
         {
-          "version": "2.1.332",
-          "package": "@anthropic-ai/claude-code",
-          "styal": "0.1.1-nightly.20261118.1494"
-        },
-        {
           "version": "2.1.333",
           "package": "@anthropic-ai/claude-code",
           "styal": "0.1.1-nightly.20261123.1614"
@@ -58,6 +53,11 @@
           "version": "2.1.334",
           "package": "@anthropic-ai/claude-code",
           "styal": "0.1.1-nightly.20261124.1653"
+        },
+        {
+          "version": "2.1.335",
+          "package": "@anthropic-ai/claude-code",
+          "styal": "0.1.1-nightly.20261127.1681"
         }
       ],
       "ranges": [
@@ -101,11 +101,6 @@
       "recommendedRange": ">=2.0.18",
       "autoUpdates": [
         {
-          "version": "2.4.1",
-          "package": "@opencode/cli",
-          "styal": "0.1.1-nightly.20261116.1437"
-        },
-        {
           "version": "2.4.2",
           "package": "@opencode/cli",
           "styal": "0.1.1-nightly.20261119.1537"
@@ -114,6 +109,11 @@
           "version": "2.4.3",
           "package": "@opencode/cli",
           "styal": "0.1.1-nightly.20261122.1595"
+        },
+        {
+          "version": "2.4.4",
+          "package": "@opencode/cli",
+          "styal": "0.1.1-nightly.20261127.1681"
         }
       ],
       "ranges": [
