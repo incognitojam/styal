@@ -1,17 +1,12 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-03T20:58:28.220Z",
+  "updatedAt": "2026-12-04T02:57:42.087Z",
   "compatibility": [
     {
       "driver": "codex",
       "t3CodeRange": ">=0.0.44",
       "recommendedRange": ">=0.159.0",
       "autoUpdates": [
-        {
-          "version": "0.171.0",
-          "package": "@openai/codex",
-          "styal": "0.1.1-nightly.20261114.1403"
-        },
         {
           "version": "0.172.0",
           "package": "@openai/codex",
@@ -21,6 +16,11 @@
           "version": "0.173.0",
           "package": "@openai/codex",
           "styal": "0.1.1-nightly.20261125.1658"
+        },
+        {
+          "version": "0.174.0",
+          "package": "@openai/codex",
+          "styal": "0.1.1-nightly.20261127.1681"
         }
       ],
       "ranges": [
