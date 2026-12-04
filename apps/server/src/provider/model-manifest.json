@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-04T02:57:42.087Z",
+  "updatedAt": "2026-12-04T19:58:00.754Z",
   "compatibility": [
     {
       "driver": "codex",
@@ -45,11 +45,6 @@
       "recommendedRange": ">=2.1.301",
       "autoUpdates": [
         {
-          "version": "2.1.333",
-          "package": "@anthropic-ai/claude-code",
-          "styal": "0.1.1-nightly.20261123.1614"
-        },
-        {
           "version": "2.1.334",
           "package": "@anthropic-ai/claude-code",
           "styal": "0.1.1-nightly.20261124.1653"
@@ -58,6 +53,11 @@
           "version": "2.1.336",
           "package": "@anthropic-ai/claude-code",
           "styal": "0.1.1-nightly.20261127.1681"
+        },
+        {
+          "version": "2.1.337",
+          "package": "@anthropic-ai/claude-code",
+          "styal": "0.1.1-nightly.20261128.1687"
         }
       ],
       "ranges": [
