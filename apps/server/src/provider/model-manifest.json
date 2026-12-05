@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-04T19:58:00.754Z",
+  "updatedAt": "2026-12-04T23:56:47.528Z",
   "compatibility": [
     {
       "driver": "codex",
@@ -101,11 +101,6 @@
       "recommendedRange": ">=2.0.18",
       "autoUpdates": [
         {
-          "version": "2.4.2",
-          "package": "@opencode/cli",
-          "styal": "0.1.1-nightly.20261119.1537"
-        },
-        {
           "version": "2.4.3",
           "package": "@opencode/cli",
           "styal": "0.1.1-nightly.20261122.1595"
@@ -114,6 +109,11 @@
           "version": "2.4.4",
           "package": "@opencode/cli",
           "styal": "0.1.1-nightly.20261127.1681"
+        },
+        {
+          "version": "2.4.5",
+          "package": "@opencode/cli",
+          "styal": "0.1.1-nightly.20261128.1687"
         }
       ],
       "ranges": [
