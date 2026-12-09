@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-09T05:56:22.889Z",
+  "updatedAt": "2026-12-09T20:56:55.939Z",
   "compatibility": [
     {
       "driver": "codex",
@@ -111,7 +111,7 @@
           "styal": "0.1.1-nightly.20261128.1687"
         },
         {
-          "version": "2.5.0",
+          "version": "2.5.1",
           "package": "@opencode/cli",
           "styal": "0.1.1-nightly.20261129.1697"
         }
