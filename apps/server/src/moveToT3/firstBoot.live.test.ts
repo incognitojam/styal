@@ -293,6 +293,17 @@ describe("first boot on the published stock engine", () => {
           worktrees: git(home.repo, "worktree", "list", "--porcelain"),
           styal: treeDigest(home.styalHome),
         });
+        // Control: a bare `git` started in the repository does run the recording one there, so
+        // the checks below would see stock do the same.
+        if (windows) {
+          NodeChildProcess.spawnSync(
+            "git",
+            ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            { cwd: home.repo, env: { SystemRoot: environment.SystemRoot, PATH: home.bin } },
+          );
+          expect(NodeFS.readFileSync(home.calls, "utf8")).toContain("repo-local git rev-parse");
+          NodeFS.rmSync(home.calls);
+        }
         const before = outside();
 
         for (const forcedStop of [false, true]) {
@@ -377,6 +388,13 @@ describe("first boot on the published stock engine", () => {
                 `first-boot-${platform}-${result.stop}.log`,
               ),
               bootLog,
+            );
+            NodeFS.copyFileSync(
+              NodePath.join(userdataDir, "logs", "server.trace.ndjson"),
+              NodePath.join(
+                environment.STYAL_MOVE_TO_T3_EVIDENCE,
+                `trace-${platform}-${result.stop}.ndjson`,
+              ),
             );
           }
           expect(bootLog).not.toMatch(/health check/i);
