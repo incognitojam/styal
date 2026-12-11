@@ -760,7 +760,7 @@ jobs:
         env:
           STYAL_MOVE_TO_T3_LIVE: "1"
           STYAL_MOVE_TO_T3_EVIDENCE: ${{ runner.temp }}/move-first-boot-evidence
-        run: vp test run src/moveToT3/parentGuard.test.ts src/moveToT3/firstBoot.live.test.ts --reporter=verbose
+        run: vp test run src/moveToT3/parentGuard.test.ts src/moveToT3/networkPaths.test.ts src/moveToT3/firstBoot.test.ts src/moveToT3/firstBoot.live.test.ts --reporter=verbose
 
       - name: Keep stock's first-boot logs
         if: always()
