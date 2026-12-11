@@ -92,4 +92,25 @@ describe("obtainStockEngine", () => {
       expect(NodeFS.readFileSync(archive)).toEqual(published);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
+
+  it.effect("lets two moves that find the same damaged copy both end with the verified one", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const cacheDir = yield* fs.makeTempDirectoryScoped({ prefix: "engine-" });
+      NodeFS.writeFileSync(NodePath.join(cacheDir, asset.file), "damaged");
+      const bodies = { "upstream.test": published };
+
+      const archives = yield* Effect.all(
+        [obtain(cacheDir, bodies, []), obtain(cacheDir, bodies, [])],
+        { concurrency: 2 },
+      );
+
+      expect(archives).toEqual([
+        NodePath.join(cacheDir, asset.file),
+        NodePath.join(cacheDir, asset.file),
+      ]);
+      expect(NodeFS.readFileSync(archives[0])).toEqual(published);
+      expect(NodeFS.readdirSync(cacheDir)).toEqual([asset.file]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
 });

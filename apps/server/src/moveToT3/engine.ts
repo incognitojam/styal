@@ -69,7 +69,7 @@ const fileSha256 = Effect.fn("moveToT3.engine.fileSha256")(function* (path: stri
 
 /**
  * Returns the verified archive in `cacheDir`, downloading it when the cache has no good copy.
- * A copy is kept only when its size and SHA-256 match `asset`; anything else is deleted.
+ * A copy is used only when its size and SHA-256 match `asset`; anything else is replaced.
  */
 export const obtainStockEngine = Effect.fn("moveToT3.obtainStockEngine")(function* (input: {
   readonly cacheDir: string;
@@ -83,10 +83,9 @@ export const obtainStockEngine = Effect.fn("moveToT3.obtainStockEngine")(functio
   const { asset } = input;
   const archive = path.join(input.cacheDir, asset.file);
   yield* fs.makeDirectory(input.cacheDir, { recursive: true, mode: 0o700 });
-  if (yield* fs.exists(archive)) {
-    if ((yield* fileSha256(archive)) === asset.sha256) return archive;
-    yield* fs.remove(archive);
-  }
+  // A damaged copy stays until a verified one is renamed over it, so a second move reading the
+  // cache at the same time never loses a copy the first one just published.
+  if ((yield* fs.exists(archive)) && (yield* fileSha256(archive)) === asset.sha256) return archive;
   const failures: string[] = [];
   for (const source of input.sources) {
     const host = new URL(source).host;
