@@ -31,6 +31,7 @@ jobs:
       test_server: ${{ steps.filter.outputs.test_server }}
       test_device_windows: ${{ steps.filter.outputs.test_device_windows }}
       test_cleanup_windows: ${{ steps.filter.outputs.test_cleanup_windows }}
+      test_move_first_boot: ${{ steps.filter.outputs.test_move_first_boot }}
       test_web_1: ${{ steps.filter.outputs.test_web_1 }}
       test_web_2: ${{ steps.filter.outputs.test_web_2 }}
       test_web_3: ${{ steps.filter.outputs.test_web_3 }}
@@ -726,9 +727,43 @@ jobs:
         working-directory: apps/server
         run: vp test run src/worktreeCleanup/Windows.test.ts src/worktreeCleanup/Sweep.test.ts src/worktreeCleanup/Checkout.test.ts src/worktreeCleanup/CheckoutSweep.test.ts -t "[Ww]indows" --reporter=verbose
 
+  # Boots the published stock T3 Code engine on a converted fixture on each desktop platform.
+  # Windows is the one that matters most: it has no signals, so the stop goes over IPC.
+  test_move_first_boot:
+    name: Fork Test (Move first boot, ${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.test_move_first_boot == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-26, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      - name: Setup test dependencies
+        uses: ./.github/actions/setup-deps
+        with:
+          filters: |
+            @styal/cli...
+
+      - name: Boot the pinned stock engine on a converted home
+        working-directory: apps/server
+        env:
+          STYAL_MOVE_TO_T3_LIVE: "1"
+        run: vp test run src/moveToT3/firstBoot.live.test.ts --reporter=verbose
+
   test_server_required:
     name: Fork Test (Server)
-    needs: [changes, test_server, test_device_windows, test_cleanup_windows]
+    needs: [changes, test_server, test_device_windows, test_cleanup_windows, test_move_first_boot]
     if: ${{ always() && needs.changes.result != 'skipped' }}
     runs-on: ubuntu-24.04
     steps:

@@ -215,6 +215,14 @@ function decide(files, packages, full) {
             file,
           ),
         ),
+      // Downloads and boots the published stock engine, so only the move's own changes run it.
+      test_move_first_boot:
+        files !== null &&
+        files.some((file) =>
+          /^(apps\/server\/src\/(moveToT3\/|cli\/moveToT3\.ts)|\.github\/workflows\/fork-ci\.yml)/.test(
+            file,
+          ),
+        ),
       // Calibration also imports the web viewport layout directly.
       preview_calibration: has("@t3tools/desktop") || has("@t3tools/web"),
       test_web_1: web1,
