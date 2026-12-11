@@ -368,6 +368,17 @@ describe("first boot on the published stock engine", () => {
               enabled: false,
             });
           const bootLog = NodeFS.readFileSync(NodePath.join(stageDir, "first-boot.log"), "utf8");
+          // CI keeps stock's own log of each boot as evidence; it holds only the fixture's data.
+          if (environment.STYAL_MOVE_TO_T3_EVIDENCE) {
+            NodeFS.mkdirSync(environment.STYAL_MOVE_TO_T3_EVIDENCE, { recursive: true });
+            NodeFS.writeFileSync(
+              NodePath.join(
+                environment.STYAL_MOVE_TO_T3_EVIDENCE,
+                `first-boot-${platform}-${result.stop}.log`,
+              ),
+              bootLog,
+            );
+          }
           expect(bootLog).not.toMatch(/health check/i);
           // Stock did try to run Git in the repository, for the deleted thread's checkpoints, and
           // could not: the recording git inside it stayed unused.

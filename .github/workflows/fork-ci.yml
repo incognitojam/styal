@@ -759,7 +759,17 @@ jobs:
         working-directory: apps/server
         env:
           STYAL_MOVE_TO_T3_LIVE: "1"
+          STYAL_MOVE_TO_T3_EVIDENCE: ${{ runner.temp }}/move-first-boot-evidence
         run: vp test run src/moveToT3/parentGuard.test.ts src/moveToT3/firstBoot.live.test.ts --reporter=verbose
+
+      - name: Keep stock's first-boot logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: move-first-boot-${{ matrix.os }}
+          path: ${{ runner.temp }}/move-first-boot-evidence
+          if-no-files-found: ignore
+          retention-days: 14
 
   test_server_required:
     name: Fork Test (Server)
