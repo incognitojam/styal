@@ -299,6 +299,85 @@ describe("startParentGuard", () => {
   );
 
   it.live.skipIf(platform === "win32")(
+    "starts no engine until its watcher is in place, and none if it never is",
+    () =>
+      Effect.promise(async () => {
+        const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "parent-guard-"));
+        try {
+          const ran = NodePath.join(dir, "engine-ran");
+          // The watcher, started with the launcher's own arguments, ends before saying it watches.
+          const guard = await startParentGuard({
+            platform,
+            systemRoot,
+            launcher: [
+              "-e",
+              `if (process.env.T3_MOVE_LAUNCHER_WATCH === "1") process.exit(0); (${engineLauncher.toString()})(require)`,
+            ],
+          });
+          await expect(
+            guard.spawnEngine(
+              process.execPath,
+              ["-e", `require("node:fs").writeFileSync(${JSON.stringify(ran)}, "")`],
+              { stdio: ["ignore", "ignore", "ignore"] },
+            ),
+          ).rejects.toThrow("its watcher did not start");
+          await guard.closed;
+          expect(NodeFS.existsSync(ran)).toBe(false);
+        } finally {
+          NodeFS.rmSync(dir, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.live.skipIf(platform === "win32")(
+    "ends what it started when told to end, or loses the mover, the moment it is asked to start",
+    () =>
+      Effect.promise(async () => {
+        // `end` right behind the request to start the engine.
+        const told = await startParentGuard({ platform, systemRoot });
+        const starting = told.spawnEngine(process.execPath, idle, {
+          stdio: ["ignore", "ignore", "ignore"],
+        });
+        expect(await told.terminate(30_000)).toBe(true);
+        await Promise.allSettled([starting]);
+        // The mover's channel closing at the same moment.
+        const lost = await startParentGuard({ platform, systemRoot });
+        const losing = lost.spawnEngine(process.execPath, idle, {
+          stdio: ["ignore", "ignore", "ignore"],
+        });
+        lost.disarm();
+        await Promise.allSettled([losing]);
+        await lost.closed;
+        expect(await lost.terminate(30_000)).toBe(true);
+      }),
+  );
+
+  it.live.skipIf(platform === "win32")(
+    "ends the engine and what it started when its launcher is killed while it runs",
+    () =>
+      Effect.promise(async () => {
+        const guard = await startParentGuard({ platform, systemRoot });
+        // The engine's child, in its group, runs until it is signalled.
+        const engine = await guard.spawnEngine(
+          process.execPath,
+          [
+            "-e",
+            'require("node:child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], { stdio: ["ignore", "inherit", "ignore"] }).on("spawn", () => process.stdout.write("child\\n")); setInterval(() => {}, 1 << 30)',
+          ],
+          { stdio: ["ignore", "pipe", "ignore"] },
+        );
+        const output = engine.child.stdout!;
+        const closed = new Promise((resolve) => output.on("end", resolve));
+        await new Promise((resolve) => output.once("data", resolve));
+        output.resume();
+        engine.child.kill("SIGKILL");
+        // Closes only once the engine and its child, which hold the pipe too, have exited.
+        await closed;
+        expect(await guard.terminate(30_000)).toBe(true);
+      }),
+  );
+
+  it.live.skipIf(platform === "win32")(
     "keeps the engine's process group its own until it ends it from inside",
     () =>
       Effect.promise(async () => {

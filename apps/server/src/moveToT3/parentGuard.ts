@@ -245,9 +245,10 @@ function startPosixGuard(launcher: ReadonlyArray<string>, answerWithinMs: number
       const child = supervisor;
       if (child === undefined) return Promise.resolve(true);
       released = true;
-      // With the supervisor gone, nothing can end the group from inside or tell it ended.
-      if (!supervising) return Promise.resolve(false);
       const pgid = child.pid!;
+      // With the supervisor gone, the group can only be found to be empty, never ended.
+      if (!supervising)
+        return confirmWithin(withinMs, Promise.resolve(true), () => groupGone(pgid));
       return confirmWithin(
         withinMs,
         new Promise<boolean>((resolve) => {
@@ -305,85 +306,120 @@ export function engineLauncher(require: NodeJS.Require): void {
   const ignoreEndings = () => {
     for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.on(signal, () => {});
   };
+  const exitOf = (child: NodeChildProcess.ChildProcess) =>
+    new Promise<void>((resolve) => {
+      if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null)
+        return resolve();
+      child.once("exit", () => resolve());
+    });
+  const within = (promise: Promise<unknown>, ms: number) =>
+    Promise.race([promise, new Promise((resolve) => setTimeout(resolve, ms))]);
   // A watcher in the group: if the launcher that started it goes, it ends the group.
   if (process.env.T3_MOVE_LAUNCHER_WATCH === "1") {
     ignoreEndings();
     process.on("message", () => {});
     process.once("disconnect", () => process.kill(0, "SIGKILL"));
+    // Only now does losing the launcher end the group.
+    process.send?.({ watching: true });
     return;
   }
   let started = false;
+  // Told to end before the engine started, or lost the mover then.
+  let stopping = false;
   let endGroup: ((graceMs: number) => void) | undefined;
   process.once("disconnect", () => {
     if (!started) process.exit(1);
-    endGroup?.(5_000);
+    if (endGroup) endGroup(5_000);
+    else stopping = true;
   });
-  process.once("message", (go: { command: string; args: Array<string>; watch?: Array<string> }) => {
-    started = true;
-    const exitOf = (child: NodeChildProcess.ChildProcess) =>
-      new Promise<void>((resolve) => {
-        if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null)
-          return resolve();
-        child.once("exit", () => resolve());
+  process.once(
+    "message",
+    async (go: { command: string; args: Array<string>; watch?: Array<string> }) => {
+      started = true;
+      let engine: NodeChildProcess.ChildProcess | undefined;
+      process.on("message", (message: NodeChildProcess.Serializable) => {
+        const control = (message as { moveToT3Launcher?: unknown } | null)?.moveToT3Launcher;
+        if (control === "end") {
+          if (endGroup) endGroup(0);
+          else stopping = true;
+          return;
+        }
+        if (engine?.connected) engine.send(message, () => {});
       });
-    let watcher: NodeChildProcess.ChildProcess | undefined;
-    if (go.watch !== undefined) {
-      ignoreEndings();
-      // Started first, so the engine never runs without it.
-      watcher = spawn(process.execPath, go.watch, {
-        stdio: ["ignore", "ignore", "ignore", "ipc"],
-        env: { ...process.env, T3_MOVE_LAUNCHER_WATCH: "1" },
-      });
-      watcher.on("error", () => {});
-      if (watcher.pid === undefined) {
-        report({ failed: "its watcher did not start" }, () => process.exit(1));
-        return;
-      }
-    }
-    const engine = spawn(go.command, go.args, {
-      stdio: ["inherit", "inherit", "inherit", "ipc"],
-      detached: go.watch === undefined,
-      windowsHide: true,
-    });
-    if (go.watch !== undefined) {
-      const groupWatcher = watcher!;
-      let ending = false;
-      // Reaps the engine and the watcher, so the group is left with no one else's zombies,
-      // then signals what is left of it, this launcher included, from inside.
-      endGroup = (graceMs) => {
-        if (ending) return;
-        ending = true;
-        void (async () => {
-          if (graceMs > 0) {
-            process.kill(0, "SIGTERM");
-            await Promise.race([
-              exitOf(engine),
-              new Promise((resolve) => setTimeout(resolve, graceMs)),
-            ]);
-          }
-          engine.kill("SIGKILL");
+      let watcher: NodeChildProcess.ChildProcess | undefined;
+      if (go.watch !== undefined) {
+        ignoreEndings();
+        // In place before the engine starts, so the engine never runs without it.
+        const groupWatcher = spawn(process.execPath, go.watch, {
+          stdio: ["ignore", "ignore", "ignore", "ipc"],
+          env: { ...process.env, T3_MOVE_LAUNCHER_WATCH: "1" },
+        });
+        groupWatcher.on("error", () => {});
+        const watching = await new Promise<boolean>((resolve) => {
+          const timer = setTimeout(() => resolve(false), 15_000);
+          groupWatcher.once("message", (message: { watching?: boolean } | null) => {
+            clearTimeout(timer);
+            resolve(message?.watching === true);
+          });
+          groupWatcher.once("exit", () => {
+            clearTimeout(timer);
+            resolve(false);
+          });
+        });
+        if (!watching || stopping || !process.connected) {
           groupWatcher.kill("SIGKILL");
-          await Promise.all([exitOf(engine), exitOf(groupWatcher)]);
-          process.kill(0, "SIGKILL");
-        })();
-      };
-    }
-    engine.once("spawn", () => report({ started: engine.pid }));
-    engine.on("error", (error) => {
-      if (engine.pid !== undefined) return;
-      report({ failed: error.message }, () => (endGroup ? endGroup(0) : process.exit(1)));
-    });
-    engine.once("exit", (code, signal) =>
-      report({ exited: { code, signal } }, () => {
-        if (endGroup === undefined) process.exit(code ?? 1);
-      }),
-    );
-    process.on("message", (message: NodeChildProcess.Serializable) => {
-      const control = (message as { moveToT3Launcher?: unknown } | null)?.moveToT3Launcher;
-      if (control === "end") return endGroup?.(0);
-      if (engine.connected) engine.send(message, () => {});
-    });
-  });
+          await within(exitOf(groupWatcher), 5_000);
+          report({ failed: watching ? "it was stopped first" : "its watcher did not start" }, () =>
+            process.exit(1),
+          );
+          return;
+        }
+        watcher = groupWatcher;
+      }
+      const child = spawn(go.command, go.args, {
+        stdio: ["inherit", "inherit", "inherit", "ipc"],
+        detached: go.watch === undefined,
+        windowsHide: true,
+      });
+      engine = child;
+      if (watcher !== undefined) {
+        const groupWatcher = watcher;
+        let ending = false;
+        // Reaps the engine and then the watcher, so the group is left with no one else's zombies,
+        // then signals what is left of it, this launcher included, from inside. The watcher stays
+        // until the engine is reaped, so until then another member would end the group; each wait
+        // has a deadline, and the group is signalled when it passes regardless.
+        endGroup = (graceMs) => {
+          if (ending) return;
+          ending = true;
+          void (async () => {
+            if (graceMs > 0) {
+              process.kill(0, "SIGTERM");
+              await within(exitOf(child), graceMs);
+            }
+            child.kill("SIGKILL");
+            await within(exitOf(child), 5_000);
+            groupWatcher.kill("SIGKILL");
+            await within(exitOf(groupWatcher), 5_000);
+            process.kill(0, "SIGKILL");
+          })();
+        };
+        // A watcher lost while the engine runs leaves no one else to end the group.
+        groupWatcher.once("exit", () => endGroup?.(0));
+      }
+      child.once("spawn", () => report({ started: child.pid }));
+      child.on("error", (error) => {
+        if (child.pid !== undefined) return;
+        report({ failed: error.message }, () => (endGroup ? endGroup(0) : process.exit(1)));
+      });
+      child.once("exit", (code, signal) =>
+        report({ exited: { code, signal } }, () => {
+          if (endGroup === undefined) process.exit(code ?? 1);
+        }),
+      );
+      if (stopping) endGroup?.(process.connected ? 0 : 5_000);
+    },
+  );
 }
 
 /** What the launcher tells the mover. */
