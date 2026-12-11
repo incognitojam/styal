@@ -20,6 +20,7 @@ import * as Schema from "effect/Schema";
 import * as Result from "effect/Result";
 import * as Issue from "effect/SchemaIssue";
 import * as C from "./packages/contracts/src/orchestrationV2.ts";
+import { builtInSecretProviderDefinitions } from "./packages/secret-provider-definitions/src/registry.ts";
 import { CursorSettings } from "./packages/provider-cursor/src/settings.ts";
 import { FxSettings } from "./packages/provider-fx/src/settings.ts";
 import { PiSettings } from "./packages/provider-pi/src/settings.ts";
@@ -152,12 +153,18 @@ export function checkStock(db, settingsPath, progress) {
       readInstanceBinaryPaths(readMcpServerSnippets(file)),
     );
     decode(LegacyProviderSettingsJson.to)(file);
+    function checkConfig(schema, config, path) {
+      const result = Schema.decodeUnknownResult(schema)(config);
+      if (Result.isFailure(result)) invalid(path + " " + fieldPath(schema, result.failure.issue));
+    }
     for (const { driver, config } of Object.values(settings.providerInstances)) {
       const schema = driverSchemas.get(driver);
-      if (!schema) continue;
-      const result = Schema.decodeUnknownResult(schema)(config ?? {});
-      if (Result.isFailure(result))
-        invalid("$.providerInstances " + driver + " " + fieldPath(schema, result.failure.issue));
+      if (schema) checkConfig(schema, config ?? {}, "$.providerInstances " + driver);
+    }
+    for (const { kind, config } of Object.values(settings.secretProviders)) {
+      const definition = builtInSecretProviderDefinitions.find(kind);
+      if (definition)
+        checkConfig(definition.configSchema, config, "$.secretProviders " + definition.kind);
     }
     for (const [t, s] of Object.entries(tables)) {
       table = "orchestration_v2_projection_" + t;

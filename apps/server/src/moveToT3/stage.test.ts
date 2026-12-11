@@ -320,8 +320,11 @@ describe("stageMoveToT3", () => {
             "CREATE TABLE styal_legacy_v1_rederived_items (turn_item_id TEXT PRIMARY KEY);",
         );
         const env = { name: "OPENAI_API_KEY", value: "", sensitive: true, valueRedacted: true };
-        const reference = { provider: "vault", reference: "synthetic/item" };
-        const secretProviders = { vault: { kind: "fixture", label: "Fixture" } };
+        const reference = { provider: "vault", reference: "op://fixture/item/field" };
+        const secretProviders = {
+          vault: { kind: "one_password", label: "Fixture", config: { account: "fixture-account" } },
+          other: { kind: "fixture", label: "Unknown kind" },
+        };
         home.writeSettings({
           providerInstances: {
             "codex-work": {
@@ -545,6 +548,21 @@ describe("stageMoveToT3", () => {
       settings: () => ({ projectSettingsFolded: true, defaultRuntimeMode: "not-a-mode" }),
       step: "stock-shape",
       label: "settings.json $.defaultRuntimeMode",
+    },
+    {
+      name: "malformed 1Password account",
+      settings: () => ({
+        projectSettingsFolded: true,
+        secretProviders: {
+          "private-canary": {
+            kind: "one_password",
+            label: "private-canary",
+            config: { account: "private-canary invalid" },
+          },
+        },
+      }),
+      step: "stock-shape",
+      label: "settings.json $.secretProviders one_password $.account",
     },
     ...Object.entries({
       codex: "binaryPath",

@@ -7,7 +7,9 @@ mkdir -p .scratch
 git check-ignore -q .scratch
 work=$(mktemp -d "$PWD/.scratch/stock-decoder-XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-git archive "$tag" packages/contracts packages/shared 'packages/provider-*/src/settings.ts' patches/effect@4.2.0.patch LICENSE tsconfig.base.json tsconfig.effect.json | tar x -C "$work"
+git archive "$tag" packages/contracts packages/shared 'packages/provider-*/src/settings.ts' \
+  packages/secret-provider-{core,definitions,onepassword} \
+  patches/effect@4.2.0.patch LICENSE tsconfig.base.json tsconfig.effect.json | tar x -C "$work"
 if [[ $# -gt 0 ]]; then
   cp "$1" "$work/effect.tgz"
 else
@@ -18,8 +20,9 @@ digest=$(openssl dgst -sha512 -binary "$work/effect.tgz" | openssl base64 -A)
 mkdir -p "$work/node_modules/effect" "$work/node_modules/@t3tools"
 tar xzf "$work/effect.tgz" -C "$work/node_modules/effect" --strip-components=1
 patch -s -p1 -d "$work/node_modules/effect" < "$work/patches/effect@4.2.0.patch"
-ln -s ../../packages/contracts "$work/node_modules/@t3tools/contracts"
-ln -s ../../packages/shared "$work/node_modules/@t3tools/shared"
+for package in contracts shared secret-provider-core secret-provider-onepassword; do
+  ln -s "../../packages/$package" "$work/node_modules/@t3tools/$package"
+done
 cp scripts/move-to-t3/decoder.mjs "$work/decoder.mjs"
 # These pure definitions are private to the tagged server. Extract them without loading its services.
 git show "$tag:apps/server/src/serverSettings.ts" > "$work/serverSettings.ts"
