@@ -301,7 +301,9 @@ describe("first boot on the published stock engine", () => {
             ["rev-parse", "--path-format=absolute", "--git-common-dir"],
             { cwd: home.repo, env: { SystemRoot: environment.SystemRoot, PATH: home.bin } },
           );
-          expect(NodeFS.readFileSync(home.calls, "utf8")).toContain("repo-local git rev-parse");
+          expect(NodeFS.readFileSync(home.calls, "utf8")).toContain(
+            "repo-local git --path-format=absolute",
+          );
           NodeFS.rmSync(home.calls);
         }
         const before = outside();
