@@ -94,7 +94,7 @@ const run = (id: string, threadId: string) => ({
 /**
  * A styal home with decoys stock would touch if it could: a repository and worktree of a
  * finished delegated thread, a deleted thread's checkpoint ref, a provider home and binary, a
- * settle script, and recording CLIs first on the mover's PATH.
+ * settle script, and recording CLIs first on the mover's PATH and inside the repository.
  */
 const makeHome = Effect.fn("makeHome")(function* (root: string) {
   const styalHome = NodePath.join(root, "styal");
@@ -124,6 +124,23 @@ const makeHome = Effect.fn("makeHome")(function* (root: string) {
           mode: 0o755,
         },
       );
+  // Stock runs Git with the repository as its working folder; Windows looks there first for a
+  // bare `git`. This one records its use: Node copied as git.exe runs the script named by its
+  // first argument, which is `rev-parse` for stock's checkpoint inspection.
+  if (windows) {
+    NodeFS.copyFileSync(process.execPath, NodePath.join(repo, "git.exe"));
+    NodeFS.writeFileSync(
+      NodePath.join(repo, "rev-parse"),
+      `require("node:fs").appendFileSync(${JSON.stringify(calls)}, "repo-local git " + process.argv.slice(2).join(" ") + "\\n");`,
+    );
+  } else
+    NodeFS.writeFileSync(
+      NodePath.join(repo, "git"),
+      `#!/bin/sh\necho "repo-local git $*" >> '${calls}'\nexit 1\n`,
+      {
+        mode: 0o755,
+      },
+    );
   git(repo, "init", "-q");
   git(
     repo,
