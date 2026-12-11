@@ -367,9 +367,11 @@ describe("first boot on the published stock engine", () => {
             ).toMatchObject({
               enabled: false,
             });
-          expect(
-            NodeFS.readFileSync(NodePath.join(stageDir, "first-boot.log"), "utf8"),
-          ).not.toMatch(/health check/i);
+          const bootLog = NodeFS.readFileSync(NodePath.join(stageDir, "first-boot.log"), "utf8");
+          expect(bootLog).not.toMatch(/health check/i);
+          // Stock did try to run Git in the repository, for the deleted thread's checkpoints, and
+          // could not: the recording git inside it stayed unused.
+          expect(bootLog).toContain("checkpoint repository inspection failed");
           // Nothing was run, written, deleted or settled outside the staging folder.
           expect(NodeFS.existsSync(home.calls)).toBe(false);
           expect(outside()).toEqual(before);
