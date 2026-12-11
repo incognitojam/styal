@@ -1,3 +1,4 @@
+import { cliArchivePlatformKey } from "@t3tools/shared/cliRelease";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Console from "effect/Console";
 import * as DateTime from "effect/DateTime";
@@ -7,7 +8,16 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { Command, Flag } from "effect/cli";
+import { FetchHttpClient } from "effect/http";
 
+import { isInside } from "../moveToT3/convert.ts";
+import {
+  STOCK_ENGINE_ASSETS,
+  STOCK_ENGINE_SOURCES,
+  type StockEngineAsset,
+  obtainStockEngine,
+} from "../moveToT3/engine.ts";
+import { findStockManagedPolicy, firstBootStock } from "../moveToT3/firstBoot.ts";
 import { MoveToT3Failed, MoveToT3Refusal } from "../moveToT3/refusal.ts";
 import { stageMoveToT3 } from "../moveToT3/stage.ts";
 import { expandHomePath, resolveBaseDir } from "../os-jank.ts";
@@ -32,6 +42,11 @@ export const runMoveToT3Stage = Effect.fn("cli.moveToT3.stage")(function* (input
   readonly t3Home: Option.Option<string>;
   readonly allowSettleScripts: boolean;
   readonly rehearsal: boolean;
+  /** Returns the verified engine archive, cached in `cacheDir`. */
+  readonly obtainEngine: (
+    cacheDir: string,
+    asset: StockEngineAsset,
+  ) => ReturnType<typeof obtainStockEngine>;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -46,6 +61,29 @@ export const runMoveToT3Stage = Effect.fn("cli.moveToT3.stage")(function* (input
   const stateDir = path.join(styalHome, "userdata");
   if (!(yield* fs.exists(stateDir)))
     return yield* refusal(`No styal data at ${stateDir}. Pass --base-dir for another styal home.`);
+  const platform = yield* HostProcess.Platform;
+  const platformKey = cliArchivePlatformKey(platform, yield* HostProcess.Architecture);
+  if (platformKey === undefined)
+    return yield* refusal(
+      `T3 Code publishes no engine for ${platform} on ${yield* HostProcess.Architecture}, so the move cannot check your data. Nothing changed.`,
+    );
+  const otherStyalHomes = [path.join(homeDir, ".styal"), environment.STYAL_HOME ?? ""].filter(
+    (home) => home.trim().length > 0,
+  );
+  const moveRoot = path.join(t3Home, ".styal-move");
+  if ([styalHome, ...otherStyalHomes].some((home) => isInside(home, moveRoot)))
+    return yield* refusal(
+      `The T3 Code home ${t3Home} is inside styal's data. Choose another with --t3-home.`,
+    );
+  const stockPolicy = yield* findStockManagedPolicy(platform);
+  if (stockPolicy !== undefined)
+    return yield* new MoveToT3Refusal({
+      detail: `An administrator manages T3 Code on this machine with the policy at ${stockPolicy}. T3 Code applies it whenever it starts, including the one start that checks your data, where it could turn back on what the move keeps off, such as pulling or cleaning up your repositories. Ask the administrator to remove it for the move. Nothing changed.`,
+      report: ["A T3 Code managed policy applies on this machine."],
+    });
+  // Preflight: the engine is fetched and checked while styal may still be running.
+  const asset = STOCK_ENGINE_ASSETS[platformKey];
+  const archive = yield* input.obtainEngine(path.join(moveRoot, "engine"), asset);
   const stopped = (detail: string) =>
     Effect.fail(
       refusal(
@@ -70,14 +108,11 @@ export const runMoveToT3Stage = Effect.fn("cli.moveToT3.stage")(function* (input
       report: ["A styal managed policy applies; T3 Code reads only its own."],
     });
   const attempt = DateTime.formatIso(yield* DateTime.now).replace(/[:.]/g, "-");
-  const platform = yield* HostProcess.Platform;
-  return yield* Effect.tryPromise({
+  const staged = yield* Effect.tryPromise({
     try: () =>
       stageMoveToT3({
         styalHome,
-        otherStyalHomes: [path.join(homeDir, ".styal"), environment.STYAL_HOME ?? ""].filter(
-          (home) => home.trim().length > 0,
-        ),
+        otherStyalHomes,
         t3Home,
         allowSettleScripts: input.allowSettleScripts,
         rehearsal: input.rehearsal,
@@ -90,12 +125,25 @@ export const runMoveToT3Stage = Effect.fn("cli.moveToT3.stage")(function* (input
     catch: (cause) => (isRefusal(cause) ? cause : new MoveToT3Failed({ cause })),
     // The lock must outlive every copy; an interrupt waits for staging to stop.
   }).pipe(Effect.uninterruptible);
+  const booted = yield* firstBootStock({
+    stageDir: staged.stageDir,
+    archive,
+    asset,
+    platform,
+    environment,
+    protectedValues: staged.protectedValues,
+    // @effect-diagnostics-next-line globalConsole:off
+    log: (line) => console.log(line),
+  });
+  return { ...staged, ...booted, moveRoot };
 }, Effect.scoped);
 
 export const moveToT3Command = Command.make("move-to-t3", {
   baseDir: baseDirFlag,
   stageOnly: Flag.Boolean("stage-only").pipe(
-    Flag.withDescription("Build the T3 Code home in a staging folder and change nothing else."),
+    Flag.withDescription(
+      "Build and verify the T3 Code home in a staging folder and change nothing else.",
+    ),
     Flag.withDefault(false),
   ),
   t3Home: Flag.String("t3-home").pipe(
@@ -118,14 +166,31 @@ export const moveToT3Command = Command.make("move-to-t3", {
     Effect.gen(function* () {
       if (!flags.stageOnly)
         return yield* refusal("Only `styal move-to-t3 --stage-only` is available in this build.");
-      const { stageDir } = yield* runMoveToT3Stage(flags).pipe(
-        Effect.provide(ManagedPolicy.layer),
+      const result = yield* runMoveToT3Stage({
+        ...flags,
+        obtainEngine: (cacheDir, asset) =>
+          obtainStockEngine({
+            cacheDir,
+            asset,
+            sources: STOCK_ENGINE_SOURCES,
+            // @effect-diagnostics-next-line globalConsole:off
+            log: (line) => console.log(line),
+          }),
+      }).pipe(
+        Effect.provide([
+          ManagedPolicy.layer,
+          ManagedPolicy.windowsRegistryLayer,
+          FetchHttpClient.layer,
+        ]),
         Effect.catchTags({
           ManagedPolicyFileError: (error) => Effect.fail(refusal(error.message)),
         }),
       );
       yield* Console.log(
-        `Staged in ${stageDir}. Nothing outside it changed; styal is untouched and can be started again.\nThe staged data passed the T3 Code v0.1.14 schema checks. First boot is still pending.`,
+        [
+          `Staged in ${result.stageDir}. The move wrote only inside ${result.moveRoot} and a private temporary folder it removed; styal is untouched and can be started again.`,
+          `T3 Code v0.1.14 upgraded the staged copy to its migration ${result.ledger}, settled ${result.threadsSettledAtFirstBoot} finished threads and was stopped ${result.stop === "graceful" ? "cleanly" : "by force"}. It could find no git, gh or agent program and had every provider turned off; it read, but could not change, your project folders. The result passed T3 Code's own data checks, its recovery checks and a row-by-row comparison with styal's data.`,
+        ].join("\n"),
       );
     }).pipe(
       // A refusal is an answer, not a crash: print it without a stack trace.

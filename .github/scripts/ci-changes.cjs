@@ -215,6 +215,15 @@ function decide(files, packages, full) {
             file,
           ),
         ),
+      // Downloads and boots the published stock engine: only for the move, the shared code its
+      // containment rests on, and this gate; an unclassified diff runs it.
+      test_move_first_boot:
+        files === null ||
+        files.some((file) =>
+          /^(apps\/server\/src\/(moveToT3\/|cli\/moveToT3\.ts|policy\/ManagedPolicy\.ts|persistence\/)|packages\/shared\/src\/(cliRelease|managedPolicyFile|nodeSqliteClient|Net)\.ts|scripts\/move-to-t3\/|\.github\/(workflows\/fork-ci\.yml|scripts\/ci-changes\.cjs))/.test(
+            file,
+          ),
+        ),
       // Calibration also imports the web viewport layout directly.
       preview_calibration: has("@t3tools/desktop") || has("@t3tools/web"),
       test_web_1: web1,

@@ -17,6 +17,22 @@ const stockRecoveryChecks = {
   "pending-settle-scripts": `SELECT 1 FROM pending_settle_scripts LIMIT 1`,
 } as const;
 
+/** The first of stock's recovery and dispatch checks that finds a row, by name. */
+export function firstOutstandingRecovery(db: NodeSqlite.DatabaseSync) {
+  let found: string | undefined;
+  const check = (name: string, sql: string) => {
+    if (found === undefined && db.prepare(sql).get()) found = name;
+  };
+  forEachStockRecoveryQuery((name, query) => check(name, `SELECT 1 FROM (${query}) LIMIT 1`));
+  const migration = db.prepare("SELECT max(migration_id) AS n FROM effect_sql_migrations").get();
+  for (const [name, sql] of Object.entries(stockRecoveryChecks)) {
+    // Stock creates this queue at migration 129 on first boot.
+    if (name === "pending-settle-scripts" && Number(migration?.n) < 129) continue;
+    check(name, sql);
+  }
+  return found;
+}
+
 export function checkStockHome(
   userdata: string,
   progress: (table: string, rows: number, skipped: number) => void,
@@ -32,20 +48,12 @@ export function checkStockHome(
         detail: "T3 Code v0.1.14 could not read the staged data. See move-report.txt: " + issue,
         report: [issue],
       });
-    const check = (name: string, sql: string) => {
-      if (db.prepare(sql).get())
-        throw new MoveToT3Refusal({
-          detail: "Staged data would trigger stock recovery: " + name,
-          report: [name],
-        });
-    };
-    forEachStockRecoveryQuery((name, query) => check(name, `SELECT 1 FROM (${query}) LIMIT 1`));
-    const migration = db.prepare("SELECT max(migration_id) AS n FROM effect_sql_migrations").get();
-    for (const [name, sql] of Object.entries(stockRecoveryChecks)) {
-      // Stock creates this queue at migration 129 on first boot.
-      if (name === "pending-settle-scripts" && Number(migration?.n) < 129) continue;
-      check(name, sql);
-    }
+    const outstanding = firstOutstandingRecovery(db);
+    if (outstanding !== undefined)
+      throw new MoveToT3Refusal({
+        detail: "Staged data would trigger stock recovery: " + outstanding,
+        report: [outstanding],
+      });
   } finally {
     db.close();
   }

@@ -34,10 +34,8 @@ export interface StageInput {
 export interface StageResult {
   readonly stageDir: string;
   readonly userdataDir: string;
+  readonly protectedValues: number;
 }
-
-/** Written last; a staging folder without it is incomplete and must not be used. */
-export const STAGE_COMPLETE_FILE = "stage-complete.json";
 
 // Stock's sparse rewrite can drop these, so they are explicit: automatic behaviour stays off.
 // The preview tunnel is stock's alone; styal never exposed loopback ports to clients.
@@ -658,15 +656,8 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
     // A writer that ignores styal's lock would have changed these while they were carried.
     step = "recheck";
     if (!unchanged()) throw refuse(changed);
-    step = "complete";
-    NodeFS.writeFileSync(
-      NodePath.join(stageDir, STAGE_COMPLETE_FILE),
-      JSON.stringify({ counts: JSON.parse(counts[1]!), protectedValues: slots.size }, null, 2) +
-        "\n",
-      { flag: "wx", mode: 0o600 },
-    );
     log(`Carried attachments, provider folders, settings and ${slots.size} protected values.`);
-    return { stageDir, userdataDir };
+    return { stageDir, userdataDir, protectedValues: slots.size };
   } catch (error) {
     const lines = isRefusal(error) ? error.report : [`Failed: ${describeError(error)}`];
     try {
