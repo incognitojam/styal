@@ -2,25 +2,12 @@
 // @effect-diagnostics globalTimers:off
 // Plain Node, so a test's stand-in parent process can load it directly.
 import * as NodeChildProcess from "node:child_process";
-import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
 import * as NodeSea from "node:sea";
-import type * as NodeStream from "node:stream";
 
 /** How long the guard may take to answer each step of its setup. */
 const SETUP_WITHIN_MS = 15_000;
 const GROUP_CHECK_MS = 50;
-
-/** The first of `paths` this process may run, so nothing is looked up on PATH. */
-const fixedProgram = (paths: ReadonlyArray<string>) =>
-  paths.find((path) => {
-    try {
-      NodeFS.accessSync(path, NodeFS.constants.X_OK);
-      return true;
-    } catch {
-      return false;
-    }
-  });
 
 /**
  * Whether process group `pgid` has no process left, as this process's kernel tells it: signal 0
@@ -35,43 +22,11 @@ export const groupGone = (pgid: number) => {
   }
 };
 
-/**
- * On macOS and Linux the mover's child is this supervisor, leading a process group of its own.
- * It starts the engine as its child in that group and reaps it, says when it started and how it
- * exited, and ends the group from inside: at once when the mover says `end`, or with a moment's
- * grace when the mover's pipe closes. Then it is the mover's to reap. Builtins only, and `sleep`.
- */
-const posixLauncher = (sleep: string | undefined) =>
-  [
-    '"$0" "$@" 4<&- 5>&- &',
-    "stock=$!",
-    "exec 3>&-",
-    "ending=",
-    "trap 'ending=end' USR1",
-    "trap 'ending=gone' USR2",
-    "trap '' PIPE INT HUP TERM",
-    // Reads the mover's pipe and tells this shell, which waits on the engine meanwhile.
-    "(",
-    '  while read -r cmd <&4; do [ "$cmd" = end ] && { kill -s USR1 $$; exit 0; }; done',
-    "  kill -s USR2 $$",
-    ") </dev/null >/dev/null 2>&1 5>&- &",
-    "reader=$!",
-    '[ -n "$reader" ] || kill -s KILL 0',
-    "exec 4<&- </dev/null >/dev/null 2>&1",
-    'echo "started $stock" >&5',
-    'wait "$stock"',
-    "status=$?",
-    '[ -n "$ending" ] || { echo "exited $status" >&5; wait "$reader"; }',
-    'wait "$reader"',
-    `[ "$ending" = end ] || { kill -s TERM 0; ${sleep ? `'${sleep}' 5; ` : ""}}`,
-    "kill -s KILL 0",
-  ].join("\n");
-
 /** The engine as the guard started it. */
 export interface GuardedEngine {
   /** The engine's own process id. */
   readonly pid: number;
-  /** The process the mover talks to and watches: the engine, or on Windows its launcher. */
+  /** The process the mover talks to and watches: the engine's launcher. */
   readonly child: NodeChildProcess.ChildProcess;
   /** Sends `message` towards the engine; nothing tells whether it arrives. */
   readonly send: (message: NodeChildProcess.Serializable) => void;
@@ -168,39 +123,99 @@ const within = <A>(promise: Promise<A>, ms: number, fallback: A) =>
 export function startParentGuard(input: {
   readonly platform: NodeJS.Platform;
   readonly systemRoot: string | undefined;
-  /** The POSIX shell or the Windows kernel32; tests point it elsewhere to see a guard fail. */
+  /** The Windows kernel32; tests point it elsewhere to see a guard fail. */
   readonly unavailable?: boolean;
   /** Lets tests see Windows refuse to put the engine's launcher in the job. */
   readonly unassignable?: boolean;
-  /** Arguments that start the Windows launcher; tests put a misbehaving one in its place. */
+  /** Arguments that start the launcher; tests put a misbehaving one in its place. */
   readonly launcher?: ReadonlyArray<string>;
-  /** How long the Windows launcher may take to report the engine's start. */
+  /** How long the launcher may take to report the engine's start. */
   readonly answerWithinMs?: number;
 }): Promise<ParentGuard> {
+  const launcher =
+    input.launcher ??
+    (NodeSea.isSea()
+      ? ["__move-engine-launcher"]
+      : ["-e", `(${engineLauncher.toString()})(require)`]);
+  const answerWithinMs = input.answerWithinMs ?? SETUP_WITHIN_MS;
   return input.platform === "win32"
     ? startWindowsGuard({
         library: input.unavailable ? "t3-missing-kernel32.dll" : "kernel32.dll",
         unassignable: input.unassignable === true,
-        launcher: input.launcher,
-        answerWithinMs: input.answerWithinMs ?? SETUP_WITHIN_MS,
+        launcher,
+        answerWithinMs,
       })
-    : startPosixGuard(input.unavailable ? "/missing/sh" : "/bin/sh");
+    : Promise.resolve(startPosixGuard(launcher, answerWithinMs));
 }
 
-function startPosixGuard(shell: string): Promise<ParentGuard> {
-  try {
-    NodeFS.accessSync(shell, NodeFS.constants.X_OK);
-  } catch (error) {
-    return Promise.reject(
-      new Error(
-        `The move's guard process could not start: ${error instanceof Error ? error.message : String(error)}`,
-      ),
-    );
-  }
-  // A `sleep` at a fixed path, so the supervisor never looks one up; without one it does not wait.
-  const launcher = posixLauncher(fixedProgram(["/bin/sleep", "/usr/bin/sleep"]));
+/** Starts the launcher, this process's own runtime in a mode of its own, which starts nothing until told to. */
+const spawnLauncher = (
+  launcher: ReadonlyArray<string>,
+  options: NodeChildProcess.SpawnOptions & { readonly stdio: Array<unknown> },
+) =>
+  NodeChildProcess.spawn(process.execPath, launcher, {
+    ...options,
+    stdio: [0, 1, 2].map((fd) => options.stdio[fd] ?? "ignore").concat("ipc"),
+    // Its own process group, and on Windows outside Node's own job.
+    detached: true,
+  } as NodeChildProcess.SpawnOptions);
+
+/** Tells a started launcher to start the engine, and resolves once it reports the engine's id. */
+const launch = (
+  child: NodeChildProcess.ChildProcess,
+  go: {
+    readonly command: string;
+    readonly args: ReadonlyArray<string>;
+    readonly watch?: ReadonlyArray<string>;
+  },
+  answerWithinMs: number,
+): Promise<GuardedEngine> => {
+  let failure = "its launcher did not report it started";
+  child.on("error", (error) => {
+    if (child.pid === undefined) failure = error.message;
+  });
+  const gone = goneOf(child);
+  let started: (pid: number | undefined) => void = () => {};
+  const startedPid = new Promise<number | undefined>((resolve) => {
+    started = resolve;
+  });
+  let reportExit: (exit: EngineExit | undefined) => void = () => {};
+  const exited = new Promise<EngineExit | undefined>((resolve) => {
+    reportExit = resolve;
+  });
+  child.on("message", (message: { moveToT3Launcher?: LauncherReport } | null) => {
+    const report = message?.moveToT3Launcher;
+    if (report?.started !== undefined) started(report.started);
+    if (report?.failed !== undefined) failure = report.failed;
+    if (report?.exited !== undefined) reportExit(report.exited);
+  });
+  void gone.then(() => {
+    started(undefined);
+    reportExit(undefined);
+  });
+  child.send(go, (error: Error | null) => {
+    if (error !== null) started(undefined);
+  });
+  return within(startedPid, answerWithinMs, undefined).then((pid) => {
+    if (pid === undefined) throw new Error(`T3 Code could not be started: ${failure}.`);
+    return {
+      pid,
+      child,
+      send: (message) => {
+        if (child.connected) child.send(message, () => {});
+      },
+      exited,
+    };
+  });
+};
+
+/**
+ * On macOS and Linux the launcher leads a process group of its own: it starts a watcher, then the
+ * engine, both its children in that group, reaps them, and ends the group from inside, at once on
+ * `end` or with a moment's grace once this process is gone. Then it is this process's to reap.
+ */
+function startPosixGuard(launcher: ReadonlyArray<string>, answerWithinMs: number): ParentGuard {
   let supervisor: NodeChildProcess.ChildProcess | undefined;
-  let lifeline: (NodeStream.Writable & { unref?: () => void }) | undefined;
   let released = false;
   let supervising = false;
   let supervisorGone: Promise<void> = Promise.resolve();
@@ -212,68 +227,19 @@ function startPosixGuard(shell: string): Promise<ParentGuard> {
   const closed = new Promise<void>((resolve) => {
     resolveClosed = resolve;
   });
-  return Promise.resolve({
+  return {
     spawnEngine: (command, args, options) => {
-      const child = NodeChildProcess.spawn(shell, ["-c", launcher, command, ...args], {
-        ...options,
-        // Descriptor 4 carries the mover's words to the supervisor, 5 its reports back.
-        stdio: [0, 1, 2, 3].map((fd) => options.stdio[fd] ?? "ignore").concat("pipe", "pipe"),
-        // Its own process group, which the engine joins.
-        detached: true,
-      } as NodeChildProcess.SpawnOptions);
+      const child = spawnLauncher(launcher, options);
       supervisor = child;
-      let failure = "its supervisor did not report it started";
-      child.on("error", (error) => {
-        if (child.pid === undefined) failure = error.message;
-      });
-      const pipes = child.stdio as Array<unknown>;
-      lifeline = pipes[4] as NodeStream.Writable;
-      const reports = pipes[5] as NodeStream.Readable;
-      lifeline.on("error", () => {});
-      reports.on("error", () => {});
       supervising = true;
       // Node reaps it, so once it has exited its group holds only what others left unreaped.
       supervisorGone = goneOf(child);
-      let started: (pid: number | undefined) => void = () => {};
-      const startedPid = new Promise<number | undefined>((resolve) => {
-        started = resolve;
-      });
-      let reportExit: (exit: EngineExit | undefined) => void = () => {};
-      const exited = new Promise<EngineExit | undefined>((resolve) => {
-        reportExit = resolve;
-      });
       void supervisorGone.then(() => {
         supervising = false;
-        started(undefined);
-        reportExit(undefined);
         if (!released) resolveLost();
         resolveClosed();
       });
-      reports.setEncoding("utf8");
-      let partial = "";
-      reports.on("data", (chunk: string) => {
-        const lines = (partial + chunk).split("\n");
-        partial = lines.pop()!;
-        for (const line of lines) {
-          const [word, value] = line.split(" ");
-          if (word === "started") started(Number(value));
-          if (word === "exited") reportExit({ code: Number(value), signal: null });
-        }
-      });
-      // Its pipes may not keep this process alive; its own exit is what is waited on.
-      lifeline.unref?.();
-      (reports as NodeStream.Readable & { unref?: () => void }).unref?.();
-      return within(startedPid, SETUP_WITHIN_MS, undefined).then((pid) => {
-        if (pid === undefined) throw new Error(`T3 Code could not be started: ${failure}.`);
-        return {
-          pid,
-          child,
-          send: (message) => {
-            if (child.connected) child.send(message, () => {});
-          },
-          exited,
-        };
-      });
+      return launch(child, { command, args, watch: launcher }, answerWithinMs);
     },
     terminate: (withinMs) => {
       const child = supervisor;
@@ -284,20 +250,21 @@ function startPosixGuard(shell: string): Promise<ParentGuard> {
       const pgid = child.pid!;
       return confirmWithin(
         withinMs,
-        new Promise<boolean>((resolve) =>
-          lifeline!.write("end\n", (error) => {
+        new Promise<boolean>((resolve) => {
+          if (!child.connected) return resolve(false);
+          child.send({ moveToT3Launcher: "end" }, (error: Error | null) => {
             // A supervisor that never heard `end` ended nothing that can be counted on.
-            if (error) return resolve(false);
+            if (error !== null) return resolve(false);
             void supervisorGone.then(() => resolve(true));
-          }),
-        ),
+          });
+        }),
         () => groupGone(pgid),
       );
     },
     disarm: () => {
       released = true;
       if (supervisor === undefined) resolveClosed();
-      lifeline?.end();
+      else if (supervisor.connected) supervisor.disconnect();
     },
     abandon: () => {
       released = true;
@@ -306,7 +273,7 @@ function startPosixGuard(shell: string): Promise<ParentGuard> {
     ended: () => supervisor !== undefined && !supervising && !released,
     lost,
     closed,
-  });
+  };
 }
 
 // A single-executable server resolves packages on disk only through `require`.
@@ -323,10 +290,10 @@ const BASIC_ACCOUNTING_BYTES = 48;
 const ACTIVE_PROCESSES_OFFSET = 40;
 
 /**
- * On Windows the engine starts through this launcher, run in a process of its own that starts
- * nothing until told to. It starts the engine, passes on the mover's messages, reports the
- * engine's start and exit, and exits only once the engine has.
- * Self-contained, so it also runs as a `node -e` script.
+ * The engine starts through this launcher, run in a process of its own that starts nothing until
+ * told to. It starts the engine, passes on the mover's messages, and reports the engine's start
+ * and its exit code or signal. On Windows it then exits; given a group to watch, it leads that
+ * group until told to end it. Self-contained, so it also runs as a `node -e` script.
  */
 export function engineLauncher(require: NodeJS.Require): void {
   const { spawn } = require("node:child_process") as typeof NodeChildProcess;
@@ -335,29 +302,85 @@ export function engineLauncher(require: NodeJS.Require): void {
     if (process.connected && process.send) process.send({ moveToT3Launcher }, () => then());
     else then();
   };
+  const ignoreEndings = () => {
+    for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.on(signal, () => {});
+  };
+  // A watcher in the group: if the launcher that started it goes, it ends the group.
+  if (process.env.T3_MOVE_LAUNCHER_WATCH === "1") {
+    ignoreEndings();
+    process.on("message", () => {});
+    process.once("disconnect", () => process.kill(0, "SIGKILL"));
+    return;
+  }
   let started = false;
+  let endGroup: ((graceMs: number) => void) | undefined;
   process.once("disconnect", () => {
     if (!started) process.exit(1);
+    endGroup?.(5_000);
   });
-  process.once("message", (go: { command: string; args: Array<string> }) => {
+  process.once("message", (go: { command: string; args: Array<string>; watch?: Array<string> }) => {
     started = true;
+    const exitOf = (child: NodeChildProcess.ChildProcess) =>
+      new Promise<void>((resolve) => {
+        if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null)
+          return resolve();
+        child.once("exit", () => resolve());
+      });
+    let watcher: NodeChildProcess.ChildProcess | undefined;
+    if (go.watch !== undefined) {
+      ignoreEndings();
+      // Started first, so the engine never runs without it.
+      watcher = spawn(process.execPath, go.watch, {
+        stdio: ["ignore", "ignore", "ignore", "ipc"],
+        env: { ...process.env, T3_MOVE_LAUNCHER_WATCH: "1" },
+      });
+      watcher.on("error", () => {});
+      if (watcher.pid === undefined) {
+        report({ failed: "its watcher did not start" }, () => process.exit(1));
+        return;
+      }
+    }
     const engine = spawn(go.command, go.args, {
       stdio: ["inherit", "inherit", "inherit", "ipc"],
-      detached: true,
+      detached: go.watch === undefined,
       windowsHide: true,
     });
-    let ended = false;
-    const end = (last: object, code: number) => {
-      if (ended) return;
-      ended = true;
-      report(last, () => process.exit(code));
-    };
+    if (go.watch !== undefined) {
+      const groupWatcher = watcher!;
+      let ending = false;
+      // Reaps the engine and the watcher, so the group is left with no one else's zombies,
+      // then signals what is left of it, this launcher included, from inside.
+      endGroup = (graceMs) => {
+        if (ending) return;
+        ending = true;
+        void (async () => {
+          if (graceMs > 0) {
+            process.kill(0, "SIGTERM");
+            await Promise.race([
+              exitOf(engine),
+              new Promise((resolve) => setTimeout(resolve, graceMs)),
+            ]);
+          }
+          engine.kill("SIGKILL");
+          groupWatcher.kill("SIGKILL");
+          await Promise.all([exitOf(engine), exitOf(groupWatcher)]);
+          process.kill(0, "SIGKILL");
+        })();
+      };
+    }
     engine.once("spawn", () => report({ started: engine.pid }));
     engine.on("error", (error) => {
-      if (engine.pid === undefined) end({ failed: error.message }, 1);
+      if (engine.pid !== undefined) return;
+      report({ failed: error.message }, () => (endGroup ? endGroup(0) : process.exit(1)));
     });
-    engine.once("exit", (code, signal) => end({ exited: { code, signal } }, code ?? 1));
+    engine.once("exit", (code, signal) =>
+      report({ exited: { code, signal } }, () => {
+        if (endGroup === undefined) process.exit(code ?? 1);
+      }),
+    );
     process.on("message", (message: NodeChildProcess.Serializable) => {
+      const control = (message as { moveToT3Launcher?: unknown } | null)?.moveToT3Launcher;
+      if (control === "end") return endGroup?.(0);
       if (engine.connected) engine.send(message, () => {});
     });
   });
@@ -378,7 +401,7 @@ interface LauncherReport {
 function startWindowsGuard(input: {
   readonly library: string;
   readonly unassignable: boolean;
-  readonly launcher: ReadonlyArray<string> | undefined;
+  readonly launcher: ReadonlyArray<string>;
   readonly answerWithinMs: number;
 }): Promise<ParentGuard> {
   const { library, unassignable } = input;
@@ -473,11 +496,6 @@ function startWindowsGuard(input: {
         });
       }
     };
-    const launcher =
-      input.launcher ??
-      (NodeSea.isSea()
-        ? ["__move-engine-launcher"]
-        : ["-e", `(${engineLauncher.toString()})(require)`]);
     let open_ = true;
     let resolveClosed: () => void = () => {};
     const closed = new Promise<void>((resolve) => {
@@ -494,58 +512,26 @@ function startWindowsGuard(input: {
       spawnEngine: (command, args, options) => {
         if (!open_)
           return Promise.reject(new Error("T3 Code would not be under the move's control."));
-        const child = NodeChildProcess.spawn(process.execPath, launcher, {
-          ...options,
-          stdio: [0, 1, 2].map((fd) => options.stdio[fd] ?? "ignore").concat("ipc"),
-          detached: true,
-        } as NodeChildProcess.SpawnOptions);
-        let exit: EngineExit | undefined;
-        let failure = "its launcher did not report it started";
-        child.on("error", (error) => {
-          if (child.pid === undefined) failure = error.message;
-        });
+        const child = spawnLauncher(input.launcher, options);
         const gone = goneOf(child);
-        let started: (pid: number | undefined) => void = () => {};
-        const startedPid = new Promise<number | undefined>((resolve) => {
-          started = resolve;
-        });
-        child.on("message", (message: { moveToT3Launcher?: LauncherReport } | null) => {
-          const report = message?.moveToT3Launcher;
-          if (report?.started !== undefined) started(report.started);
-          if (report?.failed !== undefined) failure = report.failed;
-          if (report?.exited !== undefined) exit = report.exited;
-        });
-        void gone.then(() => started(undefined));
         let joined = false;
         try {
           joined = child.pid !== undefined && assign(child.pid);
         } catch {}
         if (!joined) {
+          child.on("error", () => {});
           // It starts nothing until told to, so ending it leaves nothing running.
           if (child.connected) child.disconnect();
           child.kill();
           return gone.then(() => {
             throw new Error(
               child.pid === undefined
-                ? `T3 Code could not be started: ${failure}.`
+                ? "T3 Code could not be started: its launcher did not start."
                 : "Windows would not put T3 Code under the move's control.",
             );
           });
         }
-        child.send({ command, args }, (error: Error | null) => {
-          if (error !== null) started(undefined);
-        });
-        return within(startedPid, input.answerWithinMs, undefined).then((pid) => {
-          if (pid === undefined) throw new Error(`T3 Code could not be started: ${failure}.`);
-          return {
-            pid,
-            child,
-            send: (message) => {
-              if (child.connected) child.send(message, () => {});
-            },
-            exited: gone.then(() => exit),
-          };
-        });
+        return launch(child, { command, args }, input.answerWithinMs);
       },
       terminate: (withinMs) => {
         if (!open_) return Promise.resolve(false);

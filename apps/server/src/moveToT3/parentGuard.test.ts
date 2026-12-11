@@ -3,7 +3,6 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import type * as NodeStream from "node:stream";
 import * as NodeURL from "node:url";
 
 import { describe, it } from "@effect/vitest";
@@ -18,9 +17,9 @@ const systemRoot = HostProcess.Environment.defaultValue().SystemRoot;
 const idle = ["-e", "setInterval(() => {}, 1 << 30)"];
 
 /**
- * A stand-in mover whose stand-in engine shares the test's output pipe and first starts a child
- * that outlives it. The mover dies inside the call that creates the engine, or once the guard
- * watches it and the engine has exited. The pipe closes once every process holding it has exited.
+ * A stand-in mover whose stand-in engine shares the test's output pipe, starts a child that does
+ * too, and runs until it is ended. The mover dies inside the call that creates the engine's
+ * launcher, or once the engine has said it started. The pipe closes once every holder has exited.
  */
 type Death = "at-spawn" | "armed" | "armed-past-term" | "after-boot" | "after-disarm";
 
@@ -55,22 +54,19 @@ const engine = await guard.spawnEngine(
       ? '["-e", ""]'
       : // On Windows the child is detached, so Node's own job, which ends with the engine, cannot
         // be what stops it; on POSIX it stays in the engine's process group.
-        `["-e", 'require("node:child_process").spawn(process.execPath, ["-e", "${when === "armed-past-term" ? "process.on(\\'SIGTERM\\', () => {}); " : ""}setInterval(() => {}, 1 << 30)"], { stdio: ["ignore", "inherit", "ignore"], detached: process.platform === "win32" }).on("spawn", () => setTimeout(() => process.exit(0), 50))']`
+        `["-e", 'require("node:child_process").spawn(process.execPath, ["-e", "${when === "armed-past-term" ? "process.on(\\'SIGTERM\\', () => {}); " : ""}setInterval(() => {}, 1 << 30)"], { stdio: ["ignore", "inherit", "ignore"], detached: process.platform === "win32" }).on("spawn", () => process.stdout.write("started\\\\n")); setInterval(() => {}, 1 << 30)']`
   },
   { stdio: ["ignore", "inherit", "ignore"] },
 );
 ${
-  when === "armed" || when === "armed-past-term"
+  when === "after-boot" || when === "after-disarm"
     ? `await engine.exited;
-process.stdout.write("started\\n");`
-    : when === "after-boot" || when === "after-disarm"
-      ? `await engine.exited;
 ${when === "after-disarm" ? "guard.disarm();" : ""}
 // Detached, so Node's own job, which ends with this process, is not what decides its fate.
 require("node:child_process")
   .spawn(process.execPath, ${JSON.stringify(laterProcess)}, { stdio: ["pipe", "inherit", "ignore"], detached: true })
   .on("spawn", () => process.stdout.write("started\\n"));`
-      : ""
+    : ""
 }
 setInterval(() => {}, 1 << 30);
 `;
@@ -138,14 +134,16 @@ describe("startParentGuard", () => {
     ),
   );
 
-  it.live("fails before any engine starts when the guard cannot run", () =>
-    Effect.promise(async () => {
-      const error = await startParentGuard({ platform, systemRoot, unavailable: true }).then(
-        () => undefined,
-        (cause: unknown) => cause,
-      );
-      expect(String(error)).toContain("guard process could not start");
-    }),
+  it.live.runIf(platform === "win32")(
+    "fails before any engine starts when the guard cannot run",
+    () =>
+      Effect.promise(async () => {
+        const error = await startParentGuard({ platform, systemRoot, unavailable: true }).then(
+          () => undefined,
+          (cause: unknown) => cause,
+        );
+        expect(String(error)).toContain("guard process could not start");
+      }),
   );
 
   it.live("ends when disarmed or abandoned", () =>
@@ -159,6 +157,23 @@ describe("startParentGuard", () => {
       const unused = await startParentGuard({ platform, systemRoot });
       unused.abandon();
       await unused.closed;
+    }),
+  );
+
+  it.live("ends an engine that never exits by itself, as soon as it is told to", () =>
+    Effect.promise(async () => {
+      const guard = await startParentGuard({ platform, systemRoot });
+      const engine = await guard.spawnEngine(process.execPath, idle, {
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      const output = engine.child.stdout!;
+      const closed = new Promise((resolve) => output.on("end", resolve));
+      output.resume();
+      // Told at once, before the engine has had any chance to do anything.
+      expect(await guard.terminate(30_000)).toBe(true);
+      // Closes only once the engine, which holds the pipe too, has exited.
+      await closed;
+      guard.disarm();
     }),
   );
 
@@ -312,7 +327,7 @@ describe("startParentGuard", () => {
         });
         await engine.exited;
         // The pipe to the supervisor breaks before the stop is asked for.
-        ((engine.child.stdio as Array<unknown>)[4] as NodeStream.Writable).destroy();
+        engine.child.disconnect();
         expect(await guard.terminate(30_000)).toBe(false);
         // The supervisor, its pipe closed, ends the group by itself.
         await guard.closed;
@@ -397,7 +412,7 @@ process.exit(0);
             "python3",
             [
               "-c",
-              "import ctypes, subprocess, sys; ctypes.CDLL(None).prctl(36, 1, 0, 0, 0); subprocess.run(sys.argv[1:])",
+              "import ctypes, subprocess, sys; assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0; subprocess.run(sys.argv[1:])",
               process.execPath,
               script,
             ],

@@ -639,6 +639,31 @@ describe("stopEngine", () => {
     }),
   );
 
+  it.live.skipIf(platform === "win32")(
+    "takes an engine killed by a signal for ended, not for exiting as stock does",
+    () =>
+      Effect.gen(function* () {
+        const guard = yield* Effect.promise(() =>
+          startParentGuard({ platform, systemRoot: undefined }),
+        );
+        const engine = yield* Effect.promise(() =>
+          guard.spawnEngine(
+            process.execPath,
+            ["-e", "process.on('message', () => process.kill(process.pid, 'SIGINT'))"],
+            { stdio: ["ignore", "ignore", "ignore", "ipc"] },
+          ),
+        );
+        expect(yield* stopEngine(engine, guard, { timing: FIRST_BOOT_TIMING, forced: false })).toBe(
+          "ended",
+        );
+        expect(yield* Effect.promise(() => engine.exited)).toEqual({
+          code: null,
+          signal: "SIGINT",
+        });
+        guard.disarm();
+      }),
+  );
+
   it.live("names no process to end when the stop cannot be confirmed", () =>
     Effect.gen(function* () {
       const guard = yield* Effect.promise(() =>
