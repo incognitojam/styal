@@ -9,36 +9,89 @@ import type * as NodeStream from "node:stream";
 
 /** How long the guard may take to answer each step of its setup. */
 const SETUP_WITHIN_MS = 15_000;
+const GROUP_CHECK_MS = 50;
 
-// A `sleep` at a fixed path, so the supervisor never looks one up; without one it does not wait.
-const SLEEP = ["/bin/sleep", "/usr/bin/sleep"].find((path) => {
-  try {
-    NodeFS.accessSync(path, NodeFS.constants.X_OK);
-    return true;
-  } catch {
-    return false;
+/** The first of `paths` this process may run, so nothing is looked up on PATH. */
+const fixedProgram = (paths: ReadonlyArray<string>) =>
+  paths.find((path) => {
+    try {
+      NodeFS.accessSync(path, NodeFS.constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+
+/**
+ * How many processes still running, zombies aside, belong to process group `pgid`, without
+ * signalling it; `undefined` when that cannot be told.
+ */
+export const liveGroupMembers = async (
+  pgid: number,
+  platform: NodeJS.Platform,
+): Promise<number | undefined> => {
+  if (platform === "linux") {
+    let entries: Array<string>;
+    try {
+      entries = await NodeFS.promises.readdir("/proc");
+    } catch {
+      return undefined;
+    }
+    let live = 0;
+    for (const entry of entries) {
+      if (!/^\d+$/u.test(entry)) continue;
+      let stat: string;
+      try {
+        stat = await NodeFS.promises.readFile(`/proc/${entry}/stat`, "utf8");
+      } catch {
+        continue;
+      }
+      // After the command name: state, parent id, process group.
+      const [state, , group] = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      if (Number(group) === pgid && state !== "Z") live += 1;
+    }
+    return live;
   }
-});
+  const ps = fixedProgram(["/bin/ps", "/usr/bin/ps"]);
+  if (ps === undefined) return undefined;
+  return new Promise((resolve) =>
+    NodeChildProcess.execFile(
+      ps,
+      ["-A", "-o", "pgid=", "-o", "stat="],
+      { env: {}, timeout: SETUP_WITHIN_MS },
+      (error, stdout) => {
+        if (error) return resolve(undefined);
+        resolve(
+          stdout
+            .split("\n")
+            .map((line) => line.trim().split(/\s+/u))
+            .filter(([group, state]) => Number(group) === pgid && !state?.startsWith("Z")).length,
+        );
+      },
+    ),
+  );
+};
 
 /**
  * On macOS and Linux the wrapper starts a supervisor in the engine's process group, or nothing,
  * then `exec`s the engine. The group never empties, so its id stays the engine's, and the
  * supervisor signals it from inside: when the mover says `end`, or when the mover's pipe closes.
  */
-const posixLauncher = [
-  "(",
-  // Its answer goes to the mover, which may be gone; only the final signal may end it.
-  "  trap '' PIPE TERM INT HUP",
-  "  echo ready >&5",
-  '  while read -r cmd <&4; do [ "$cmd" = end ] && kill -s KILL 0; done',
-  // The mover is gone: give the engine's shutdown a moment before forcing it.
-  "  kill -s TERM 0",
-  ...(SLEEP ? [`  '${SLEEP}' 5`] : []),
-  "  kill -s KILL 0",
-  ") </dev/null >/dev/null 2>&1 3>&- &",
-  '[ -n "$!" ] || exit 1',
-  'exec "$0" "$@" 4<&- 5>&-',
-].join("\n");
+const posixLauncher = (sleep: string | undefined) =>
+  [
+    "(",
+    // Its answer goes to the mover, which may be gone; only the final signal may end it.
+    "  trap '' PIPE TERM INT HUP",
+    "  echo ready >&5",
+    '  while read -r cmd <&4; do [ "$cmd" = end ] && kill -s KILL 0; done',
+    // The mover is gone: give the engine's shutdown a moment before forcing it.
+    "  kill -s TERM 0",
+    ...(sleep ? [`  '${sleep}' 5`] : []),
+    "  kill -s KILL 0",
+    ") </dev/null >/dev/null 2>&1 3>&- &",
+    '[ -n "$!" ] || exit 1',
+    'exec "$0" "$@" 4<&- 5>&-',
+  ].join("\n");
 
 /** The engine as the guard started it. */
 export interface GuardedEngine {
@@ -126,10 +179,10 @@ export function startParentGuard(input: {
         launcher: input.launcher,
         answerWithinMs: input.answerWithinMs ?? SETUP_WITHIN_MS,
       })
-    : startPosixGuard(input.unavailable ? "/missing/sh" : "/bin/sh");
+    : startPosixGuard(input.unavailable ? "/missing/sh" : "/bin/sh", input.platform);
 }
 
-function startPosixGuard(shell: string): Promise<ParentGuard> {
+function startPosixGuard(shell: string, platform: NodeJS.Platform): Promise<ParentGuard> {
   try {
     NodeFS.accessSync(shell, NodeFS.constants.X_OK);
   } catch (error) {
@@ -139,6 +192,8 @@ function startPosixGuard(shell: string): Promise<ParentGuard> {
       ),
     );
   }
+  // A `sleep` at a fixed path, so the supervisor never looks one up; without one it does not wait.
+  const launcher = posixLauncher(fixedProgram(["/bin/sleep", "/usr/bin/sleep"]));
   let engine: NodeChildProcess.ChildProcess | undefined;
   let lifeline: (NodeStream.Writable & { unref?: () => void }) | undefined;
   let replies: (NodeStream.Readable & { unref?: () => void }) | undefined;
@@ -156,7 +211,7 @@ function startPosixGuard(shell: string): Promise<ParentGuard> {
   });
   return Promise.resolve({
     spawnEngine: (command, args, options) => {
-      const child = NodeChildProcess.spawn(shell, ["-c", posixLauncher, command, ...args], {
+      const child = NodeChildProcess.spawn(shell, ["-c", launcher, command, ...args], {
         ...options,
         // Descriptor 4 carries the mover's words to the supervisor, 5 its answer back.
         stdio: [0, 1, 2, 3].map((fd) => options.stdio[fd] ?? "ignore").concat("pipe", "pipe"),
@@ -235,9 +290,29 @@ function startPosixGuard(shell: string): Promise<ParentGuard> {
         child.kill("SIGKILL");
         return Promise.resolve(false);
       }
-      lifeline!.write("end\n");
+      const pgid = child.pid!;
+      let checks = Math.ceil(withinMs / GROUP_CHECK_MS);
+      // Gone once no process in the group runs any more, told without signalling it.
+      const emptied = async (): Promise<boolean> => {
+        const live = await liveGroupMembers(pgid, platform);
+        if (live === 0) return true;
+        if (live === undefined || checks-- <= 0) return false;
+        await new Promise((resolve) => setTimeout(resolve, GROUP_CHECK_MS));
+        return emptied();
+      };
       return within(
-        Promise.all([goneOf(child), supervisorGone]).then(() => true),
+        new Promise<boolean>((resolve) =>
+          lifeline!.write("end\n", (error) => {
+            // A supervisor that never heard `end` ended nothing that can be counted on.
+            if (error) {
+              child.kill("SIGKILL");
+              return resolve(false);
+            }
+            void Promise.all([goneOf(child), supervisorGone])
+              .then(emptied)
+              .then(resolve);
+          }),
+        ),
         withinMs,
         false,
       );

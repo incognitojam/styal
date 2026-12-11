@@ -6,6 +6,7 @@ import * as NodeSqlite from "node:sqlite";
 import { describe, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -549,6 +550,52 @@ describe("startGuardedEngine's one stop", () => {
       );
       expect(stops).toBe(1);
       expect(state.confirmed).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("startGuardedEngine's stop when its caller is interrupted", () => {
+  it.live("goes on, and is the one the scope's release waits for", () =>
+    Effect.gen(function* () {
+      const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+      const state = { confirmed: true };
+      const requested = yield* Deferred.make<void>();
+      const gate = yield* Deferred.make<void>();
+      let stops = 0;
+      const run = yield* Effect.forkChild(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const { stop } = yield* startGuardedEngine({
+              platform,
+              systemRoot: HostProcess.Environment.defaultValue().SystemRoot,
+              executable: process.execPath,
+              args: ["-e", "setInterval(() => {}, 1 << 30)"],
+              cwd: dir,
+              env: {},
+              logPath: NodePath.join(dir, "first-boot.log"),
+              stopInput: { timing: FIRST_BOOT_TIMING, forced: false },
+              // Asked once, then held until the caller has been interrupted.
+              stop: (_engine, guard) =>
+                Effect.gen(function* () {
+                  stops += 1;
+                  yield* Deferred.succeed(requested, undefined);
+                  yield* Deferred.await(gate);
+                  if (!(yield* Effect.promise(() => guard.terminate(30_000))))
+                    return yield* new MoveToT3Refusal({ detail: "not stopped", report: [] });
+                  return "ended" as const;
+                }),
+              state,
+            });
+            yield* stop;
+          }),
+        ),
+      );
+      yield* Deferred.await(requested);
+      const interrupting = yield* Effect.forkChild(Fiber.interrupt(run));
+      yield* Deferred.succeed(gate, undefined);
+      yield* Fiber.join(interrupting);
+      expect(stops).toBe(1);
+      expect(state.confirmed).toBe(true);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

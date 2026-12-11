@@ -3,6 +3,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import type * as NodeStream from "node:stream";
 import * as NodeURL from "node:url";
 
 import { describe, it } from "@effect/vitest";
@@ -10,7 +11,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import { expect, vi } from "vite-plus/test";
 
-import { engineLauncher, startParentGuard } from "./parentGuard.ts";
+import { engineLauncher, liveGroupMembers, startParentGuard } from "./parentGuard.ts";
 
 const platform = HostProcess.Platform.defaultValue();
 const systemRoot = HostProcess.Environment.defaultValue().SystemRoot;
@@ -294,6 +295,41 @@ describe("startParentGuard", () => {
         // The group was ended from inside it: this process signalled nothing.
         expect(kill).not.toHaveBeenCalled();
         guard.disarm();
+      }),
+  );
+
+  it.live.skipIf(platform === "win32")(
+    "does not count a stop the supervisor never heard as confirmed",
+    () =>
+      Effect.promise(async () => {
+        const guard = await startParentGuard({ platform, systemRoot });
+        const engine = await guard.spawnEngine(process.execPath, ["-e", ""], {
+          stdio: ["ignore", "ignore", "ignore"],
+        });
+        await guard.arm(engine.pid);
+        await engine.exited;
+        // The pipe to the supervisor breaks before the stop is asked for.
+        ((engine.child.stdio as Array<unknown>)[4] as NodeStream.Writable).destroy();
+        expect(await guard.terminate(30_000)).toBe(false);
+        // The supervisor, its pipe closed, ends the group by itself.
+        await guard.closed;
+      }),
+  );
+
+  it.live.skipIf(platform === "win32")(
+    "tells whether a process group still has running members, without signalling it",
+    () =>
+      Effect.promise(async () => {
+        const member = NodeChildProcess.spawn(process.execPath, idle, {
+          stdio: "ignore",
+          detached: true,
+        });
+        const exited = new Promise((resolve) => member.once("exit", resolve));
+        await new Promise((resolve) => member.once("spawn", resolve));
+        expect(await liveGroupMembers(member.pid!, platform)).toBe(1);
+        member.kill("SIGKILL");
+        await exited;
+        expect(await liveGroupMembers(member.pid!, platform)).toBe(0);
       }),
   );
 

@@ -12,6 +12,7 @@ import * as NetService from "@t3tools/shared/Net";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import type * as PlatformError from "effect/PlatformError";
@@ -520,7 +521,9 @@ export const startGuardedEngine = Effect.fn("moveToT3.startGuardedEngine")(funct
 }) {
   let spawned = false;
   let engine: GuardedEngine | undefined;
-  let stop: ReturnType<StopEngine> | undefined;
+  let stopping:
+    | Fiber.Fiber<Effect.Success<ReturnType<StopEngine>>, Effect.Error<ReturnType<StopEngine>>>
+    | undefined;
   const guard = yield* Effect.acquireRelease(
     Effect.tryPromise({
       try: () =>
@@ -533,18 +536,32 @@ export const startGuardedEngine = Effect.fn("moveToT3.startGuardedEngine")(funct
         ),
     }),
     // A failure or interrupt, even while the engine is starting, still stops it.
-    (guard) => (spawned ? Effect.asVoid(Effect.exit(stop!)) : Effect.sync(() => guard.abandon())),
+    (guard) => (spawned ? Effect.asVoid(Effect.exit(stop)) : Effect.sync(() => guard.abandon())),
   );
-  stop = yield* Effect.cached(
-    Effect.suspend(() => (input.stop ?? stopEngine)(engine, guard, input.stopInput)).pipe(
-      Effect.tap(() =>
-        Effect.sync(() => {
-          input.state.confirmed = true;
-          guard.disarm();
-        }),
-      ),
-    ),
-  );
+  // Started once, in a fiber of its own that no caller's interruption ends; every caller, the
+  // scope's release included, waits for that one stop.
+  const stop: ReturnType<StopEngine> = Effect.suspend(() =>
+    stopping === undefined
+      ? Effect.uninterruptible(
+          Effect.tap(
+            Effect.forkDetach(
+              (input.stop ?? stopEngine)(engine, guard, input.stopInput).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    input.state.confirmed = true;
+                    guard.disarm();
+                  }),
+                ),
+              ),
+            ),
+            (fiber) =>
+              Effect.sync(() => {
+                stopping = fiber;
+              }),
+          ),
+        )
+      : Effect.succeed(stopping),
+  ).pipe(Effect.flatMap(Fiber.join));
   engine = yield* Effect.tryPromise({
     try: async () => {
       const output = NodeFS.openSync(input.logPath, "wx", 0o600);
