@@ -130,20 +130,18 @@ describe("startParentGuard", () => {
     }),
   );
 
-  it.live.runIf(platform === "win32")(
-    "refuses to start the engine, and stops it, when Windows cannot put it in the guard's job",
-    () =>
-      Effect.promise(async () => {
-        const guard = await startParentGuard({ platform, systemRoot });
-        guard.abandon();
-        let started: NodeChildProcess.ChildProcess | undefined;
-        expect(() => {
-          started = guard.spawnEngine(process.execPath, idle, {
-            stdio: ["ignore", "ignore", "ignore"],
-          });
-        }).toThrow("would not put T3 Code under the move's control");
-        expect(started).toBeUndefined();
-      }),
+  it.live.runIf(platform === "win32")("starts no engine once the guard is released", () =>
+    Effect.promise(async () => {
+      const guard = await startParentGuard({ platform, systemRoot });
+      guard.abandon();
+      let started: NodeChildProcess.ChildProcess | undefined;
+      expect(() => {
+        started = guard.spawnEngine(process.execPath, idle, {
+          stdio: ["ignore", "ignore", "ignore"],
+        });
+      }).toThrow("would not be under the move's control");
+      expect(started).toBeUndefined();
+    }),
   );
 
   it.live.skipIf(platform === "win32")(
