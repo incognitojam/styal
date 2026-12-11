@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
@@ -427,6 +428,15 @@ describe("startGuardedEngine", () => {
   );
 });
 
+/**
+ * A folder an engine works in. Windows can hold a process's folders for a moment after its job
+ * reports it gone, so its removal retries while they are busy.
+ */
+const engineFolder = Effect.acquireRelease(
+  Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "first-boot-engine-"))),
+  (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true, maxRetries: 10 })),
+);
+
 /** Whether `pid` names a process that has not exited. */
 const alive = (pid: number) => {
   try {
@@ -458,7 +468,7 @@ describe("first boot on Windows when the launcher misbehaves", () => {
       `ends the engine, and confirms it, when the launcher ${behaviour}`,
       () =>
         Effect.gen(function* () {
-          const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+          const dir = yield* engineFolder;
           const logPath = NodePath.join(dir, "first-boot.log");
           const state = { confirmed: true };
           let stopped: string | undefined;
@@ -516,7 +526,7 @@ describe("startGuardedEngine's one stop", () => {
     { how: "dies", failing: Effect.die(new Error("stop died")) },
   ])("keeps the boot-only state when the stop $how, and stops only once", ({ failing }) =>
     Effect.gen(function* () {
-      const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+      const dir = yield* engineFolder;
       const state = { confirmed: true };
       let stops = 0;
       yield* Effect.exit(
@@ -557,7 +567,7 @@ describe("startGuardedEngine's one stop", () => {
 describe("startGuardedEngine's stop when its caller is interrupted", () => {
   it.live("goes on, and is the one the scope's release waits for", () =>
     Effect.gen(function* () {
-      const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+      const dir = yield* engineFolder;
       const state = { confirmed: true };
       const requested = yield* Deferred.make<void>();
       const gate = yield* Deferred.make<void>();
