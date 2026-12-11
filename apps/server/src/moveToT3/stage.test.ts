@@ -26,6 +26,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
 import { MoveToT3Failed, MoveToT3Refusal } from "./refusal.ts";
+import { checkStockHome } from "./gate.ts";
 import { STAGE_COMPLETE_FILE, stageMoveToT3 } from "./stage.ts";
 
 const at = "2026-01-01T00:00:00.000Z";
@@ -86,15 +87,33 @@ const project = (id: string, title: string, scripts: unknown[] = []) =>
 const thread = (id: string, title: string, payload: unknown = {}) =>
   `INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
    VALUES ('${id}','p1','${title}','codex','full-access','default','${at}','${at}','${json(payload)}');`;
-const run = (id: string, threadId: string, status: string) =>
-  `INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,status,requested_at,payload_json)
-   VALUES ('${id}','${threadId}',1,'codex','${status}','${at}','{}');`;
+const run = (id: string, threadId: string, status: string) => {
+  const payload = {
+    id,
+    threadId,
+    ordinal: 1,
+    providerInstanceId: "codex",
+    modelSelection: { instanceId: "codex", model: "sample" },
+    providerThreadId: null,
+    userMessageId: "m1",
+    rootNodeId: null,
+    activeAttemptId: null,
+    status,
+    requestedAt: at,
+    startedAt: null,
+    completedAt: at,
+    checkpointId: null,
+    contextHandoffId: null,
+  };
+  return `INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,status,requested_at,payload_json)
+   VALUES ('${id}','${threadId}',1,'codex','${status}','${at}','${json(payload)}');`;
+};
 const event = (sequence: number, kind: string, stream: string, type: string, payload: unknown) =>
   `INSERT INTO orchestration_events(sequence,event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version)
    VALUES (${sequence},'event-${sequence}','${kind}','${stream}',${sequence},'${type}','${at}','system','${json(payload)}','{}',2);`;
 const schedule = (title: string, status: string) =>
   `INSERT INTO scheduled_tasks(task_id,title,prompt,enabled,schedule_json,project_id,workspace_strategy_json,model_selection_json,runtime_mode,interaction_mode,created_by,creation_source,created_at,updated_at,next_run_at,last_run_status,run_count)
-   VALUES ('task-1','${title}','Synthetic prompt',1,'{}','p1','{}','{}','full-access','default','user','app','${at}','${at}','${at}','${status}',0);`;
+   VALUES ('task-1','${title}','Synthetic prompt',1,'{"type":"interval","everyMs":60000}','p1','{"type":"root"}','{"instanceId":"codex","model":"sample"}','full-access','default','user','web','${at}','${at}','${at}','${status}',0);`;
 const runtimeRequest = (status: string, payload: unknown = {}) =>
   `INSERT INTO orchestration_v2_projection_runtime_requests(runtime_request_id,thread_id,node_id,kind,status,created_at,payload_json)
    VALUES ('rr1','t1','n1','permission','${status}','${at}','${json(payload)}');`;
@@ -183,35 +202,117 @@ describe("stageMoveToT3", () => {
       Effect.gen(function* () {
         const root = yield* tempRoot;
         const home = yield* makeHome(root.path);
-        const watch = { state: "watching" };
+        const watch = {
+          startedAt: at,
+          headSha: null,
+          failedChecks: [],
+          passed: false,
+          remarksThrough: at,
+          remarkIds: [],
+          conflicting: false,
+          wakes: 0,
+        };
+        const link = {
+          host: "example.test",
+          repository: "fixture/demo",
+          number: 1,
+          url: "https://example.test/fixture/demo/pull/1",
+          source: "manual",
+          linkedAt: at,
+          snapshot: null,
+          stack: null,
+        };
+        const requestPayload = {
+          id: "rr1",
+          nodeId: "n1",
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "permission",
+          status: "resolved",
+          createdAt: at,
+          resolvedAt: at,
+          responseCapability: { type: "server" },
+        };
+        const providerThread = {
+          id: "pt1",
+          driver: "codex",
+          providerInstanceId: "codex",
+          providerSessionId: null,
+          appThreadId: "t1",
+          ownerNodeId: null,
+          nativeThreadRef: null,
+          nativeConversationHeadRef: null,
+          status: "active",
+          firstRunOrdinal: null,
+          lastRunOrdinal: null,
+          handoffIds: [],
+          forkedFrom: null,
+          createdAt: at,
+          updatedAt: at,
+        };
         home.seed(
           project("p1", "Fixture project", [
-            { id: "a", name: "Deploy", command: "true", icon: "deploy" },
-            { id: "b", name: "Lint", command: "true", icon: "lint" },
+            {
+              id: "a",
+              name: "Deploy",
+              command: "true",
+              runOnWorktreeCreate: false,
+              icon: "deploy",
+            },
+            { id: "b", name: "Lint", command: "true", runOnWorktreeCreate: false, icon: "lint" },
           ]) +
             event(1, "project", "p1", "project.created", {
               projectId: "p1",
+              workspaceRoot: "/work/p1",
+              defaultModelSelection: null,
+              createdAt: at,
+              updatedAt: at,
               title: "Fixture project",
-              scripts: [{ id: "a", name: "Deploy", command: "true", icon: "database" }],
+              scripts: [
+                {
+                  id: "a",
+                  name: "Deploy",
+                  command: "true",
+                  runOnWorktreeCreate: false,
+                  icon: "database",
+                },
+              ],
             }) +
             thread("t1", "Fixture thread", {
-              pullRequests: [{ number: 1, watch }],
-              limitRecovery: { autoResume: true },
+              id: "t1",
+              projectId: "p1",
+              title: "Fixture thread",
+              createdBy: "user",
+              creationSource: "web",
+              providerInstanceId: "codex",
+              modelSelection: { instanceId: "codex", model: "sample" },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: null,
+              lineage: { rootThreadId: "t1", parentThreadId: null, relationshipToParent: null },
+              forkedFrom: null,
+              createdAt: at,
+              updatedAt: at,
+              archivedAt: null,
+              deletedAt: null,
+              pullRequests: [{ ...link, watch }],
+              limitRecovery: { runId: "r1", resetAt: at, autoResume: true },
             }) +
             run("r1", "t1", "completed") +
-            runtimeRequest("resolved", { responseCapability: { type: "server" } }) +
-            event(2, "thread", "t1", "runtime-request.updated", {
-              responseCapability: { type: "server" },
-            }) +
+            runtimeRequest("resolved", requestPayload) +
+            event(2, "thread", "t1", "runtime-request.updated", requestPayload) +
             event(3, "thread", "t1", "provider-thread.updated", {
+              ...providerThread,
               pendingBackgroundTasks: [
-                { id: "one", command: { input: "npm run dev", owner: "x" } },
-                { id: "two", command: { owner: "y" } },
-                { id: "three", command: "plain" },
+                { kind: "command", taskId: "one", command: { input: "npm run dev", owner: "x" } },
+                { kind: "command", taskId: "two", command: { owner: "y" } },
+                { kind: "command", taskId: "three", command: "plain" },
               ],
             }) +
             `INSERT INTO orchestration_v2_projection_provider_threads(provider_thread_id,thread_id,provider,status,updated_at,payload_json)
-             VALUES ('pt1','t1','codex','active','${at}','{"status":"active","pendingBackgroundTasks":[{"id":"one"}]}');` +
+             VALUES ('pt1','t1','codex','active','${at}','${json({ ...providerThread, pendingBackgroundTasks: [{ kind: "command", taskId: "one" }] })}');` +
             schedule("Nightly fixture", "succeeded") +
             `INSERT INTO auth_sessions(session_id,subject,scopes,method,issued_at,expires_at)
              VALUES ('s1','owner','[]','pairing','${at}','${at}');` +
@@ -219,8 +320,11 @@ describe("stageMoveToT3", () => {
             "CREATE TABLE styal_legacy_v1_rederived_items (turn_item_id TEXT PRIMARY KEY);",
         );
         const env = { name: "OPENAI_API_KEY", value: "", sensitive: true, valueRedacted: true };
-        const reference = { provider: "vault", reference: "synthetic/item" };
-        const secretProviders = { vault: { enabled: true } };
+        const reference = { provider: "vault", reference: "op://fixture/item/field" };
+        const secretProviders = {
+          vault: { kind: "one_password", label: "Fixture", config: { account: "fixture-account" } },
+          other: { kind: "fixture", label: "Unknown kind" },
+        };
         home.writeSettings({
           providerInstances: {
             "codex-work": {
@@ -241,7 +345,9 @@ describe("stageMoveToT3", () => {
           enableAgentBrowserAccess: false,
           linkedEnvironmentsEnabled: true,
           incomingMachineAccess: "view-only",
-          defaultProjectScripts: [{ id: "s", name: "Setup", command: "true", icon: "deploy" }],
+          defaultProjectScripts: [
+            { id: "s", name: "Setup", command: "true", runOnWorktreeCreate: false, icon: "deploy" },
+          ],
           projectSettingsFolded: true,
           projectSettingsOverrides: {
             p1: {
@@ -294,9 +400,9 @@ describe("stageMoveToT3", () => {
         expect(events[0].scripts[0].icon).toBe("play");
         expect(events[1].responseCapability.type).toBe("not_resumable");
         expect(events[2].pendingBackgroundTasks).toEqual([
-          { id: "one", command: "npm run dev" },
-          { id: "two" },
-          { id: "three", command: "plain" },
+          { kind: "command", taskId: "one", command: "npm run dev" },
+          { kind: "command", taskId: "two" },
+          { kind: "command", taskId: "three", command: "plain" },
         ]);
         const [request] = payloads(
           db,
@@ -309,13 +415,20 @@ describe("stageMoveToT3", () => {
             "SELECT status, payload_json FROM orchestration_v2_projection_provider_threads",
           ),
         ).toEqual([
-          { status: "idle", payload_json: '{"status":"idle","pendingBackgroundTasks":[]}' },
+          {
+            status: "idle",
+            payload_json: JSON.stringify({
+              ...providerThread,
+              status: "idle",
+              pendingBackgroundTasks: [],
+            }),
+          },
         ]);
         const [threadPayload] = payloads(
           db,
           "SELECT payload_json FROM orchestration_v2_projection_threads",
         );
-        expect(threadPayload.pullRequests).toEqual([{ number: 1, endedWatch: watch }]);
+        expect(threadPayload.pullRequests).toEqual([{ ...link, endedWatch: watch }]);
         expect(threadPayload.limitRecovery.autoResume).toBe(false);
         expect(query(db, "SELECT enabled, next_run_at FROM scheduled_tasks")).toEqual([
           { enabled: 0, next_run_at: null },
@@ -389,7 +502,151 @@ describe("stageMoveToT3", () => {
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("checks the SQLite streaming bit independently of the decoded message payload", () =>
+    Effect.gen(function* () {
+      const root = yield* tempRoot;
+      const home = yield* makeHome(root.path);
+      const payload = {
+        id: "m1",
+        threadId: "t1",
+        runId: null,
+        nodeId: null,
+        createdBy: "user",
+        creationSource: "web",
+        role: "user",
+        text: "Synthetic message",
+        attachments: [],
+        streaming: false,
+        createdAt: at,
+        updatedAt: at,
+      };
+      home.seed(`INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,role,streaming,created_at,updated_at,payload_json)
+        VALUES('m1','t1','user',0,'${at}','${at}','${json(payload)}')`);
+      const { userdataDir } = yield* stage(home);
+      const db = new NodeSqlite.DatabaseSync(NodePath.join(userdataDir, "statev2.sqlite"));
+      try {
+        db.exec("UPDATE orchestration_v2_projection_messages SET streaming=2");
+      } finally {
+        db.close();
+      }
+      expect(() => checkStockHome(userdataDir, () => {})).toThrow(
+        "orchestration_v2_projection_messages $.streaming",
+      );
+      const recoveryDb = new NodeSqlite.DatabaseSync(NodePath.join(userdataDir, "statev2.sqlite"));
+      try {
+        recoveryDb.exec("UPDATE orchestration_v2_projection_messages SET streaming=1");
+      } finally {
+        recoveryDb.close();
+      }
+      expect(() => checkStockHome(userdataDir, () => {})).toThrow("stock recovery: streaming");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect.each([
+    {
+      name: "invalid default runtime mode",
+      settings: () => ({ projectSettingsFolded: true, defaultRuntimeMode: "not-a-mode" }),
+      step: "stock-shape",
+      label: "settings.json $.defaultRuntimeMode",
+    },
+    {
+      name: "malformed 1Password account",
+      settings: () => ({
+        projectSettingsFolded: true,
+        secretProviders: {
+          "private-canary": {
+            kind: "one_password",
+            label: "private-canary",
+            config: { account: "private-canary invalid" },
+          },
+        },
+      }),
+      step: "stock-shape",
+      label: "settings.json $.secretProviders one_password $.account",
+    },
+    ...Object.entries({
+      codex: "binaryPath",
+      claudeAgent: "homePath",
+      antigravity: "authMethod",
+      cursor: "binaryPath",
+      fx: "binaryPath",
+      opencode: "binaryPath",
+      kiro: "binaryPath",
+      pi: "binaryPath",
+      muse: "binaryPath",
+      acpRegistry: "commandPath",
+    }).map(([driver, field]) => ({
+      name: "malformed " + driver + " instance config",
+      settings: () => ({
+        projectSettingsFolded: true,
+        providerInstances: { "private-canary": { driver, enabled: false, config: { [field]: 5 } } },
+      }),
+      step: "stock-shape",
+      label: "settings.json $.providerInstances " + driver + " $." + field,
+    })),
+    {
+      name: "missing prompt anchor",
+      seed: event(1, "thread", "t1", "subagent.updated", {
+        id: "n1",
+        threadId: "t1",
+        runId: null,
+        parentNodeId: "parent",
+        origin: "provider_native",
+        createdBy: "agent",
+        driver: "claudeAgent",
+        providerInstanceId: "claudeAgent",
+        providerThreadId: null,
+        childThreadId: null,
+        nativeTaskRef: null,
+        prompt: "",
+        promptSequence: 12345,
+        progress: "",
+        title: "Fixture",
+        model: null,
+        status: "running",
+        result: null,
+        startedAt: at,
+        completedAt: null,
+        updatedAt: at,
+      }),
+      step: "stock-shape",
+      label: "orchestration_events subagent.updated $.event.payload.prompt",
+    },
+    {
+      name: "malformed project deletion",
+      seed: event(1, "project", "p1", "project.deleted", { projectId: "p1", deletedAt: null }),
+      step: "stock-shape",
+      label: "orchestration_events project.deleted $.payload.deletedAt",
+    },
+    {
+      name: "malformed project script",
+      seed: project("other", "private-canary", [{ id: "canary", command: "true", icon: "play" }]),
+      step: "stock-shape",
+      label: "projection_projects $.scripts",
+    },
+    {
+      name: "malformed schedule",
+      seed:
+        schedule("private-canary", "succeeded") + "UPDATE scheduled_tasks SET schedule_json='null'",
+      step: "stock-shape",
+      label: "scheduled_tasks $.schedule",
+    },
+    {
+      name: "malformed provider runtime",
+      seed: `INSERT INTO provider_session_runtime(thread_id,provider_name,adapter_key,status,last_seen_at)
+        VALUES('private-canary','codex','codex','private-canary','2026-01-01T00:00:00Z')`,
+      step: "stock-shape",
+      label: "provider_session_runtime $.status",
+    },
+    {
+      name: "malformed project setting inside a user-named override",
+      settings: () => ({
+        projectSettingsFolded: true,
+        projectSettingsOverrides: { "private-canary": { defaultRuntimeMode: "private-canary" } },
+      }),
+      step: "stock-shape",
+      label: "settings.json $.projectSettingsOverrides",
+    },
     {
       name: "running turn",
       seed: Array.from(
@@ -515,11 +772,12 @@ describe("stageMoveToT3", () => {
         );
         expect(report).toContain(`stopped at step: ${step}`);
         expect(report).toContain(label);
+        expect(report).not.toContain("private-canary");
         expect(report).not.toContain("Busy thread");
         expect(report).not.toContain(root.path);
         expect(
           NodeFS.existsSync(NodePath.join(stageDir(home), "schedules-before-stock.json")),
-        ).toBe(false);
+        ).toBe(step === "stock-shape");
         expect(NodeFS.existsSync(NodePath.join(stageDir(home), STAGE_COMPLETE_FILE))).toBe(false);
         expect(treeDigest(home.styalHome)).toEqual(before);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
@@ -575,7 +833,76 @@ describe("stageMoveToT3", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("stages invalid setting values as written, for the stock schema check to judge", () =>
+  it.effect("skips an unknown event and restores a turn item's prompt from its stored anchor", () =>
+    Effect.gen(function* () {
+      const root = yield* tempRoot;
+      const home = yield* makeHome(root.path);
+      home.seed(
+        event(1, "thread", "t1", "private-canary", { prompt: "Fixture prompt" }) +
+          event(2, "thread", "t1", "turn-item.updated", {
+            type: "subagent",
+            id: "item",
+            threadId: "t1",
+            runId: null,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "running",
+            title: "Fixture",
+            subagentId: "n1",
+            origin: "provider_native",
+            driver: "claudeAgent",
+            providerInstanceId: "claudeAgent",
+            childThreadId: null,
+            prompt: null,
+            promptSequence: 1,
+            progress: "",
+            result: null,
+            startedAt: at,
+            completedAt: null,
+            updatedAt: at,
+          }),
+      );
+      const lines: string[] = [];
+      yield* stage(home, { log: (line) => lines.push(line) });
+      expect(lines).toContain(
+        "Checking orchestration_events: 2 rows (1 skipped with unknown event types)",
+      );
+      expect(lines.join(" ")).not.toContain("private-canary");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("checks persisted settings with stock's file reader", () =>
+    Effect.gen(function* () {
+      const root = yield* tempRoot;
+      const home = yield* makeHome(root.path);
+      const { userdataDir } = yield* stage(home);
+      const path = NodePath.join(userdataDir, "settings.json");
+      const check = () => checkStockHome(userdataDir, () => {});
+      for (const field of ["github", "bitbucket", "providers"]) {
+        NodeFS.writeFileSync(path, JSON.stringify({ [field]: [] }));
+        expect(check).toThrow("settings.json $." + field);
+      }
+      NodeFS.writeFileSync(
+        path,
+        JSON.stringify({
+          responseStreamingMode: "token",
+          projectSettingsOverrides: { p1: { responseStreamingMode: "token" } },
+          mcpServers: { fixture: { command: "test", args: [] } },
+          providerInstances: {
+            legacy: { driver: "grok", config: 5 },
+            future: { driver: "unknown", config: "opaque" },
+            work: { driver: "codex", binaryPath: "custom" },
+          },
+        }),
+      );
+      expect(check).not.toThrow();
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+  it.effect("carries raw invalid setting values into staging and refuses the move", () =>
     Effect.gen(function* () {
       const root = yield* tempRoot;
       const home = yield* makeHome(root.path);
@@ -592,7 +919,9 @@ describe("stageMoveToT3", () => {
       };
       home.writeSettings(written);
 
-      const { userdataDir } = yield* stage(home);
+      const error = yield* refusal(stage(home));
+      expect(error.report).toEqual(["settings.json $.defaultProjectScripts"]);
+      const userdataDir = NodePath.join(stageDir(home), "userdata");
 
       const staged = JSON.parse(
         NodeFS.readFileSync(NodePath.join(userdataDir, "settings.json"), "utf8"),
@@ -654,7 +983,14 @@ describe("stageMoveToT3", () => {
       const root = yield* tempRoot;
       const home = yield* makeHome(root.path);
       home.seed(project("p1", "Fixture project"));
-      const clean = { id: "c", name: "Clean", command: "true", runOnSettle: true };
+      const clean = {
+        id: "c",
+        name: "Clean",
+        command: "true",
+        icon: "play",
+        runOnWorktreeCreate: false,
+        runOnSettle: true,
+      };
       home.writeSettings({
         projectSettingsFolded: true,
         projectSettingsOverrides: { p1: { defaultProjectScripts: [clean] } },
