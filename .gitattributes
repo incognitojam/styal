@@ -8,3 +8,4 @@ bun.lock linguist-generated=true
 packages/source-control-github/schema/** linguist-generated
 apps/server/schema/** linguist-generated
 **/*.graphql.ts linguist-generated
+apps/server/src/moveToT3/stock.generated.mjs linguist-generated

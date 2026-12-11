@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# From the repository root, with the upstream tag object and this repo's locked dependencies.
+# Supply a cached effect-4.2.0.tgz as $1 to rebuild entirely offline.
+set -euo pipefail
+tag=c0eed7328db2609e5a535be704e90638aef1c111
+mkdir -p .scratch
+git check-ignore -q .scratch
+work=$(mktemp -d "$PWD/.scratch/stock-decoder-XXXXXX")
+git archive "$tag" packages/contracts packages/shared patches/effect@4.2.0.patch LICENSE tsconfig.base.json tsconfig.effect.json | tar x -C "$work"
+if [[ $# -gt 0 ]]; then
+  cp "$1" "$work/effect.tgz"
+else
+  curl -fsSL https://registry.npmjs.org/effect/-/effect-4.2.0.tgz -o "$work/effect.tgz"
+fi
+digest=$(openssl dgst -sha512 -binary "$work/effect.tgz" | openssl base64 -A)
+[[ "$digest" == F5lnrhVrAME4UWzeguo4Wi7PEKzWB9hLWa23FU1ZN5j3mY0EgJkLw0Oi+7Xu06IS+ek6Lyhop1lT3mN0+f6yvQ== ]]
+mkdir -p "$work/node_modules/effect" "$work/node_modules/@t3tools"
+tar xzf "$work/effect.tgz" -C "$work/node_modules/effect" --strip-components=1
+patch -s -p1 -d "$work/node_modules/effect" < "$work/patches/effect@4.2.0.patch"
+ln -s ../../packages/contracts "$work/node_modules/@t3tools/contracts"
+ln -s ../../packages/shared "$work/node_modules/@t3tools/shared"
+cp scripts/move-to-t3/decoder.mjs "$work/decoder.mjs"
+license=$(cat "$work/LICENSE" "$work/node_modules/effect/LICENSE")
+esbuild="$PWD/scripts/node_modules/esbuild/bin/esbuild"
+[[ $("$esbuild" --version) == 0.28.2 ]]
+(cd "$work" && "$esbuild" decoder.mjs --bundle --platform=node --format=esm --target=node22 --minify \
+  --banner:js="/*! $license */" --outfile=stock.generated.mjs)
+cmp "$work/stock.generated.mjs" apps/server/src/moveToT3/stock.generated.mjs

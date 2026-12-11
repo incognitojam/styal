@@ -649,6 +649,9 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
         NodeFS.chmodSync(NodePath.join(target, file), 0o600);
       }
     }
+    step = "stock-shape";
+    const { checkStockHome } = await import("./gate.ts");
+    checkStockHome(userdataDir, (table, rows) => log(`Checking ${table}: ${rows} rows`));
     // A writer that ignores styal's lock would have changed these while they were carried.
     step = "recheck";
     if (!unchanged()) throw refuse(changed);

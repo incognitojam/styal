@@ -125,7 +125,7 @@ export const moveToT3Command = Command.make("move-to-t3", {
         }),
       );
       yield* Console.log(
-        `Staged in ${stageDir}. Nothing outside it changed; styal is untouched and can be started again.\nThe staged settings are not yet checked against T3 Code's own schema, so do not start T3 Code on this folder.`,
+        `Staged in ${stageDir}. Nothing outside it changed; styal is untouched and can be started again.\nThe staged data passed the T3 Code v0.1.14 schema checks. First boot is still pending.`,
       );
     }).pipe(
       // A refusal is an answer, not a crash: print it without a stack trace.

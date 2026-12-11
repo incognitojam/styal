@@ -685,7 +685,7 @@ jobs:
       - name: Test staging the move to T3 Code
         shell: pwsh
         working-directory: apps/server
-        run: vp test run src/moveToT3/stage.test.ts --reporter=verbose
+        run: vp test run src/moveToT3/stage.test.ts src/moveToT3/stockDecoder.test.ts --reporter=verbose
 
   test_cleanup_windows:
     name: Fork Test (Cleanup Windows)
