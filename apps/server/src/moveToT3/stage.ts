@@ -65,10 +65,11 @@ const STOCK_SETTINGS_TEMPLATE = {
   enablePreviewTunnel: false,
 };
 
-// What agents and other machines may do. Each key, its schema and its default are the same in
+// What agents and other machines may do, and where agents edit. Each key, its schema and its default are the same in
 // styal and stock v0.1.14, so carrying the person's value keeps every restriction they set.
 const CARRIED_SETTINGS = [
   "defaultRuntimeMode",
+  "defaultThreadEnvMode",
   "enableAgentBrowserAccess",
   "enableAgentDeviceAccess",
   "enableDeviceSupport",
@@ -280,25 +281,35 @@ function historyAndLedgerProblems(db: NodeSqlite.DatabaseSync) {
     ...HISTORY_PASSES.filter((name) => !markers.has(name)),
     ...HISTORY_FENCES.filter((name) => markers.has(name)),
   ];
+  // Every id must be recorded. Names are checked where styal's own runner checks them: upstream
+  // ids from 55, where its V2 schema starts, and every fork id; older upstream names only warn.
   const ledgers = [
-    ["effect_sql_migrations", migrationManifest.filter(([id]) => id <= 86)],
-    ["yngatech_sql_migrations", forkMigrationManifest.filter(([id]) => id <= 16)],
+    ["effect_sql_migrations", migrationManifest.filter(([id]) => id <= 86), 55],
+    ["yngatech_sql_migrations", forkMigrationManifest.filter(([id]) => id <= 16), 1],
   ] as const;
-  const mismatched = ledgers.flatMap(([table, manifest]) => {
+  const unrecorded: string[] = [];
+  const misnamed: string[] = [];
+  for (const [table, manifest, firstNamed] of ledgers) {
     const recorded = new Map(
       db
         .prepare(`SELECT migration_id, name FROM ${table}`)
         .all()
         .map((row) => [Number(row.migration_id), String(row.name)]),
     );
-    const ids = new Set([...recorded.keys(), ...manifest.map(([id]) => id)]);
     const expected = new Map<number, string>(manifest);
-    const differing = [...ids]
-      .filter((id) => recorded.get(id) !== expected.get(id))
-      .toSorted((a, b) => a - b);
-    return differing.length > 0 ? [`${table} at ids ${differing.join(", ")}`] : [];
-  });
-  return { unfinished, mismatched };
+    const ids = [...new Set([...recorded.keys(), ...expected.keys()])].toSorted((a, b) => a - b);
+    const absent = ids.filter((id) => !recorded.has(id) || !expected.has(id));
+    const renamed = ids.filter(
+      (id) =>
+        id >= firstNamed &&
+        recorded.has(id) &&
+        expected.has(id) &&
+        recorded.get(id) !== expected.get(id),
+    );
+    if (absent.length > 0) unrecorded.push(`${table} at ids ${absent.join(", ")}`);
+    if (renamed.length > 0) misnamed.push(`${table} at ids ${renamed.join(", ")}`);
+  }
+  return { unfinished, unrecorded, misnamed };
 }
 
 const fileStamp = (path: string) => {
@@ -484,7 +495,7 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
 
     // Everything decided before converting, so a refusal here costs no second copy.
     step = "history";
-    const { projects, unfinished, mismatched } = (() => {
+    const { projects, unfinished, unrecorded, misnamed } = (() => {
       const db = new NodeSqlite.DatabaseSync(snapshot, { readOnly: true });
       try {
         return {
@@ -498,10 +509,15 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
         db.close();
       }
     })();
-    if (mismatched.length > 0)
+    if (unrecorded.length > 0)
       throw refuse(
-        `styal's migration history differs from this release (${mismatched.join("; ")}). Update styal, start it once, quit it, then retry.`,
-        mismatched.map((entry) => `Migration ledger ${entry}`),
+        `styal's migration history does not match this release (${unrecorded.join("; ")}). Update styal, start it once, quit it, then retry.`,
+        unrecorded.map((entry) => `Migration ledger ${entry}`),
+      );
+    if (misnamed.length > 0)
+      throw refuse(
+        `styal's migration history was written by a different build (${misnamed.join("; ")}), so this database cannot be moved. Keep using styal and send move-report.txt to whoever is helping you move.`,
+        misnamed.map((entry) => `Migration ledger names ${entry}`),
       );
     if (unfinished.length > 0)
       throw refuse(
@@ -634,6 +650,7 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
       }
     }
     // A writer that ignores styal's lock would have changed these while they were carried.
+    step = "recheck";
     if (!unchanged()) throw refuse(changed);
     step = "complete";
     NodeFS.writeFileSync(

@@ -7,6 +7,7 @@ import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
 import { describe, it } from "@effect/vitest";
+import type { ManagedPolicyDocument } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
@@ -20,6 +21,7 @@ import { expect, vi } from "vite-plus/test";
 import { runMoveToT3Stage } from "../cli/moveToT3.ts";
 import * as NodeServices from "../nodeServices.ts";
 import { runAllMigrations } from "../persistence/ForkMigrations.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
@@ -122,7 +124,11 @@ function treeDigest(root: string) {
 
 const stage = (
   home: Home,
-  options: { readonly allowSettleScripts?: boolean; readonly t3Home?: string } = {},
+  options: {
+    readonly allowSettleScripts?: boolean;
+    readonly t3Home?: string;
+    readonly log?: (line: string) => void;
+  } = {},
 ) =>
   Effect.flatMap(HostProcess.Platform, (platform) =>
     Effect.tryPromise({
@@ -135,7 +141,7 @@ const stage = (
           rehearsal: false,
           attempt: "attempt",
           platform,
-          log: () => {},
+          log: options.log ?? (() => {}),
         }),
       catch: (cause) => (isRefusal(cause) ? cause : new MoveToT3Failed({ cause })),
     }),
@@ -231,6 +237,7 @@ describe("stageMoveToT3", () => {
           },
           secretProviders,
           defaultRuntimeMode: "approval-required",
+          defaultThreadEnvMode: "worktree",
           enableAgentBrowserAccess: false,
           linkedEnvironmentsEnabled: true,
           incomingMachineAccess: "view-only",
@@ -333,6 +340,7 @@ describe("stageMoveToT3", () => {
           autoResumeLimitedThreads: false,
           enablePreviewTunnel: false,
           defaultRuntimeMode: "approval-required",
+          defaultThreadEnvMode: "worktree",
           enableAgentBrowserAccess: false,
           linkedEnvironmentsEnabled: false,
           secretProviders,
@@ -442,7 +450,9 @@ describe("stageMoveToT3", () => {
       name: "migration ledger naming another migration",
       seed: "UPDATE effect_sql_migrations SET name='Other' WHERE migration_id=60;",
       step: "history",
-      label: "Migration ledger effect_sql_migrations at ids 60",
+      label: "Migration ledger names effect_sql_migrations at ids 60",
+      // Updating cannot fix a ledger another build wrote.
+      notAdvised: "Update styal",
     },
     {
       name: "later old-history pass not finished",
@@ -482,31 +492,37 @@ describe("stageMoveToT3", () => {
       step: "settings",
       label: "Provider path inside styal's data at providerInstances[0].config.homePath",
     },
-  ])("refuses a $name and writes a value-free report", ({ seed, settings, step, label }) =>
-    Effect.gen(function* () {
-      const root = yield* tempRoot;
-      const home = yield* makeHome(root.path);
-      home.seed(project("p1", "Fixture project") + (seed ?? ""));
-      if (settings) home.writeSettings(settings(home));
-      const before = treeDigest(home.styalHome);
+  ])(
+    "refuses a $name and writes a value-free report",
+    ({ seed, settings, step, label, notAdvised }) =>
+      Effect.gen(function* () {
+        const root = yield* tempRoot;
+        const home = yield* makeHome(root.path);
+        home.seed(project("p1", "Fixture project") + (seed ?? ""));
+        if (settings) home.writeSettings(settings(home));
+        const before = treeDigest(home.styalHome);
 
-      const error = yield* refusal(stage(home));
+        const error = yield* refusal(stage(home));
 
-      if (seed?.includes("Busy thread")) {
-        expect(error.detail).toContain("Busy thread");
-        expect(error.detail.match(/Busy thread/g)?.length).toBeLessThanOrEqual(10);
-      }
-      const report = NodeFS.readFileSync(NodePath.join(stageDir(home), "move-report.txt"), "utf8");
-      expect(report).toContain(`stopped at step: ${step}`);
-      expect(report).toContain(label);
-      expect(report).not.toContain("Busy thread");
-      expect(report).not.toContain(root.path);
-      expect(NodeFS.existsSync(NodePath.join(stageDir(home), "schedules-before-stock.json"))).toBe(
-        false,
-      );
-      expect(NodeFS.existsSync(NodePath.join(stageDir(home), STAGE_COMPLETE_FILE))).toBe(false);
-      expect(treeDigest(home.styalHome)).toEqual(before);
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+        if (notAdvised) expect(error.detail).not.toContain(notAdvised);
+        if (seed?.includes("Busy thread")) {
+          expect(error.detail).toContain("Busy thread");
+          expect(error.detail.match(/Busy thread/g)?.length).toBeLessThanOrEqual(10);
+        }
+        const report = NodeFS.readFileSync(
+          NodePath.join(stageDir(home), "move-report.txt"),
+          "utf8",
+        );
+        expect(report).toContain(`stopped at step: ${step}`);
+        expect(report).toContain(label);
+        expect(report).not.toContain("Busy thread");
+        expect(report).not.toContain(root.path);
+        expect(
+          NodeFS.existsSync(NodePath.join(stageDir(home), "schedules-before-stock.json")),
+        ).toBe(false);
+        expect(NodeFS.existsSync(NodePath.join(stageDir(home), STAGE_COMPLETE_FILE))).toBe(false);
+        expect(treeDigest(home.styalHome)).toEqual(before);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.effect("keeps SQLite's own error text out of the shared report", () =>
@@ -527,6 +543,66 @@ describe("stageMoveToT3", () => {
       expect(report).toContain("stopped at step: convert");
       expect(report).toContain("Failed: SQLite error");
       expect(report).not.toContain("canary");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("accepts an old upstream migration name that styal itself only warns about", () =>
+    Effect.gen(function* () {
+      const root = yield* tempRoot;
+      const home = yield* makeHome(root.path);
+      home.seed("UPDATE effect_sql_migrations SET name='ComposerDrafts' WHERE migration_id=44;");
+
+      yield* stage(home);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("refuses when styal's data changes after the snapshot, before staging ends", () =>
+    Effect.gen(function* () {
+      const root = yield* tempRoot;
+      const home = yield* makeHome(root.path);
+      const settings = NodePath.join(home.userdata, "settings.json");
+      // Progress is reported between steps, so a write here lands after the copy was compared.
+      const log = (line: string) => {
+        if (line.startsWith("Snapshot taken")) NodeFS.appendFileSync(settings, " ");
+      };
+
+      const error = yield* refusal(stage(home, { log }));
+
+      expect(error.detail).toContain("changed while it was copied");
+      const report = NodeFS.readFileSync(NodePath.join(stageDir(home), "move-report.txt"), "utf8");
+      expect(report).toContain("stopped at step: recheck");
+      expect(NodeFS.existsSync(NodePath.join(stageDir(home), STAGE_COMPLETE_FILE))).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("stages invalid setting values as written, for the stock schema check to judge", () =>
+    Effect.gen(function* () {
+      const root = yield* tempRoot;
+      const home = yield* makeHome(root.path);
+      home.seed(project("p1", "Fixture project"));
+      const written = {
+        projectSettingsFolded: true,
+        defaultRuntimeMode: "not-a-mode",
+        defaultProjectScripts: "not-a-list",
+        providerInstances: {
+          odd: "not-an-instance",
+          worse: { driver: 5, environment: "x", config: 7 },
+        },
+        projectSettingsOverrides: { p1: { defaultRuntimeMode: 3, providerInstances: "x" }, p2: 4 },
+      };
+      home.writeSettings(written);
+
+      const { userdataDir } = yield* stage(home);
+
+      const staged = JSON.parse(
+        NodeFS.readFileSync(NodePath.join(userdataDir, "settings.json"), "utf8"),
+      );
+      expect(staged).toMatchObject({
+        defaultRuntimeMode: written.defaultRuntimeMode,
+        defaultProjectScripts: written.defaultProjectScripts,
+        providerInstances: written.providerInstances,
+        projectSettingsOverrides: { p1: written.projectSettingsOverrides.p1 },
+      });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
@@ -642,7 +718,7 @@ describe("stageMoveToT3", () => {
 });
 
 describe("runMoveToT3Stage", () => {
-  const runCli = (root: string, styalHome: string) =>
+  const runCli = (root: string, styalHome: string, policy?: ManagedPolicyDocument) =>
     runMoveToT3Stage({
       baseDir: Option.some(styalHome),
       t3Home: Option.some(NodePath.join(root, "t3")),
@@ -651,6 +727,7 @@ describe("runMoveToT3Stage", () => {
     }).pipe(
       Effect.provideService(HostProcess.HomeDirectory, root),
       Effect.provideService(HostProcess.Environment, {}),
+      Effect.provide(ManagedPolicy.layerTest(policy)),
       Effect.exit,
     );
   const failure = (exit: Exit.Exit<unknown, unknown>) =>
@@ -686,10 +763,17 @@ describe("runMoveToT3Stage", () => {
       expect(failure(yield* runCli(root.path, home.styalHome))).toContain("styal is running");
       NodeFS.rmSync(runtimeState);
 
+      // styal reads its policy when it loads settings, so none of it would reach settings.json.
+      const policy = { schemaVersion: 1 as const, organization: "Synthetic org" };
+      const managed = failure(yield* runCli(root.path, home.styalHome, policy));
+      expect(managed).toContain("An administrator manages styal");
+      expect(managed).toContain("t3code/policy.json");
+
       NodeFS.rmSync(lockFile);
-      expect(failure(yield* runCli(root.path, home.styalHome))).toContain(
-        "server-owner.sqlite is missing",
-      );
+      const unlocked = failure(yield* runCli(root.path, home.styalHome));
+      expect(unlocked).toContain("server-owner.sqlite is missing");
+      expect(unlocked).toContain("needs an empty server-owner.sqlite");
+      expect(unlocked).not.toContain("Quit the styal app");
       expect(NodeFS.existsSync(lockFile)).toBe(false);
       expect(NodeFS.existsSync(NodePath.join(root.path, "t3"))).toBe(false);
 

@@ -11,11 +11,20 @@ import { Command, Flag } from "effect/cli";
 import { MoveToT3Failed, MoveToT3Refusal } from "../moveToT3/refusal.ts";
 import { stageMoveToT3 } from "../moveToT3/stage.ts";
 import { expandHomePath, resolveBaseDir } from "../os-jank.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import { baseDirFlag } from "./config.ts";
 
 const isRefusal = Schema.is(MoveToT3Refusal);
+
+/** Where stock T3 Code v0.1.14 reads a managed policy from. */
+const t3PolicyLocation = (platform: NodeJS.Platform) =>
+  platform === "darwin"
+    ? "/Library/Application Support/T3Code/policy.json or a configuration profile for com.t3tools.t3code"
+    : platform === "win32"
+      ? "C:\\Program Files\\T3Code\\policy.json or the registry key HKLM\\SOFTWARE\\Policies\\T3Tools\\T3Code"
+      : "/etc/t3code/policy.json";
 const refusal = (detail: string) => new MoveToT3Refusal({ detail, report: [detail] });
 
 export const runMoveToT3Stage = Effect.fn("cli.moveToT3.stage")(function* (input: {
@@ -48,10 +57,18 @@ export const runMoveToT3Stage = Effect.fn("cli.moveToT3.stage")(function* (input
     Effect.catchTags({
       ServerAlreadyRunningError: () => stopped(`styal is running on ${styalHome}.`),
       OlderBootServiceError: (error) => Effect.fail(refusal(error.message)),
+      OwnershipLockMissingError: (error) => Effect.fail(refusal(error.message)),
       ServerOwnershipError: (error) =>
         stopped(`Could not prove styal is stopped on ${styalHome} (${String(error.cause)}).`),
     }),
   );
+  // styal applies its managed policy when it reads settings, so none of it is in settings.json.
+  const policy = yield* ManagedPolicy.ManagedPolicy;
+  if (policy.document !== undefined)
+    return yield* new MoveToT3Refusal({
+      detail: `An administrator manages styal on this machine with the policy from ${policy.path}. T3 Code ignores it and reads its own policy from ${t3PolicyLocation(yield* HostProcess.Platform)}. Ask the administrator to set an equivalent T3 Code policy there; the move refuses while styal's own policy applies, so they then remove it while styal is stopped. Nothing changed.`,
+      report: ["A styal managed policy applies; T3 Code reads only its own."],
+    });
   const attempt = DateTime.formatIso(yield* DateTime.now).replace(/[:.]/g, "-");
   const platform = yield* HostProcess.Platform;
   return yield* Effect.tryPromise({
@@ -101,7 +118,12 @@ export const moveToT3Command = Command.make("move-to-t3", {
     Effect.gen(function* () {
       if (!flags.stageOnly)
         return yield* refusal("Only `styal move-to-t3 --stage-only` is available in this build.");
-      const { stageDir } = yield* runMoveToT3Stage(flags);
+      const { stageDir } = yield* runMoveToT3Stage(flags).pipe(
+        Effect.provide(ManagedPolicy.layer),
+        Effect.catchTags({
+          ManagedPolicyFileError: (error) => Effect.fail(refusal(error.message)),
+        }),
+      );
       yield* Console.log(
         `Staged in ${stageDir}. Nothing outside it changed; styal is untouched and can be started again.\nThe staged settings are not yet checked against T3 Code's own schema, so do not start T3 Code on this folder.`,
       );

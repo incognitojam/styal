@@ -65,6 +65,15 @@ export class OlderBootServiceError extends Schema.TaggedError<OlderBootServiceEr
   }
 }
 
+export class OwnershipLockMissingError extends Schema.TaggedError<OwnershipLockMissingError>()(
+  "OwnershipLockMissingError",
+  { stateDir: Schema.String },
+) {
+  override get message(): string {
+    return `server-owner.sqlite is missing from ${this.stateDir}, so nothing proves that no styal server uses it. Every styal release that can open this database creates that file when it starts. A home assembled from a database copy, such as a rehearsal, needs an empty server-owner.sqlite in that folder.`;
+  }
+}
+
 export class ServerOwnershipError extends Schema.TaggedError<ServerOwnershipError>()(
   "ServerOwnershipError",
   { stateDir: Schema.String, cause: Schema.Defect() },
@@ -277,7 +286,7 @@ const refuseOwnersWithoutLock = Effect.fn("refuseOwnersWithoutLock")(function* (
 export const holdStoppedHomeLock = Effect.fn("holdStoppedHomeLock")(function* (statePath: string) {
   const stateDir = NodePath.dirname(statePath);
   if (!NodeFS.existsSync(ownershipLockPath(stateDir))) {
-    return yield* new ServerOwnershipError({ stateDir, cause: "server-owner.sqlite is missing" });
+    return yield* new OwnershipLockMissingError({ stateDir });
   }
   const lock = yield* Effect.acquireRelease(openOwnershipLock(stateDir), ({ db }) =>
     Effect.sync(() => db.close()),
