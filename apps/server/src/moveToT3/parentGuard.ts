@@ -3,6 +3,7 @@
 // Plain Node, so a test's stand-in parent process can load it directly.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeModule from "node:module";
+import * as NodeSea from "node:sea";
 import type * as NodeStream from "node:stream";
 
 /** How long the guard may take to answer each step of its setup. */
@@ -33,7 +34,7 @@ export const POSIX_GUARD_SCRIPT = [
 const posixLauncher = 'echo "$$" >&4 || exit 1; exec 4>&-; exec "$0" "$@"';
 
 export interface ParentGuard {
-  /** Starts the engine under the guard; throws, starting nothing, once the guard is released. */
+  /** Starts the engine under the guard; throws, with nothing left running, if it cannot. */
   readonly spawnEngine: (
     command: string,
     args: ReadonlyArray<string>,
@@ -41,7 +42,7 @@ export interface ParentGuard {
   ) => NodeChildProcess.ChildProcess;
   /** Resolves once the guard has confirmed it watches `enginePid`. */
   readonly arm: (enginePid: number) => Promise<void>;
-  /** Releases the guard. Only once the engine's exit is confirmed. */
+  /** Releases the guard once the engine's exit is confirmed; on Windows it ends what is left of it. */
   readonly disarm: () => void;
   /** Ends the guard when no engine was started. */
   readonly abandon: () => void;
@@ -167,9 +168,34 @@ const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
 const PROCESS_SET_QUOTA_AND_TERMINATE = 0x0100 | 0x0001;
 
 /**
- * On Windows the guard is a kill-on-close job, allowing no breakaway, that this process joins
- * before it starts anything. Windows puts each process it then creates, the engine and all it
- * starts, in the job as the process is created, and ends them all when this process dies.
+ * On Windows the engine starts through this launcher, run in a process of its own that starts
+ * nothing until told to. It starts the engine, passes messages both ways, and exits with it.
+ * Self-contained, so it also runs as a `node -e` script.
+ */
+export function engineLauncher(require: NodeJS.Require): void {
+  const { spawn } = require("node:child_process") as typeof NodeChildProcess;
+  let started = false;
+  process.once("disconnect", () => {
+    if (!started) process.exit(1);
+  });
+  process.once("message", (go: { command: string; args: Array<string> }) => {
+    started = true;
+    const engine = spawn(go.command, go.args, {
+      stdio: ["inherit", "inherit", "inherit", "ipc"],
+      detached: true,
+      windowsHide: true,
+    });
+    engine.on("message", (message) => process.send?.(message));
+    process.on("message", (message) => engine.send(message as NodeChildProcess.Serializable));
+    engine.once("error", () => process.exit(1));
+    engine.once("exit", (code) => process.exit(code ?? 1));
+  });
+}
+
+/**
+ * On Windows the guard is a kill-on-close job, allowing no breakaway, that only the launcher
+ * joins, before it is told to start the engine. Windows then puts the engine, and all it starts,
+ * in the job as each is created. The job ends with this process, or when the guard is released.
  */
 function startWindowsGuard(library: string): Promise<ParentGuard> {
   try {
@@ -192,65 +218,67 @@ function startWindowsGuard(library: string): Promise<ParentGuard> {
     const closeHandle = (handle: bigint) => call<number>("CloseHandle", I32, [Handle], [handle]);
     const job = call<bigint>("CreateJobObjectW", Handle, [Handle, Handle], [0n, 0n]);
     if (!job) throw new Error("Windows did not create a job object");
-    const setLimitFlags = (flags: number) => {
-      const limits = Buffer.alloc(EXTENDED_LIMIT_BYTES);
-      limits.writeUInt32LE(flags, LIMIT_FLAGS_OFFSET);
-      return (
-        call<number>(
-          "SetInformationJobObject",
-          I32,
-          [Handle, I32, U8Array, U32],
-          [job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, limits, EXTENDED_LIMIT_BYTES],
-        ) !== 0
-      );
-    };
-    const joined = () => {
-      const self = call<bigint>(
-        "OpenProcess",
-        Handle,
-        [U32, I32, U32],
-        [PROCESS_SET_QUOTA_AND_TERMINATE, 0, process.pid],
-      );
-      if (!self) return false;
-      try {
-        return call<number>("AssignProcessToJobObject", I32, [Handle, Handle], [job, self]) !== 0;
-      } finally {
-        closeHandle(self);
-      }
-    };
-    // Until this process has joined, the job is empty and closing it ends nothing.
-    if (!setLimitFlags(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)) {
+    const limits = Buffer.alloc(EXTENDED_LIMIT_BYTES);
+    limits.writeUInt32LE(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, LIMIT_FLAGS_OFFSET);
+    if (
+      !call<number>(
+        "SetInformationJobObject",
+        I32,
+        [Handle, I32, U8Array, U32],
+        [job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, limits, EXTENDED_LIMIT_BYTES],
+      )
+    ) {
       closeHandle(job);
       throw new Error("Windows did not set up the job object");
     }
-    if (!joined()) {
-      closeHandle(job);
-      throw new Error("Windows did not put this process in the job object");
-    }
+    const assign = (pid: number) => {
+      const target = call<bigint>(
+        "OpenProcess",
+        Handle,
+        [U32, I32, U32],
+        [PROCESS_SET_QUOTA_AND_TERMINATE, 0, pid],
+      );
+      if (!target) return false;
+      try {
+        return call<number>("AssignProcessToJobObject", I32, [Handle, Handle], [job, target]) !== 0;
+      } finally {
+        closeHandle(target);
+      }
+    };
+    const launcher = NodeSea.isSea()
+      ? ["__move-engine-launcher"]
+      : ["-e", `(${engineLauncher.toString()})(require)`];
     let open_ = true;
     let resolveClosed: () => void = () => {};
     const closed = new Promise<void>((resolve) => {
       resolveClosed = resolve;
     });
-    // This process stays in the job, so closing it with kill-on-close set would end this process
-    // too; if that cannot be lifted, the handle stays open until this process exits.
-    const release = () => {
+    // Ends whatever is still in the job: nothing, once the engine has exited.
+    const close = () => {
       if (!open_) return;
       open_ = false;
-      if (setLimitFlags(0)) closeHandle(job);
+      closeHandle(job);
       resolveClosed();
     };
     return Promise.resolve({
       spawnEngine: (command, args, options) => {
         if (!open_) throw new Error("T3 Code would not be under the move's control.");
-        return NodeChildProcess.spawn(command, args, {
+        const child = NodeChildProcess.spawn(process.execPath, launcher, {
           ...options,
+          stdio: [0, 1, 2].map((fd) => options.stdio[fd] ?? "ignore").concat("ipc"),
           detached: true,
         } as NodeChildProcess.SpawnOptions);
+        // It has started nothing yet, so stopping it leaves nothing running.
+        if (child.pid === undefined || !assign(child.pid)) {
+          child.kill();
+          throw new Error("Windows would not put T3 Code under the move's control.");
+        }
+        child.send({ command, args });
+        return child;
       },
       arm: async () => {},
-      disarm: release,
-      abandon: release,
+      disarm: close,
+      abandon: close,
       ended: () => false,
       lost: new Promise<void>(() => {}),
       closed,
