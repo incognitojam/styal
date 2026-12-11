@@ -8,13 +8,16 @@ import * as NodeSqlite from "node:sqlite";
 
 import { describe, it } from "@effect/vitest";
 import type { ManagedPolicyDocument } from "@t3tools/contracts";
+import { WindowsRegistry } from "@t3tools/shared/managedPolicyFile";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NetService from "@t3tools/shared/Net";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { FetchHttpClient } from "effect/http";
 import * as SqlClient from "effect/sql/SqlClient";
 import { expect, vi } from "vite-plus/test";
 
@@ -27,7 +30,7 @@ import * as ServerOwnership from "../serverOwnership.ts";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
 import { MoveToT3Failed, MoveToT3Refusal } from "./refusal.ts";
 import { checkStockHome } from "./gate.ts";
-import { STAGE_COMPLETE_FILE, stageMoveToT3 } from "./stage.ts";
+import { stageMoveToT3 } from "./stage.ts";
 
 const at = "2026-01-01T00:00:00.000Z";
 const isRefusal = Schema.is(MoveToT3Refusal);
@@ -385,7 +388,7 @@ describe("stageMoveToT3", () => {
         NodeFS.symlinkSync("work", NodePath.join(codex, "current"), "dir");
         const before = treeDigest(home.styalHome);
 
-        const { userdataDir } = yield* stage(home);
+        const { userdataDir, protectedValues } = yield* stage(home);
 
         expect(treeDigest(home.styalHome)).toEqual(before);
         const db = NodePath.join(userdataDir, "statev2.sqlite");
@@ -493,11 +496,7 @@ describe("stageMoveToT3", () => {
           NodeFS.realpathSync(shared),
         );
         expect(NodeFS.readlinkSync(NodePath.join(stagedCodex, "current"))).toBe("work");
-        const complete = NodePath.join(stageDir(home), STAGE_COMPLETE_FILE);
-        expect(JSON.parse(NodeFS.readFileSync(complete, "utf8"))).toEqual({
-          counts: { projects: 1, threads: 1, messages: 0, turnItems: 0 },
-          protectedValues: 2,
-        });
+        expect(protectedValues).toBe(2);
         expect(NodeFS.existsSync(NodePath.join(stageDir(home), "move-report.txt"))).toBe(false);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
@@ -778,7 +777,6 @@ describe("stageMoveToT3", () => {
         expect(
           NodeFS.existsSync(NodePath.join(stageDir(home), "schedules-before-stock.json")),
         ).toBe(step === "stock-shape");
-        expect(NodeFS.existsSync(NodePath.join(stageDir(home), STAGE_COMPLETE_FILE))).toBe(false);
         expect(treeDigest(home.styalHome)).toEqual(before);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
@@ -829,7 +827,6 @@ describe("stageMoveToT3", () => {
       expect(error.detail).toContain("changed while it was copied");
       const report = NodeFS.readFileSync(NodePath.join(stageDir(home), "move-report.txt"), "utf8");
       expect(report).toContain("stopped at step: recheck");
-      expect(NodeFS.existsSync(NodePath.join(stageDir(home), STAGE_COMPLETE_FILE))).toBe(false);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
@@ -1054,16 +1051,24 @@ describe("stageMoveToT3", () => {
 });
 
 describe("runMoveToT3Stage", () => {
+  // Not the pinned engine, so first boot refuses before starting anything.
   const runCli = (root: string, styalHome: string, policy?: ManagedPolicyDocument) =>
     runMoveToT3Stage({
       baseDir: Option.some(styalHome),
       t3Home: Option.some(NodePath.join(root, "t3")),
       allowSettleScripts: false,
       rehearsal: false,
+      obtainEngine: (cacheDir) =>
+        Effect.sync(() => {
+          NodeFS.mkdirSync(cacheDir, { recursive: true });
+          NodeFS.writeFileSync(NodePath.join(cacheDir, "engine.tar.gz"), "not the engine");
+          return NodePath.join(cacheDir, "engine.tar.gz");
+        }),
     }).pipe(
       Effect.provideService(HostProcess.HomeDirectory, root),
       Effect.provideService(HostProcess.Environment, {}),
-      Effect.provide(ManagedPolicy.layerTest(policy)),
+      Effect.provide([ManagedPolicy.layerTest(policy), FetchHttpClient.layer, NetService.layer]),
+      Effect.provideService(WindowsRegistry, { readMachineKey: () => Effect.undefined }),
       Effect.exit,
     );
   const failure = (exit: Exit.Exit<unknown, unknown>) =>
@@ -1112,11 +1117,13 @@ describe("runMoveToT3Stage", () => {
       expect(unlocked).toContain("needs an empty server-owner.sqlite");
       expect(unlocked).not.toContain("Quit the styal app");
       expect(NodeFS.existsSync(lockFile)).toBe(false);
-      expect(NodeFS.existsSync(NodePath.join(root.path, "t3"))).toBe(false);
+      // Only the engine cache, fetched before the lock: no staging attempt.
+      expect(NodeFS.readdirSync(NodePath.join(root.path, "t3", ".styal-move"))).toEqual(["engine"]);
 
       NodeFS.writeFileSync(lockFile, "");
       const before = treeDigest(home.styalHome);
-      expect(Exit.isSuccess(yield* runCli(root.path, home.styalHome))).toBe(true);
+      const staged = failure(yield* runCli(root.path, home.styalHome));
+      expect(staged).toContain("engine changed after it was checked");
       expect(treeDigest(home.styalHome)).toEqual(before);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
