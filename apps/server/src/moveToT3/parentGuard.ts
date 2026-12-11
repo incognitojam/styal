@@ -13,7 +13,9 @@ const SETUP_WITHIN_MS = 15_000;
  * the pipe closes first, because the mover ended in any way, it stops the engine's process group.
  * It says `ready` and `armed <pid>` so the mover knows it works.
  */
-const posixScript = [
+export const POSIX_GUARD_SCRIPT = [
+  // Its answers go to the mover, which may be gone; a failed answer must not end the guard.
+  "trap '' PIPE",
   "echo ready",
   "read pid || exit 0",
   'echo "armed $pid"',
@@ -67,7 +69,7 @@ export function startParentGuard(input: {
 }
 
 function startPosixGuard(shell: string): Promise<ParentGuard> {
-  const guard = NodeChildProcess.spawn(shell, ["-c", posixScript], {
+  const guard = NodeChildProcess.spawn(shell, ["-c", POSIX_GUARD_SCRIPT], {
     stdio: ["pipe", "pipe", "ignore"],
     detached: true,
   });

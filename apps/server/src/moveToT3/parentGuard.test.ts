@@ -10,7 +10,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import { expect } from "vite-plus/test";
 
-import { startParentGuard } from "./parentGuard.ts";
+import { POSIX_GUARD_SCRIPT, startParentGuard } from "./parentGuard.ts";
 
 const platform = HostProcess.Platform.defaultValue();
 const systemRoot = HostProcess.Environment.defaultValue().SystemRoot;
@@ -31,6 +31,8 @@ const idle = ["-e", "setInterval(() => {}, 1 << 30)"];
  * closes only once every process holding it has exited.
  */
 const parentScript = (guardModule: string, when: "at-spawn" | "armed") => `
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
 import { startParentGuard } from ${JSON.stringify(guardModule)};
 const guard = await startParentGuard({ platform: process.platform, systemRoot: process.env.SystemRoot });
 const engine = guard.spawnEngine(
@@ -42,7 +44,8 @@ const engine = guard.spawnEngine(
 );
 ${
   when === "at-spawn"
-    ? 'process.stdout.write("started\\n", () => process.kill(process.pid, "SIGKILL"));'
+    ? // Dies in the same turn, before the guard can answer: its answer then meets a closed pipe.
+      'require("node:fs").writeSync(1, "started\\n"); process.kill(process.pid, "SIGKILL");'
     : `engine.on("spawn", () => guard.arm(engine.pid));
 engine.on("exit", () => process.stdout.write("started\\n"));`
 }
@@ -134,6 +137,32 @@ describe("startParentGuard", () => {
           });
         }).toThrow("would not put T3 Code under the move's control");
         expect(started).toBeUndefined();
+      }),
+  );
+
+  it.live.skipIf(platform === "win32")(
+    "still stops the engine when its answer meets the mover's closed pipe",
+    () =>
+      Effect.promise(async () => {
+        const guard = NodeChildProcess.spawn("/bin/sh", ["-c", POSIX_GUARD_SCRIPT], {
+          stdio: ["pipe", "pipe", "ignore"],
+          detached: true,
+        });
+        await new Promise((resolve) => guard.stdout.once("data", resolve));
+        // The mover is gone: nobody reads the guard's answers any more.
+        guard.stdout.destroy();
+        const engine = NodeChildProcess.spawn(process.execPath, idle, {
+          stdio: "ignore",
+          detached: true,
+        });
+        const stopped = new Promise((resolve) => engine.once("exit", resolve));
+        try {
+          await new Promise((resolve) => engine.once("spawn", resolve));
+          guard.stdin.end(`${engine.pid}\n`);
+          await stopped;
+        } finally {
+          engine.kill("SIGKILL");
+        }
       }),
   );
 });
