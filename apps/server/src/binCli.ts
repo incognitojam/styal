@@ -30,6 +30,7 @@ import {
   offerCliInstall,
 } from "./cli/install.ts";
 import { uninstallCommand } from "./cli/uninstall.ts";
+import { moveToT3Command } from "./cli/moveToT3.ts";
 import { runServiceLauncherCli } from "./cli/serviceLauncher.ts";
 import { speechWorkerCommand } from "./cli/speechWorker.ts";
 import { serviceCommand } from "./cli/service.ts";
@@ -95,6 +96,7 @@ export const makeCli = ({ cloudEnabled = hasCloudPublicConfig } = {}) =>
       updateCommand,
       installCommand,
       uninstallCommand,
+      moveToT3Command,
       // bin.ts runs the bare service invocation; this keeps flags and help working like other commands.
       Command.make("__service-launcher").pipe(
         Command.unlisted,

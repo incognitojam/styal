@@ -251,14 +251,16 @@ const openOwnershipLock = (stateDir: string) =>
         : new ServerOwnershipError({ stateDir, cause }),
   });
 
+/** Hold the ownership lock until the scope closes, leaving every other file in the home alone. */
+export const holdOwnershipLock = (stateDir: string) =>
+  Effect.acquireRelease(openOwnershipLock(stateDir), ({ db }) => Effect.sync(() => db.close()));
+
 /** Hold only the ownership lock until the scope closes, without claiming the runtime state. */
 export const holdServerOwnershipLock = Effect.fn("holdServerOwnershipLock")(function* (
   statePath: string,
 ) {
   const stateDir = NodePath.dirname(statePath);
-  yield* Effect.acquireRelease(openOwnershipLock(stateDir), ({ db }) =>
-    Effect.sync(() => db.close()),
-  );
+  yield* holdOwnershipLock(stateDir);
   yield* clearServiceBackupClaim(stateDir);
 });
 
