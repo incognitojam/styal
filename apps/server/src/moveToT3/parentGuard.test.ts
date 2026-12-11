@@ -10,7 +10,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import { expect } from "vite-plus/test";
 
-import { POSIX_GUARD_SCRIPT, startParentGuard } from "./parentGuard.ts";
+import { POSIX_GUARD_SCRIPT, engineLauncher, startParentGuard } from "./parentGuard.ts";
 
 const platform = HostProcess.Platform.defaultValue();
 const systemRoot = HostProcess.Environment.defaultValue().SystemRoot;
@@ -23,7 +23,7 @@ const idle = ["-e", "setInterval(() => {}, 1 << 30)"];
  */
 type Death = "at-spawn" | "armed" | "after-boot" | "after-disarm";
 
-/** Started detached by the mover after first boot; says so once the mover's pipe to it closes. */
+/** Started detached by the mover after first boot; says so, and exits, once the mover's pipe to it closes. */
 const laterProcess = [
   "-e",
   "process.stdin.resume(); process.stdin.on('end', () => process.stdout.write('survived ' + process.pid + '\\n'))",
@@ -47,7 +47,7 @@ childProcess.spawn = (...args) => {
 syncBuiltinESMExports();`
     : ""
 }
-const engine = guard.spawnEngine(
+const engine = await guard.spawnEngine(
   process.execPath,
   ${
     when === "after-boot" || when === "after-disarm"
@@ -60,17 +60,17 @@ const engine = guard.spawnEngine(
 );
 ${
   when === "armed"
-    ? `engine.on("spawn", () => guard.arm(engine.pid));
-engine.on("exit", () => process.stdout.write("started\\n"));`
+    ? `await guard.arm(engine.pid);
+await engine.exited;
+process.stdout.write("started\\n");`
     : when === "after-boot" || when === "after-disarm"
-      ? `engine.on("spawn", () => guard.arm(engine.pid));
-engine.on("exit", () => {
-  ${when === "after-disarm" ? "guard.disarm();" : ""}
-  // Detached, so Node's own job, which ends with this process, is not what decides its fate.
-  require("node:child_process")
-    .spawn(process.execPath, ${JSON.stringify(laterProcess)}, { stdio: ["pipe", "inherit", "ignore"], detached: true })
-    .on("spawn", () => process.stdout.write("started\\n"));
-});`
+      ? `await guard.arm(engine.pid);
+await engine.exited;
+${when === "after-disarm" ? "guard.disarm();" : ""}
+// Detached, so Node's own job, which ends with this process, is not what decides its fate.
+require("node:child_process")
+  .spawn(process.execPath, ${JSON.stringify(laterProcess)}, { stdio: ["pipe", "inherit", "ignore"], detached: true })
+  .on("spawn", () => process.stdout.write("started\\n"));`
       : ""
 }
 setInterval(() => {}, 1 << 30);
@@ -78,7 +78,7 @@ setInterval(() => {}, 1 << 30);
 
 /**
  * Runs the stand-in mover, kills it outright once it reports, and waits for its pipe to close.
- * A process it started after first boot must say it outlived the mover, and is then ended here.
+ * A process it started after first boot must say it outlived the mover.
  */
 const runParent = (when: Death) =>
   Effect.promise(async () => {
@@ -108,10 +108,6 @@ const runParent = (when: Death) =>
       });
       await said(/started/u);
       parent.kill("SIGKILL");
-      if (when === "after-boot" || when === "after-disarm") {
-        const [, later] = await said(/survived (\d+)/u);
-        process.kill(Number(later), "SIGKILL");
-      }
       // Ends only when every process holding the pipe has exited.
       await closed;
       return output;
@@ -155,19 +151,16 @@ describe("startParentGuard", () => {
   it.live("answers each arming, and ends when disarmed or abandoned", () =>
     Effect.promise(async () => {
       const guard = await startParentGuard({ platform, systemRoot });
-      const engine = guard.spawnEngine(process.execPath, idle, {
+      const engine = await guard.spawnEngine(process.execPath, idle, {
         stdio: ["ignore", "ignore", "ignore"],
       });
-      const exited = new Promise((resolve) => engine.once("exit", resolve));
       try {
-        await new Promise((resolve) => engine.once("spawn", resolve));
-        await guard.arm(engine.pid!);
+        await guard.arm(engine.pid);
         // The answer has already arrived; asking again must not wait for another.
-        await guard.arm(engine.pid!);
+        await guard.arm(engine.pid);
       } finally {
-        engine.kill("SIGKILL");
+        expect(await guard.terminate(30_000)).toBe(true);
       }
-      await exited;
       guard.disarm();
       await guard.closed;
       expect(guard.ended()).toBe(false);
@@ -177,17 +170,109 @@ describe("startParentGuard", () => {
     }),
   );
 
-  it.live.runIf(platform === "win32")("starts no engine once the guard is released", () =>
+  it.live("knows the engine's own id, and tells its exit from losing its launcher", () =>
     Effect.promise(async () => {
       const guard = await startParentGuard({ platform, systemRoot });
-      guard.abandon();
-      let started: NodeChildProcess.ChildProcess | undefined;
-      expect(() => {
-        started = guard.spawnEngine(process.execPath, idle, {
+      const engine = await guard.spawnEngine(
+        process.execPath,
+        ["-e", "process.stdout.write(process.pid + '\\n'); setInterval(() => {}, 1 << 30)"],
+        { stdio: ["ignore", "pipe", "ignore"] },
+      );
+      const output = engine.child.stdout!;
+      const closed = new Promise((resolve) => output.on("end", resolve));
+      const said = await new Promise<string>((resolve) =>
+        output.once("data", (chunk) => resolve(String(chunk))),
+      );
+      expect(Number(said)).toBe(engine.pid);
+      // On Windows the child is the engine's launcher, which leaves the engine running.
+      engine.child.kill("SIGKILL");
+      expect(await engine.exited).toBe(platform !== "win32");
+      expect(await guard.terminate(30_000)).toBe(true);
+      // Closes only once the engine, which holds the pipe too, has exited.
+      await closed;
+      guard.disarm();
+    }),
+  );
+
+  it.live("rejects, starting nothing, when the engine cannot be started", () =>
+    Effect.promise(async () => {
+      const guard = await startParentGuard({ platform, systemRoot });
+      await expect(
+        guard.spawnEngine(process.execPath, idle, {
+          cwd: NodePath.join(NodeOS.tmpdir(), "missing-folder-for-parent-guard-test"),
           stdio: ["ignore", "ignore", "ignore"],
+        }),
+      ).rejects.toThrow();
+      guard.abandon();
+    }),
+  );
+
+  it.live.runIf(platform === "win32")(
+    "starts no engine when the guard is released or Windows refuses its launcher",
+    () =>
+      Effect.promise(async () => {
+        const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "parent-guard-"));
+        try {
+          const marker = NodePath.join(dir, "engine-ran");
+          const engine = ["-e", `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "")`];
+          const released = await startParentGuard({ platform, systemRoot });
+          released.abandon();
+          await expect(
+            released.spawnEngine(process.execPath, engine, {
+              stdio: ["ignore", "ignore", "ignore"],
+            }),
+          ).rejects.toThrow("would not be under the move's control");
+          const refusing = await startParentGuard({ platform, systemRoot, unassignable: true });
+          // Rejects only once the launcher it created has exited.
+          await expect(
+            refusing.spawnEngine(process.execPath, engine, {
+              stdio: ["ignore", "ignore", "ignore"],
+            }),
+          ).rejects.toThrow("would not put T3 Code under the move's control");
+          refusing.abandon();
+          expect(NodeFS.existsSync(marker)).toBe(false);
+        } finally {
+          NodeFS.rmSync(dir, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.live("reports a message the engine did not get, and still exits only with the engine", () =>
+    Effect.promise(async () => {
+      const launcher = NodeChildProcess.spawn(
+        process.execPath,
+        ["-e", `(${engineLauncher.toString()})(require)`],
+        { stdio: ["pipe", "pipe", "ignore", "ipc"] },
+      );
+      const reports: Array<Record<string, unknown>> = [];
+      const reported = (key: string) =>
+        new Promise<Record<string, unknown> | undefined>((resolve) => {
+          const check = () => {
+            const report = reports.find((entry) => key in entry);
+            if (report) resolve(report);
+          };
+          launcher.on("message", check);
+          launcher.once("exit", () => resolve(reports.find((entry) => key in entry)));
+          check();
         });
-      }).toThrow("would not be under the move's control");
-      expect(started).toBeUndefined();
+      launcher.on("message", (message: { moveToT3Launcher: Record<string, unknown> }) =>
+        reports.push(message.moveToT3Launcher),
+      );
+      const exited = new Promise((resolve) => launcher.once("exit", resolve));
+      // The engine closes its channel at once, then runs until its input closes.
+      launcher.send({
+        command: process.execPath,
+        args: [
+          "-e",
+          "process.once('disconnect', () => process.stdout.write('detached\\n')); process.disconnect(); process.stdin.on('end', () => process.exit(9)); process.stdin.resume()",
+        ],
+      });
+      await new Promise((resolve) => launcher.stdout!.once("data", resolve));
+      launcher.send({ type: "stop" });
+      expect(await reported("delivered")).toEqual({ delivered: false });
+      launcher.stdin!.end();
+      expect(await exited).toBe(9);
+      expect(await reported("exited")).toEqual({ exited: { code: 9, signal: null } });
     }),
   );
 

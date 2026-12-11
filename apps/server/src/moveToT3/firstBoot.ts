@@ -21,7 +21,7 @@ import { HttpClient, HttpClientRequest } from "effect/http";
 import { STOCK_ENGINE_VERSION, type StockEngineAsset, unpackStockEngine } from "./engine.ts";
 import { checkStockHome, firstOutstandingRecovery } from "./gate.ts";
 import { findNetworkPaths } from "./networkPaths.ts";
-import { type ParentGuard, startParentGuard } from "./parentGuard.ts";
+import { type GuardedEngine, type ParentGuard, startParentGuard } from "./parentGuard.ts";
 import { MoveToT3Failed, MoveToT3Refusal } from "./refusal.ts";
 
 /** Stock v0.1.14's last migration; first boot must reach exactly this ledger. */
@@ -457,77 +457,30 @@ const digestFiles = (dir: string) =>
 
 const hasExited = (child: NodeChildProcess.ChildProcess) =>
   child.exitCode !== null || child.signalCode !== null;
-const exitOf = (child: NodeChildProcess.ChildProcess) =>
-  Effect.callback<void>((resume) => {
-    const done = () => resume(Effect.void);
-    if (hasExited(child)) return done();
-    child.once("exit", done);
-    return Effect.sync(() => child.off("exit", done));
-  });
-
-/**
- * Ends the engine's process tree, found only from the id captured at spawn: its process group on
- * macOS and Linux, `taskkill /T` from that id on Windows.
- */
-const killTree = (
-  child: NodeChildProcess.ChildProcess,
-  platform: NodeJS.Platform,
-  systemRoot: string | undefined,
-) =>
-  platform === "win32"
-    ? Effect.callback<void, MoveToT3Failed>((resume) => {
-        NodeChildProcess.execFile(
-          NodePath.win32.join(systemRoot ?? "C:\\Windows", "System32", "taskkill.exe"),
-          ["/pid", String(child.pid), "/T", "/F"],
-          { windowsHide: true, timeout: Duration.toMillis(FIRST_BOOT_TIMING.exitWithin) },
-          // 128: no such process, which the exit wait below then confirms.
-          (error) =>
-            resume(
-              error === null || error.code === 128
-                ? Effect.void
-                : Effect.fail(new MoveToT3Failed({ cause: error })),
-            ),
-        );
-      })
-    : attempt(() => {
-        try {
-          process.kill(-child.pid!, "SIGKILL");
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-        }
-      });
-
 type StopOutcome = "graceful" | "forced";
 
 /**
  * Asks the engine to stop as stock's own service launcher does, the one graceful stop Windows
- * has, and forces its tree down after `within`. Fails unless the exit is confirmed.
+ * has. Graceful only if the request reached it and its own exit was seen within `stopWithin`;
+ * otherwise the guard ends it and all it started. Fails unless that is confirmed.
  */
 const stopEngine = Effect.fn("moveToT3.stopEngine")(function* (
-  child: NodeChildProcess.ChildProcess,
-  input: {
-    readonly timing: FirstBootTiming;
-    readonly forced: boolean;
-    readonly platform: NodeJS.Platform;
-    readonly systemRoot: string | undefined;
-  },
+  engine: GuardedEngine,
+  guard: ParentGuard,
+  input: { readonly timing: FirstBootTiming; readonly forced: boolean },
 ) {
-  if (!input.forced && child.connected) {
-    // A closed channel means the engine is already exiting.
-    yield* Effect.sync(() => child.send({ type: "stop" })).pipe(
-      Effect.catchDefect(() => Effect.void),
+  if (!input.forced && (yield* Effect.promise(() => engine.send({ type: "stop" })))) {
+    const exited = yield* Effect.promise(() => engine.exited).pipe(
+      Effect.timeoutOption(input.timing.stopWithin),
     );
-    if (Option.isSome(yield* exitOf(child).pipe(Effect.timeoutOption(input.timing.stopWithin))))
-      return "graceful" satisfies StopOutcome;
+    if (Option.getOrElse(exited, () => false)) return "graceful" satisfies StopOutcome;
   }
-  // One deadline for the kill and the exit it should cause, so a hung `taskkill` counts too.
-  const confirmed = yield* killTree(child, input.platform, input.systemRoot).pipe(
-    Effect.andThen(exitOf(child)),
-    Effect.timeoutOption(input.timing.exitWithin),
+  const confirmed = yield* Effect.promise(() =>
+    guard.terminate(Duration.toMillis(input.timing.exitWithin)),
   );
-  if (Option.isNone(confirmed))
+  if (!confirmed)
     return yield* refuse(
-      `T3 Code (process ${child.pid}) did not stop. It runs only on the staging copy; end that process before retrying.`,
+      `T3 Code (process ${engine.pid}) did not stop. It runs only on the staging copy; end that process before retrying.`,
       ["First boot: engine did not stop"],
     );
   return "forced" satisfies StopOutcome;
@@ -547,7 +500,7 @@ export const startGuardedEngine = Effect.fn("moveToT3.startGuardedEngine")(funct
   readonly cwd: string;
   readonly env: Record<string, string>;
   readonly logPath: string;
-  readonly stopInput: Parameters<typeof stopEngine>[1];
+  readonly stopInput: Parameters<typeof stopEngine>[2];
   /** Stops the engine; tests replace it to see a stop that cannot be confirmed. */
   readonly stop?: typeof stopEngine;
   readonly state: { confirmed: boolean };
@@ -567,31 +520,30 @@ export const startGuardedEngine = Effect.fn("moveToT3.startGuardedEngine")(funct
     (guard) => Effect.sync(() => engineStarted || guard.abandon()),
   );
   input.onGuard?.(guard);
-  const engine = yield* Effect.acquireRelease(
-    Effect.callback<NodeChildProcess.ChildProcess, MoveToT3Failed>((resume) => {
-      try {
+  const running = yield* Effect.acquireRelease(
+    Effect.tryPromise({
+      try: async () => {
         const output = NodeFS.openSync(input.logPath, "wx", 0o600);
-        const child = guard.spawnEngine(input.executable, input.args, {
-          cwd: input.cwd,
-          env: input.env,
-          stdio: ["ignore", output, output, "ipc"],
-          windowsHide: true,
-        });
-        NodeFS.closeSync(output);
-        child.once("spawn", () => {
+        try {
+          const engine = await guard.spawnEngine(input.executable, input.args, {
+            cwd: input.cwd,
+            env: input.env,
+            stdio: ["ignore", output, output, "ipc"],
+            windowsHide: true,
+          });
           engineStarted = true;
-          resume(Effect.succeed(child));
-        });
-        child.once("error", (cause) => resume(Effect.fail(new MoveToT3Failed({ cause }))));
-      } catch (cause) {
-        resume(Effect.fail(new MoveToT3Failed({ cause })));
-      }
-    }).pipe(Effect.map((child) => ({ child, stopped: undefined as StopOutcome | undefined }))),
+          return { engine, stopped: undefined as StopOutcome | undefined };
+        } finally {
+          NodeFS.closeSync(output);
+        }
+      },
+      catch: (cause) => new MoveToT3Failed({ cause }),
+    }),
     // A failure or interrupt while it runs still stops it, gracefully where it can.
-    (engine) =>
-      (engine.stopped === undefined
-        ? (input.stop ?? stopEngine)(engine.child, input.stopInput)
-        : Effect.succeed(engine.stopped)
+    (running) =>
+      (running.stopped === undefined
+        ? (input.stop ?? stopEngine)(running.engine, guard, input.stopInput)
+        : Effect.succeed(running.stopped)
       ).pipe(
         Effect.match({
           onSuccess: () => guard.disarm(),
@@ -602,13 +554,13 @@ export const startGuardedEngine = Effect.fn("moveToT3.startGuardedEngine")(funct
       ),
   );
   yield* Effect.tryPromise({
-    try: () => guard.arm(engine.child.pid!),
+    try: () => guard.arm(running.engine.pid),
     catch: () =>
       refuse("The move's guard process did not take charge of T3 Code, so it was stopped.", [
         "First boot: guard did not arm",
       ]),
   });
-  return { engine, guard };
+  return { running, guard };
 });
 
 /**
@@ -749,6 +701,8 @@ export const firstBootStock = Effect.fn("moveToT3.firstBootStock")(
     readonly findNetworkPaths?: typeof findNetworkPaths;
     /** Stops the engine; tests replace it to see a stop that cannot be confirmed. */
     readonly stop?: typeof stopEngine;
+    /** Where the private temporary folder goes; tests give one of their own. */
+    readonly temporaryParent?: string;
     readonly log: (line: string) => void;
   }) {
     const fs = yield* FileSystem.FileSystem;
@@ -775,7 +729,9 @@ export const firstBootStock = Effect.fn("moveToT3.firstBootStock")(
     // otherwise it falls back to the shared /tmp.
     const fits = (dir: string) =>
       Buffer.byteLength(dir) + "/styal-move-XXXXXX/effect-proxy-XXXXXX/socket".length <= 103;
-    const tmpParent = platform === "win32" || fits(NodeOS.tmpdir()) ? NodeOS.tmpdir() : "/tmp";
+    const tmpParent =
+      input.temporaryParent ??
+      (platform === "win32" || fits(NodeOS.tmpdir()) ? NodeOS.tmpdir() : "/tmp");
     if (!fits(tmpParent) && platform !== "win32")
       return yield* refuse("No temporary folder with a short enough path is available.", [
         "First boot: temporary folder path too long",
@@ -863,7 +819,7 @@ export const firstBootStock = Effect.fn("moveToT3.firstBootStock")(
       ),
       outstanding: attempt(() => openReadOnly(dbPath, firstOutstandingRecovery)),
     };
-    const stopInput = { timing, forced: input.forcedStop === true, platform, systemRoot };
+    const stopInput = { timing, forced: input.forcedStop === true };
 
     const boot = yield* withBootSettings(
       settingsPath,
@@ -871,7 +827,7 @@ export const firstBootStock = Effect.fn("moveToT3.firstBootStock")(
         Effect.scoped(
           Effect.gen(function* () {
             const started = yield* Clock.currentTimeMillis;
-            const { engine, guard } = yield* startGuardedEngine({
+            const { running, guard } = yield* startGuardedEngine({
               platform,
               systemRoot,
               executable,
@@ -891,12 +847,13 @@ export const firstBootStock = Effect.fn("moveToT3.firstBootStock")(
               state: engineState,
               ...(input.stop ? { stop: input.stop } : {}),
             });
-            const pid = engine.child.pid!;
+            const { engine } = running;
+            const { pid } = engine;
             log(`Started T3 Code v${STOCK_ENGINE_VERSION} as process ${pid} on ${origin}.`);
             const settled = yield* superviseUntilReady({
               ready: waitForStock(probe, timing, log),
               guardLost: Effect.promise(() => guard.lost),
-              engineExited: exitOf(engine.child),
+              engineExited: Effect.promise(() => engine.exited),
               exitCode: () => engine.child.exitCode ?? engine.child.signalCode,
             });
             if (hasExited(engine.child))
@@ -908,15 +865,15 @@ export const firstBootStock = Effect.fn("moveToT3.firstBootStock")(
             log(
               `T3 Code started and settled ${settled.settled} threads in ${Math.round((ready - started) / 1000)} s.`,
             );
-            engine.stopped = yield* (input.stop ?? stopEngine)(engine.child, stopInput);
+            running.stopped = yield* (input.stop ?? stopEngine)(engine, guard, stopInput);
             // Watched until the stop was confirmed: a guard that ended first left stock unguarded.
             if (guard.ended())
               return yield* refuse(
                 "The move's guard process ended while T3 Code ran. The staging folder is kept for diagnosis.",
                 ["First boot: guard ended early"],
               );
-            log(`Stopped process ${pid} (${engine.stopped}).`);
-            return { pid, stop: engine.stopped, settled: settled.settled };
+            log(`Stopped process ${pid} (${running.stopped}).`);
+            return { pid, stop: running.stopped, settled: settled.settled };
           }),
         ),
       () => engineState.confirmed,

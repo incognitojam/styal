@@ -408,7 +408,7 @@ describe("startGuardedEngine", () => {
             cwd: dir,
             env: {},
             logPath,
-            stopInput: { timing: FIRST_BOOT_TIMING, forced: true, platform, systemRoot: undefined },
+            stopInput: { timing: FIRST_BOOT_TIMING, forced: true },
             state: { confirmed: true },
             onGuard: (started) => {
               guard = started;

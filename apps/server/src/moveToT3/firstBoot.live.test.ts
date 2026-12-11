@@ -449,10 +449,15 @@ describe("first boot on the published stock engine", () => {
             log: () => {},
           }),
         );
+        // Its own parent, short enough for stock's sockets, so cleanup touches no other move's.
+        const ownTemp = NodeFS.mkdtempSync(
+          NodePath.join(windows ? NodeOS.tmpdir() : "/tmp", "smv-"),
+        );
         const lines: string[] = [];
         const exit = yield* Effect.exit(
           firstBootStock({
             stageDir: unconfirmed.stageDir,
+            temporaryParent: ownTemp,
             archive,
             asset,
             platform,
@@ -482,17 +487,14 @@ describe("first boot on the published stock engine", () => {
             NodeFS.readFileSync(NodePath.join(unconfirmed.userdataDir, "settings.json"), "utf8"),
           );
           expect(left.providerInstances["codex-work"]).toEqual({ driver: "codex", enabled: false });
-          expect(NodePath.basename(keptTemp ?? "")).toMatch(/^styal-move-/u);
+          expect(NodePath.dirname(keptTemp ?? "")).toBe(ownTemp);
           expect(NodeFS.existsSync(keptTemp!)).toBe(true);
         } finally {
-          // Stopped by the id it was started with, as the guard would once this process ends;
-          // only then is the folder it kept, and no other move's, removed.
-          const stopped = windows
-            ? NodeChildProcess.spawnSync("taskkill", ["/pid", String(enginePid), "/T", "/F"])
-                .status === 0
-            : process.kill(-enginePid, "SIGKILL");
-          if (stopped && keptTemp?.includes("styal-move-"))
-            NodeFS.rmSync(keptTemp, { recursive: true, force: true });
+          // Stopped by the id it was started with, as the guard would once this process ends.
+          if (windows)
+            NodeChildProcess.spawnSync("taskkill", ["/pid", String(enginePid), "/T", "/F"]);
+          else process.kill(-enginePid, "SIGKILL");
+          NodeFS.rmSync(ownTemp, { recursive: true, force: true });
         }
       }).pipe(
         Effect.scoped,
