@@ -19,6 +19,7 @@ import { HttpClient, HttpClientRequest } from "effect/http";
 
 import { STOCK_ENGINE_VERSION, type StockEngineAsset, unpackStockEngine } from "./engine.ts";
 import { checkStockHome, firstOutstandingRecovery } from "./gate.ts";
+import { findNetworkPaths } from "./networkPaths.ts";
 import { type ParentGuard, startParentGuard } from "./parentGuard.ts";
 import { MoveToT3Failed, MoveToT3Refusal } from "./refusal.ts";
 
@@ -542,6 +543,36 @@ export const findStockManagedPolicy = Effect.fn("moveToT3.findStockManagedPolicy
   return found === undefined ? undefined : `HKLM\\${key}`;
 });
 
+/**
+ * The folders stock reads on its first start, by project: each project's root, thread worktrees
+ * and checkpoint folders. Stock only reads them, but reading one on a network share contacts
+ * that server as the person.
+ */
+function storedFolders(db: NodeSqlite.DatabaseSync) {
+  return db
+    .prepare(
+      `SELECT p.project_id AS project, p.title AS title, p.workspace_root AS path FROM projection_projects p
+       UNION SELECT t.project_id, p.title, json_extract(t.payload_json, '$.worktreePath')
+         FROM orchestration_v2_projection_threads t LEFT JOIN projection_projects p USING (project_id)
+       UNION SELECT t.project_id, p.title, json_extract(s.payload_json, '$.cwd')
+         FROM orchestration_v2_projection_checkpoint_scopes s
+         JOIN orchestration_v2_projection_threads t USING (thread_id)
+         LEFT JOIN projection_projects p USING (project_id)`,
+    )
+    .all()
+    .flatMap((row) =>
+      typeof row.path === "string" && row.path.length > 0
+        ? [
+            {
+              project: String(row.project),
+              title: String(row.title ?? row.project),
+              path: row.path,
+            },
+          ]
+        : [],
+    );
+}
+
 export const STAGE_COMPLETE_FILE = "stage-complete.json";
 
 /**
@@ -560,6 +591,8 @@ export const firstBootStock = Effect.fn("moveToT3.firstBootStock")(
     readonly timing?: FirstBootTiming;
     /** Skips the stop message, as a crash would; lets tests cover the forced path. */
     readonly forcedStop?: boolean;
+    /** Which stored folders live on another machine; tests stand in for a real share. */
+    readonly findNetworkPaths?: typeof findNetworkPaths;
     readonly log: (line: string) => void;
   }) {
     const fs = yield* FileSystem.FileSystem;
@@ -609,6 +642,31 @@ export const firstBootStock = Effect.fn("moveToT3.firstBootStock")(
       ),
     );
     const secretsBefore = yield* attempt(() => digestFiles(secretsDir));
+    // Moving such projects is the person's choice; they are told, and the move continues.
+    const onNetwork = yield* attempt(() => {
+      const folders = openReadOnly(dbPath, storedFolders);
+      const remote = new Set(
+        (input.findNetworkPaths ?? findNetworkPaths)(
+          folders.map((folder) => folder.path),
+          platform,
+        ),
+      );
+      return [
+        ...new Map(
+          folders
+            .filter((folder) => remote.has(folder.path))
+            .map((folder) => [folder.project, folder.title]),
+        ).values(),
+      ];
+    });
+    if (onNetwork.length > 0)
+      log(
+        [
+          `${onNetwork.length} ${onNetwork.length === 1 ? "project is" : "projects are"} on a network drive:`,
+          ...onNetwork.map((title) => `  ${title}`),
+          "While T3 Code checks your data it will read their folders, which contacts that network server as you. It changes nothing in them and runs no programs there.",
+        ].join("\n"),
+      );
     const port = yield* net.reserveLoopbackPort("127.0.0.1");
     const origin = `http://127.0.0.1:${port}`;
     const probe: StockProbe = {
@@ -778,6 +836,7 @@ export const firstBootStock = Effect.fn("moveToT3.firstBootStock")(
       ledger: STOCK_LEDGER,
       stop: boot.stop,
       threadsSettledAtFirstBoot: boot.settled,
+      projectsOnNetworkDrives: onNetwork.length,
       counts,
       protectedValues: input.protectedValues,
     };

@@ -337,6 +337,7 @@ describe("first boot on the published stock engine", () => {
           );
           const stagedSettings = NodeFS.readFileSync(NodePath.join(userdataDir, "settings.json"));
           const stagedSecrets = treeDigest(NodePath.join(userdataDir, "secrets"));
+          const lines: string[] = [];
           const result = yield* firstBootStock({
             stageDir,
             archive,
@@ -351,9 +352,17 @@ describe("first boot on the published stock engine", () => {
               stableFor: Duration.seconds(3),
               settleAtLeast: Duration.seconds(5),
             },
-            log: () => {},
+            // Stands in for a share: the fixture repository, its worktree and checkpoints count
+            // as on a network drive, which the boot warns about and goes on with.
+            findNetworkPaths: (paths) => paths.filter((path) => path.startsWith(home.decoy)),
+            log: (line) => lines.push(line),
           });
 
+          expect(lines.join("\n")).toContain(
+            "1 project is on a network drive:\n  Fixture project\nWhile T3 Code checks your data it will read their folders",
+          );
+          expect(result.projectsOnNetworkDrives).toBe(1);
+          expect(NodeFS.existsSync(NodePath.join(stageDir, "move-report.txt"))).toBe(false);
           expect(result.stop).toBe(forcedStop ? "forced" : "graceful");
           expect(result.threadsSettledAtFirstBoot).toBe(1);
           expect(result.counts).toEqual({ projects: 1, threads: 3, messages: 0, turnItems: 0 });
