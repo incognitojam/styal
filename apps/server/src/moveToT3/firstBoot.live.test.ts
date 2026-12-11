@@ -25,7 +25,7 @@ import * as NodeServices from "../nodeServices.ts";
 import { runAllMigrations } from "../persistence/ForkMigrations.ts";
 import { STOCK_ENGINE_ASSETS, STOCK_ENGINE_SOURCES, obtainStockEngine } from "./engine.ts";
 import { FIRST_BOOT_TIMING, STAGE_COMPLETE_FILE, firstBootStock } from "./firstBoot.ts";
-import type { GuardedEngine } from "./parentGuard.ts";
+import type { GuardedEngine, ParentGuard } from "./parentGuard.ts";
 import { MoveToT3Refusal } from "./refusal.ts";
 import { stageMoveToT3 } from "./stage.ts";
 
@@ -263,7 +263,7 @@ const live = process.env.STYAL_MOVE_TO_T3_LIVE === "1";
 
 describe("first boot on the published stock engine", () => {
   it.live.runIf(live)(
-    "boots a converted home, stops it gracefully and by force, and touches nothing outside staging",
+    "boots a converted home, stops it on request and by ending it, and touches nothing outside staging",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -332,7 +332,7 @@ describe("first boot on the published stock engine", () => {
               t3Home,
               allowSettleScripts: true,
               rehearsal: false,
-              attempt: forcedStop ? "forced" : "graceful",
+              attempt: forcedStop ? "ended" : "exited",
               platform,
               log: () => {},
             }),
@@ -368,7 +368,7 @@ describe("first boot on the published stock engine", () => {
           );
           expect(result.projectsOnNetworkDrives).toBe(1);
           expect(NodeFS.existsSync(NodePath.join(stageDir, "move-report.txt"))).toBe(false);
-          expect(result.stop).toBe(forcedStop ? "forced" : "graceful");
+          expect(result.stop).toBe(forcedStop ? "ended" : "exited");
           expect(result.threadsSettledAtFirstBoot).toBe(1);
           expect(result.counts).toEqual({ projects: 1, threads: 3, messages: 0, turnItems: 0 });
           expect(
@@ -456,6 +456,8 @@ describe("first boot on the published stock engine", () => {
         );
         const lines: string[] = [];
         let engine: GuardedEngine | undefined;
+        let guard: ParentGuard | undefined;
+        let ended = false;
         const exit = yield* Effect.exit(
           firstBootStock({
             stageDir: unconfirmed.stageDir,
@@ -471,8 +473,9 @@ describe("first boot on the published stock engine", () => {
               stableFor: Duration.seconds(3),
               settleAtLeast: Duration.seconds(5),
             },
-            stop: (started) => {
+            stop: (started, startedGuard) => {
               engine = started;
+              guard = startedGuard;
               return Effect.fail(new MoveToT3Refusal({ detail: "stop not confirmed", report: [] }));
             },
             log: (line) => lines.push(line),
@@ -496,14 +499,15 @@ describe("first boot on the published stock engine", () => {
           expect(NodePath.dirname(keptTemp ?? "")).toBe(ownTemp);
           expect(NodeFS.existsSync(keptTemp!)).toBe(true);
         } finally {
-          // Stopped by the id it was started with, as the guard would once this process ends.
-          if (windows)
-            NodeChildProcess.spawnSync("taskkill", ["/pid", String(enginePid), "/T", "/F"]);
-          else process.kill(-enginePid, "SIGKILL");
-          // Its launcher on Windows, which works in stock's folders, exits only after stock.
-          if (engine) yield* Effect.promise(() => engine!.exited);
-          NodeFS.rmSync(ownTemp, { recursive: true, force: true });
+          // Ended through the guard it ran under, which confirms nothing is left before the
+          // folders it used go.
+          ended = guard !== undefined && (yield* Effect.promise(() => guard!.terminate(30_000)));
+          if (ended) {
+            guard!.disarm();
+            NodeFS.rmSync(ownTemp, { recursive: true, force: true });
+          }
         }
+        expect(ended).toBe(true);
       }).pipe(
         Effect.scoped,
         Effect.provide([NodeServices.layer, FetchHttpClient.layer, NetService.layer]),

@@ -4,7 +4,7 @@ import * as NodePath from "node:path";
 
 /**
  * Runs the server's hidden move launcher with a stand-in engine: it must report the engine's own
- * id, say the stop message arrived, and exit with the engine's code once the engine has exited.
+ * id, pass on the stop message, and exit with the engine's code once the engine has exited.
  */
 export async function verifyMoveEngineLauncher(executable, entry) {
   const env = { ...process.env };
@@ -34,10 +34,9 @@ export async function verifyMoveEngineLauncher(executable, entry) {
   const report = (key) => reports.find((entry) => entry && key in entry);
   NodeAssert.equal(typeof report("started")?.started, "number");
   NodeAssert.notEqual(report("started").started, launcher.pid);
-  NodeAssert.deepEqual(report("delivered"), { delivered: true });
   NodeAssert.deepEqual(report("exited"), { exited: { code: 23, signal: null } });
   NodeAssert.equal(code, 23);
-  console.log("Packaged move launcher started its engine, passed on the stop, and exited with it");
+  console.log("Move launcher started its engine, passed on the stop, and exited with it");
 }
 
 if (import.meta.main) {

@@ -186,7 +186,8 @@ describe("startParentGuard", () => {
       expect(Number(said)).toBe(engine.pid);
       // On Windows the child is the engine's launcher, which leaves the engine running.
       engine.child.kill("SIGKILL");
-      expect(await engine.exited).toBe(platform !== "win32");
+      // Its own exit is seen only where the child is the engine itself.
+      expect((await engine.exited) !== undefined).toBe(platform !== "win32");
       expect(await guard.terminate(30_000)).toBe(true);
       // Closes only once the engine, which holds the pipe too, has exited.
       await closed;
@@ -237,7 +238,7 @@ describe("startParentGuard", () => {
       }),
   );
 
-  it.live("reports a message the engine did not get, and still exits only with the engine", () =>
+  it.live("outlives a message the engine can no longer get, and exits only with the engine", () =>
     Effect.promise(async () => {
       const launcher = NodeChildProcess.spawn(
         process.execPath,
@@ -269,7 +270,6 @@ describe("startParentGuard", () => {
       });
       await new Promise((resolve) => launcher.stdout!.once("data", resolve));
       launcher.send({ type: "stop" });
-      expect(await reported("delivered")).toEqual({ delivered: false });
       launcher.stdin!.end();
       expect(await exited).toBe(9);
       expect(await reported("exited")).toEqual({ exited: { code: 9, signal: null } });

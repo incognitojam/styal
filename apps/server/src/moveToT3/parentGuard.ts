@@ -39,14 +39,22 @@ export interface GuardedEngine {
   readonly pid: number;
   /** The process the mover talks to and watches: the engine, or on Windows its launcher. */
   readonly child: NodeChildProcess.ChildProcess;
-  /** Resolves whether `message` reached the engine. */
-  readonly send: (message: NodeChildProcess.Serializable) => Promise<boolean>;
-  /** Settles once `child` has exited: true only when the engine's own exit was seen. */
-  readonly exited: Promise<boolean>;
+  /** Sends `message` towards the engine; nothing tells whether it arrives. */
+  readonly send: (message: NodeChildProcess.Serializable) => void;
+  /** Settles once `child` has exited, with the engine's own exit if it was seen. */
+  readonly exited: Promise<EngineExit | undefined>;
+}
+
+export interface EngineExit {
+  readonly code: number | null;
+  readonly signal: string | null;
 }
 
 export interface ParentGuard {
-  /** Starts the engine under the guard; rejects, with nothing left running, if it cannot. */
+  /**
+   * Starts the engine under the guard. Once called, the engine may run even if this rejects;
+   * only `terminate` confirms that it does not.
+   */
   readonly spawnEngine: (
     command: string,
     args: ReadonlyArray<string>,
@@ -99,12 +107,18 @@ export function startParentGuard(input: {
   readonly unavailable?: boolean;
   /** Lets tests see Windows refuse to put the engine's launcher in the job. */
   readonly unassignable?: boolean;
+  /** Arguments that start the Windows launcher; tests put a misbehaving one in its place. */
+  readonly launcher?: ReadonlyArray<string>;
+  /** How long the Windows launcher may take to report the engine's start. */
+  readonly answerWithinMs?: number;
 }): Promise<ParentGuard> {
   return input.platform === "win32"
-    ? startWindowsGuard(
-        input.unavailable ? "t3-missing-kernel32.dll" : "kernel32.dll",
-        input.unassignable === true,
-      )
+    ? startWindowsGuard({
+        library: input.unavailable ? "t3-missing-kernel32.dll" : "kernel32.dll",
+        unassignable: input.unassignable === true,
+        launcher: input.launcher,
+        answerWithinMs: input.answerWithinMs ?? SETUP_WITHIN_MS,
+      })
     : startPosixGuard(input.unavailable ? "/missing/sh" : "/bin/sh");
 }
 
@@ -178,12 +192,10 @@ function startPosixGuard(shell: string): Promise<ParentGuard> {
             resolve({
               pid: child.pid!,
               child,
-              send: (message) =>
-                new Promise((done) => {
-                  if (!child.connected) return done(false);
-                  child.send(message, (error: Error | null) => done(error === null));
-                }),
-              exited: gone.then(() => true),
+              send: (message) => {
+                if (child.connected) child.send(message, () => {});
+              },
+              exited: gone.then(() => ({ code: child.exitCode, signal: child.signalCode })),
             }),
           );
           child.once("error", (error) => {
@@ -250,8 +262,8 @@ const TERMINATE_CHECK_MS = 50;
 
 /**
  * On Windows the engine starts through this launcher, run in a process of its own that starts
- * nothing until told to. It starts the engine, passes on the mover's messages and says whether
- * each arrived, reports the engine's start and exit, and exits only once the engine has.
+ * nothing until told to. It starts the engine, passes on the mover's messages, reports the
+ * engine's start and exit, and exits only once the engine has.
  * Self-contained, so it also runs as a `node -e` script.
  */
 export function engineLauncher(require: NodeJS.Require): void {
@@ -284,8 +296,7 @@ export function engineLauncher(require: NodeJS.Require): void {
     });
     engine.once("exit", (code, signal) => end({ exited: { code, signal } }, code ?? 1));
     process.on("message", (message: NodeChildProcess.Serializable) => {
-      if (!engine.connected) return report({ delivered: false });
-      engine.send(message, (error: Error | null) => report({ delivered: error === null }));
+      if (engine.connected) engine.send(message, () => {});
     });
   });
 }
@@ -294,8 +305,7 @@ export function engineLauncher(require: NodeJS.Require): void {
 interface LauncherReport {
   readonly started?: number;
   readonly failed?: string;
-  readonly delivered?: boolean;
-  readonly exited?: unknown;
+  readonly exited?: EngineExit;
 }
 
 /**
@@ -303,7 +313,13 @@ interface LauncherReport {
  * joins, before it is told to start the engine. Windows then puts the engine, and all it starts,
  * in the job as each is created. The job ends with this process, or when the guard is released.
  */
-function startWindowsGuard(library: string, unassignable: boolean): Promise<ParentGuard> {
+function startWindowsGuard(input: {
+  readonly library: string;
+  readonly unassignable: boolean;
+  readonly launcher: ReadonlyArray<string> | undefined;
+  readonly answerWithinMs: number;
+}): Promise<ParentGuard> {
+  const { library, unassignable } = input;
   try {
     const {
       DataType,
@@ -395,9 +411,11 @@ function startWindowsGuard(library: string, unassignable: boolean): Promise<Pare
         });
       }
     };
-    const launcher = NodeSea.isSea()
-      ? ["__move-engine-launcher"]
-      : ["-e", `(${engineLauncher.toString()})(require)`];
+    const launcher =
+      input.launcher ??
+      (NodeSea.isSea()
+        ? ["__move-engine-launcher"]
+        : ["-e", `(${engineLauncher.toString()})(require)`]);
     let open_ = true;
     let resolveClosed: () => void = () => {};
     const closed = new Promise<void>((resolve) => {
@@ -419,13 +437,12 @@ function startWindowsGuard(library: string, unassignable: boolean): Promise<Pare
           stdio: [0, 1, 2].map((fd) => options.stdio[fd] ?? "ignore").concat("ipc"),
           detached: true,
         } as NodeChildProcess.SpawnOptions);
-        let engineExited = false;
-        let failure = "its launcher ended before it started";
+        let exit: EngineExit | undefined;
+        let failure = "its launcher did not report it started";
         child.on("error", (error) => {
           if (child.pid === undefined) failure = error.message;
         });
         const gone = goneOf(child);
-        const acks: Array<(delivered: boolean) => void> = [];
         let started: (pid: number | undefined) => void = () => {};
         const startedPid = new Promise<number | undefined>((resolve) => {
           started = resolve;
@@ -434,61 +451,60 @@ function startWindowsGuard(library: string, unassignable: boolean): Promise<Pare
           const report = message?.moveToT3Launcher;
           if (report?.started !== undefined) started(report.started);
           if (report?.failed !== undefined) failure = report.failed;
-          if (report?.delivered !== undefined) acks.shift()?.(report.delivered);
-          if (report?.exited !== undefined) engineExited = true;
+          if (report?.exited !== undefined) exit = report.exited;
         });
-        void gone.then(() => {
-          started(undefined);
-          for (const ack of acks.splice(0)) ack(false);
-        });
-        // The launcher starts nothing until told to, so ending it here leaves nothing running.
+        void gone.then(() => started(undefined));
         let joined = false;
         try {
           joined = child.pid !== undefined && assign(child.pid);
         } catch {}
-        if (joined) child.send({ command, args }, () => {});
-        else {
+        if (!joined) {
+          // It starts nothing until told to, so ending it leaves nothing running.
           if (child.connected) child.disconnect();
           child.kill();
+          return gone.then(() => {
+            throw new Error(
+              child.pid === undefined
+                ? `T3 Code could not be started: ${failure}.`
+                : "Windows would not put T3 Code under the move's control.",
+            );
+          });
         }
-        return startedPid.then(async (pid) => {
-          if (joined && pid !== undefined)
-            return {
-              pid,
-              child,
-              send: (message) =>
-                new Promise<boolean>((resolve) => {
-                  if (!child.connected) return resolve(false);
-                  acks.push(resolve);
-                  child.send(message, (error: Error | null) => {
-                    if (error === null) return;
-                    acks.splice(acks.indexOf(resolve), 1);
-                    resolve(false);
-                  });
-                }),
-              exited: gone.then(() => engineExited),
-            };
-          child.kill();
-          await gone;
-          throw new Error(
-            joined || child.pid === undefined
-              ? `T3 Code could not be started: ${failure}.`
-              : "Windows would not put T3 Code under the move's control.",
-          );
+        child.send({ command, args }, (error: Error | null) => {
+          if (error !== null) started(undefined);
+        });
+        return within(startedPid, input.answerWithinMs, undefined).then((pid) => {
+          if (pid === undefined) throw new Error(`T3 Code could not be started: ${failure}.`);
+          return {
+            pid,
+            child,
+            send: (message) => {
+              if (child.connected) child.send(message, () => {});
+            },
+            exited: gone.then(() => exit),
+          };
         });
       },
       terminate: (withinMs) => {
         if (!open_) return Promise.resolve(false);
-        call<number>("TerminateJobObject", I32, [Handle, U32], [job, 1]);
         // Windows ends the job's processes after returning; they are gone once none is active.
         return new Promise<boolean>((resolve) => {
           let checks = Math.ceil(withinMs / TERMINATE_CHECK_MS);
           const check = () => {
-            const active = activeProcesses();
-            if (active === 0) return resolve(true);
-            if (active === undefined || checks-- <= 0) return resolve(false);
+            try {
+              const active = activeProcesses();
+              if (active === 0) return resolve(true);
+              if (active === undefined || checks-- <= 0) return resolve(false);
+            } catch {
+              return resolve(false);
+            }
             setTimeout(check, TERMINATE_CHECK_MS);
           };
+          try {
+            call<number>("TerminateJobObject", I32, [Handle, U32], [job, 1]);
+          } catch {
+            return resolve(false);
+          }
           check();
         });
       },

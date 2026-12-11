@@ -6,6 +6,7 @@ import * as NodeSqlite from "node:sqlite";
 import { describe, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -14,7 +15,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as TestClock from "effect/testing/TestClock";
 import { expect } from "vite-plus/test";
 
-import type { ParentGuard } from "./parentGuard.ts";
+import { type ParentGuard, startParentGuard } from "./parentGuard.ts";
 
 import * as NodeServices from "../nodeServices.ts";
 import {
@@ -27,6 +28,7 @@ import {
   historyDifferences,
   networkWarning,
   startGuardedEngine,
+  stopEngine,
   superviseUntilReady,
   waitForStock,
   withBootSettings,
@@ -410,8 +412,9 @@ describe("startGuardedEngine", () => {
             logPath,
             stopInput: { timing: FIRST_BOOT_TIMING, forced: true },
             state: { confirmed: true },
-            onGuard: (started) => {
-              guard = started;
+            startGuard: async () => {
+              guard = await startParentGuard({ platform, systemRoot: undefined });
+              return guard;
             },
           }),
         ),
@@ -419,6 +422,117 @@ describe("startGuardedEngine", () => {
       expect(Exit.isFailure(exit)).toBe(true);
       yield* Effect.promise(() => guard!.closed);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});
+
+/** Whether `pid` names a process that has not exited. */
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Stand-in Windows launchers that start the engine, write its id to the log, and then misbehave:
+ * die or stall before reporting it, or report it and then pass on nothing more.
+ */
+const misbehavingLaunchers = {
+  "dies before reporting": "",
+  "stalls before reporting": "setInterval(() => {}, 1 << 30);",
+  "never passes on the stop or reports the exit":
+    "process.send({ moveToT3Launcher: { started: this.pid } }); setInterval(() => {}, 1 << 30);",
+};
+const launcherScript = (then: string) => [
+  "-e",
+  `process.once("message", (go) => require("node:child_process").spawn(go.command, go.args, { stdio: "ignore", detached: true }).on("spawn", function () { require("node:fs").writeSync(1, String(this.pid)); ${then || "process.exit(0);"} }));`,
+];
+
+describe("first boot on Windows when the launcher misbehaves", () => {
+  for (const [behaviour, then] of Object.entries(misbehavingLaunchers))
+    it.live.runIf(platform === "win32")(
+      `ends the engine, and confirms it, when the launcher ${behaviour}`,
+      () =>
+        Effect.gen(function* () {
+          const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+          const logPath = NodePath.join(dir, "first-boot.log");
+          const state = { confirmed: true };
+          let stopped: string | undefined;
+          yield* Effect.exit(
+            Effect.scoped(
+              Effect.andThen(
+                startGuardedEngine({
+                  platform,
+                  systemRoot: HostProcess.Environment.defaultValue().SystemRoot,
+                  executable: process.execPath,
+                  args: ["-e", "setInterval(() => {}, 1 << 30)"],
+                  cwd: dir,
+                  env: {},
+                  logPath,
+                  stopInput: {
+                    timing: { ...FIRST_BOOT_TIMING, stopWithin: Duration.millis(500) },
+                    forced: false,
+                  },
+                  stop: (engine, guard, input) =>
+                    stopEngine(engine, guard, input).pipe(
+                      Effect.tap((outcome) =>
+                        Effect.sync(() => {
+                          stopped = outcome;
+                        }),
+                      ),
+                    ),
+                  state,
+                  startGuard: () =>
+                    startParentGuard({
+                      platform,
+                      systemRoot: HostProcess.Environment.defaultValue().SystemRoot,
+                      launcher: launcherScript(then),
+                      answerWithinMs: 500,
+                    }),
+                }),
+                // A launcher that reported the start is stopped as first boot stops it.
+                Effect.void,
+              ),
+            ),
+          );
+          // The guard ended the job and saw it empty before the scope closed.
+          expect(stopped).toBe("ended");
+          expect(state.confirmed).toBe(true);
+          expect(alive(Number(NodeFS.readFileSync(logPath, "utf8")))).toBe(false);
+        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    );
+});
+
+describe("stopEngine", () => {
+  it.live("calls a stop an exit only when the engine itself exits as stock does when stopped", () =>
+    Effect.gen(function* () {
+      for (const [code, outcome] of [
+        [130, "exited"],
+        [0, "ended"],
+        [17, "ended"],
+      ] as const) {
+        const guard = yield* Effect.promise(() =>
+          startParentGuard({
+            platform,
+            systemRoot: HostProcess.Environment.defaultValue().SystemRoot,
+          }),
+        );
+        const engine = yield* Effect.promise(() =>
+          guard.spawnEngine(
+            process.execPath,
+            ["-e", `process.on("message", () => process.exit(${code}))`],
+            { stdio: ["ignore", "ignore", "ignore", "ipc"] },
+          ),
+        );
+        yield* Effect.promise(() => guard.arm(engine.pid));
+        expect(yield* stopEngine(engine, guard, { timing: FIRST_BOOT_TIMING, forced: false })).toBe(
+          outcome,
+        );
+        guard.disarm();
+      }
+    }),
   );
 });
 

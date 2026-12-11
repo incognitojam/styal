@@ -189,7 +189,7 @@ export const moveToT3Command = Command.make("move-to-t3", {
       yield* Console.log(
         [
           `Staged in ${result.stageDir}. The move wrote only inside ${result.moveRoot} and a private temporary folder it removed; styal is untouched and can be started again.`,
-          `T3 Code v0.1.14 upgraded the staged copy to its migration ${result.ledger}, settled ${result.threadsSettledAtFirstBoot} finished threads and was stopped ${result.stop === "graceful" ? "cleanly" : "by force"}. It could find no git, gh or agent program and had every provider turned off; it read, but could not change, your project folders. The result passed T3 Code's own data checks, its recovery checks and a row-by-row comparison with styal's data.`,
+          `T3 Code v0.1.14 upgraded the staged copy to its migration ${result.ledger}, settled ${result.threadsSettledAtFirstBoot} finished threads and ${result.stop === "exited" ? "exited, completing its own shutdown, when asked to stop" : "was ended by the move"}. It could find no git, gh or agent program and had every provider turned off; it read, but could not change, your project folders. The result passed T3 Code's own data checks, its recovery checks and a row-by-row comparison with styal's data.`,
         ].join("\n"),
       );
     }).pipe(
