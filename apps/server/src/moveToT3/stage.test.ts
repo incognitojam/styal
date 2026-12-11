@@ -509,6 +509,27 @@ describe("stageMoveToT3", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("keeps SQLite's own error text out of the shared report", () =>
+    Effect.gen(function* () {
+      const root = yield* tempRoot;
+      const home = yield* makeHome(root.path);
+      // A trigger can put any text, stored values included, into an error message.
+      home.seed(
+        project("p1", "Fixture project") +
+          schedule("Nightly fixture", "succeeded") +
+          "CREATE TRIGGER canary BEFORE UPDATE ON scheduled_tasks BEGIN SELECT RAISE(ABORT, 'private canary'); END;",
+      );
+
+      const error = yield* Effect.flip(stage(home));
+
+      expect(error._tag).toBe("MoveToT3Failed");
+      const report = NodeFS.readFileSync(NodePath.join(stageDir(home), "move-report.txt"), "utf8");
+      expect(report).toContain("stopped at step: convert");
+      expect(report).toContain("Failed: SQLite error");
+      expect(report).not.toContain("canary");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("keeps committed rows that exist only in the WAL of a killed server", () =>
     Effect.gen(function* () {
       const root = yield* tempRoot;

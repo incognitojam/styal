@@ -446,7 +446,10 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
     NodeFS.mkdirSync(snapshotDir, { mode: 0o700 });
     const sources = [dbPath, ...sidecars, settingsPath];
     const before = sources.map(fileStamp);
-    const unchanged = () => sources.map(fileStamp).every((stamp, index) => stamp === before[index]);
+    // A journal that appeared after the first check and stayed would stamp the same both times.
+    const unchanged = () =>
+      sources.map(fileStamp).every((stamp, index) => stamp === before[index]) &&
+      !names.some((name) => NodeFS.existsSync(`${name}-journal`));
     const changed =
       "styal's data changed while it was copied. Quit styal, including its background service, then retry.";
     await copyFileBytesPromise(dbPath, snapshot, { flags: "wx" });
