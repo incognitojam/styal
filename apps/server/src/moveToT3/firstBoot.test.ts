@@ -14,6 +14,8 @@ import * as PlatformError from "effect/PlatformError";
 import * as TestClock from "effect/testing/TestClock";
 import { expect } from "vite-plus/test";
 
+import type { ParentGuard } from "./parentGuard.ts";
+
 import * as NodeServices from "../nodeServices.ts";
 import {
   FIRST_BOOT_TIMING,
@@ -21,11 +23,17 @@ import {
   bootLogProblems,
   bootSettings,
   checkPrivatePath,
+  engineEnvironment,
   historyDifferences,
+  networkWarning,
+  startGuardedEngine,
+  superviseUntilReady,
   waitForStock,
   withBootSettings,
   writeFileAtomically,
 } from "./firstBoot.ts";
+
+const platform = HostProcess.Platform.defaultValue();
 
 /** A stock engine whose state the test sets as its clock advances. */
 const fakeStock = () => {
@@ -328,4 +336,139 @@ describe("checkPrivatePath", () => {
         );
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
+});
+
+describe("superviseUntilReady", () => {
+  const ready = Effect.sleep("1 minute").pipe(Effect.as("ready"));
+  const settle = <A, E>(fiber: Fiber.Fiber<A, E>) =>
+    Effect.gen(function* () {
+      yield* TestClock.adjust("2 minutes");
+      return fiber.pollUnsafe();
+    });
+
+  it.effect("fails when the guard ends before stock is ready, even once stock is ready", () =>
+    Effect.gen(function* () {
+      const fiber = yield* superviseUntilReady({
+        ready,
+        guardLost: Effect.void,
+        engineExited: Effect.never,
+        exitCode: () => null,
+      }).pipe(Effect.forkChild);
+      const exit = yield* settle(fiber);
+      expect(exit !== undefined && Exit.isFailure(exit)).toBe(true);
+      expect(String(exit)).toContain("guard process ended while T3 Code ran");
+    }),
+  );
+
+  it.effect("fails when stock exits before it is ready", () =>
+    Effect.gen(function* () {
+      const fiber = yield* superviseUntilReady({
+        ready,
+        guardLost: Effect.never,
+        engineExited: Effect.void,
+        exitCode: () => 1,
+      }).pipe(Effect.forkChild);
+      const exit = yield* settle(fiber);
+      expect(String(exit)).toContain("exited during first boot (code 1)");
+    }),
+  );
+
+  it.effect("ends with the readiness failure while the guard and stock both still run", () =>
+    Effect.gen(function* () {
+      const fiber = yield* superviseUntilReady({
+        ready: Effect.sleep("1 minute").pipe(
+          Effect.andThen(Effect.fail("did not start in time" as const)),
+        ),
+        guardLost: Effect.never,
+        engineExited: Effect.never,
+        exitCode: () => null,
+      }).pipe(Effect.forkChild);
+      const exit = yield* settle(fiber);
+      expect(exit !== undefined && Exit.isFailure(exit)).toBe(true);
+      expect(String(exit)).toContain("did not start in time");
+    }),
+  );
+});
+
+describe("startGuardedEngine", () => {
+  it.live("ends the guard when the engine cannot be started", () =>
+    Effect.gen(function* () {
+      const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+      const logPath = NodePath.join(dir, "first-boot.log");
+      // The log is opened exclusively, so an existing one fails the start after the guard runs.
+      NodeFS.writeFileSync(logPath, "");
+      let guard: ParentGuard | undefined;
+      const exit = yield* Effect.exit(
+        Effect.scoped(
+          startGuardedEngine({
+            platform,
+            systemRoot: HostProcess.Environment.defaultValue().SystemRoot,
+            executable: process.execPath,
+            args: ["-e", "setInterval(() => {}, 1 << 30)"],
+            cwd: dir,
+            env: {},
+            logPath,
+            stopInput: { timing: FIRST_BOOT_TIMING, forced: true, platform, systemRoot: undefined },
+            state: { confirmed: true },
+            onGuard: (started) => {
+              guard = started;
+            },
+          }),
+        ),
+      );
+      expect(Exit.isFailure(exit)).toBe(true);
+      yield* Effect.promise(() => guard!.closed);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("withBootSettings while stock may still run", () => {
+  it.effect("keeps the boot-only settings and fails", () =>
+    Effect.gen(function* () {
+      const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+      const settingsPath = NodePath.join(dir, "settings.json");
+      NodeFS.writeFileSync(
+        settingsPath,
+        JSON.stringify({ providerInstances: { a: { driver: "codex" } } }),
+      );
+      const exit = yield* Effect.exit(
+        withBootSettings(
+          settingsPath,
+          () => Effect.void,
+          () => false,
+        ),
+      );
+      expect(String(exit)).toContain("could not be confirmed stopped");
+      expect(
+        JSON.parse(NodeFS.readFileSync(settingsPath, "utf8")).providerInstances.a.enabled,
+      ).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("networkWarning", () => {
+  it("names each project on one line, says when it could not tell, and is quiet otherwise", () => {
+    expect(networkWarning({ titles: [], complete: true })).toBeUndefined();
+    expect(networkWarning({ titles: [], complete: false })).toContain(
+      "could not tell which of your projects are on network drives",
+    );
+    const warning = networkWarning({ titles: ["Team\nFake line\u001b[2J"], complete: true })!;
+    expect(warning.split("\n")).toEqual([
+      "1 project is on a network drive, as far as the system says:",
+      "  Team\\u000aFake line\\u001b[2J",
+      expect.stringContaining("It changes nothing in them"),
+    ]);
+  });
+});
+
+describe("engineEnvironment", () => {
+  it("keeps Windows from looking for programs in a repository from the engine's start", () => {
+    const env = engineEnvironment({
+      platform: "win32",
+      stageDir: "C:\\t3\\.styal-move\\attempt",
+      tmpDir: "C:\\Temp\\styal-move-x",
+      systemRoot: "C:\\Windows",
+    });
+    expect(env.NoDefaultCurrentDirectoryInExePath).toBe("1");
+  });
 });

@@ -354,12 +354,15 @@ describe("first boot on the published stock engine", () => {
             },
             // Stands in for a share: the fixture repository, its worktree and checkpoints count
             // as on a network drive, which the boot warns about and goes on with.
-            findNetworkPaths: (paths) => paths.filter((path) => path.startsWith(home.decoy)),
+            findNetworkPaths: (paths) => ({
+              paths: paths.filter((path) => path.startsWith(home.decoy)),
+              complete: true,
+            }),
             log: (line) => lines.push(line),
           });
 
           expect(lines.join("\n")).toContain(
-            "1 project is on a network drive:\n  Fixture project\nWhile T3 Code checks your data it will read their folders",
+            "1 project is on a network drive, as far as the system says:\n  Fixture project\nWhile T3 Code checks your data it reads project folders",
           );
           expect(result.projectsOnNetworkDrives).toBe(1);
           expect(NodeFS.existsSync(NodePath.join(stageDir, "move-report.txt"))).toBe(false);

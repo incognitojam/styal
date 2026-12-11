@@ -9,9 +9,9 @@ import type * as NodeStream from "node:stream";
 const SETUP_WITHIN_MS = 15_000;
 
 /**
- * The guard reads, line by line from a pipe this process holds: the engine's process id, then
- * `disarm`. When the pipe closes first, because this process ended in any way, it stops the
- * engine's tree from that id. It says `ready` and `armed <pid>` so the mover knows it works.
+ * The guard reads, line by line from a pipe: the engine's process id, then `disarm`. When the
+ * pipe closes first, because the mover ended in any way, it stops the engine's tree from that
+ * id. It says `ready` and `armed <pid>` so the mover knows it works.
  */
 const posixScript = [
   "echo ready",
@@ -26,13 +26,32 @@ const posixScript = [
 // `set /p` returns when its input closes; `!var!` reads a value set on the same line.
 const windowsScript =
   '"echo ready& set /p pid=& (if not defined pid exit /b 0)& echo armed !pid!& set /p cmd=& if not "!cmd!"=="disarm" taskkill /pid !pid! /t /f"';
+/**
+ * On macOS and Linux the engine starts through this wrapper, which writes its own id, the
+ * engine's once it `exec`s, to the guard before anything else. So the guard knows the engine
+ * even if the mover dies the moment it has started it.
+ */
+const posixLauncher = 'echo "$$" >&4; exec 4>&-; exec "$0" "$@"';
 
 export interface ParentGuard {
-  /** Hands the guard the engine's id; resolves once the guard has confirmed it. */
+  /**
+   * Starts the engine under the guard. On Windows the engine is a non-detached child, which
+   * Windows itself ends with the mover, and the guard learns its id from `arm`.
+   */
+  readonly spawnEngine: (
+    command: string,
+    args: ReadonlyArray<string>,
+    options: NodeChildProcess.SpawnOptions & { readonly stdio: Array<unknown> },
+  ) => NodeChildProcess.ChildProcess;
+  /** Resolves once the guard has confirmed it watches `enginePid`. */
   readonly arm: (enginePid: number) => Promise<void>;
   /** Releases the guard. Only once the engine's exit is confirmed. */
   readonly disarm: () => void;
-  /** Settles if the guard ends before it is disarmed, which leaves the engine unguarded. */
+  /** Ends the guard when no engine was started. */
+  readonly abandon: () => void;
+  /** Whether the guard ended before it was disarmed, leaving the engine unguarded. */
+  readonly ended: () => boolean;
+  /** Settles if the guard ends before it is disarmed. */
   readonly lost: Promise<void>;
   /** Settles when the guard process has ended, for whatever reason. */
   readonly closed: Promise<void>;
@@ -48,27 +67,28 @@ export function startParentGuard(input: {
   /** The POSIX shell; tests point it elsewhere to see a guard that cannot start. */
   readonly shell?: string;
 }): Promise<ParentGuard> {
+  const windows = input.platform === "win32";
   const systemRoot = input.systemRoot ?? "C:\\Windows";
-  const guard =
-    input.platform === "win32"
-      ? NodeChildProcess.spawn(
-          NodePath.win32.join(systemRoot, "System32", "cmd.exe"),
-          ["/d", "/v:on", "/s", "/c", windowsScript],
-          {
-            env: { SystemRoot: systemRoot, PATH: NodePath.win32.join(systemRoot, "System32") },
-            stdio: ["pipe", "pipe", "ignore"],
-            detached: true,
-            windowsHide: true,
-            windowsVerbatimArguments: true,
-          },
-        )
-      : NodeChildProcess.spawn(input.shell ?? "/bin/sh", ["-c", posixScript], {
+  const guard = windows
+    ? NodeChildProcess.spawn(
+        NodePath.win32.join(systemRoot, "System32", "cmd.exe"),
+        ["/d", "/v:on", "/s", "/c", windowsScript],
+        {
+          env: { SystemRoot: systemRoot, PATH: NodePath.win32.join(systemRoot, "System32") },
           stdio: ["pipe", "pipe", "ignore"],
           detached: true,
-        });
+          windowsHide: true,
+          windowsVerbatimArguments: true,
+        },
+      )
+    : NodeChildProcess.spawn(input.shell ?? "/bin/sh", ["-c", posixScript], {
+        stdio: ["pipe", "pipe", "ignore"],
+        detached: true,
+      });
   const lifeline = guard.stdin as NodeStream.Writable & { unref?: () => void };
   const replies = guard.stdout as NodeStream.Readable & { unref?: () => void };
   let disarmed = false;
+  let gone = false;
   let output = "";
   const waiters: Array<{ line: string; resolve: () => void }> = [];
   replies.setEncoding("utf8");
@@ -81,6 +101,9 @@ export function startParentGuard(input: {
   const ended = new Promise<string>((resolve) => {
     guard.once("error", (error) => resolve(`could not start: ${error.message}`));
     guard.once("exit", (code) => resolve(`exited with code ${code}`));
+  });
+  void ended.then(() => {
+    gone = true;
   });
   lifeline.on("error", () => {});
   const awaitLine = (line: string) =>
@@ -100,8 +123,22 @@ export function startParentGuard(input: {
   });
   return awaitLine("ready").then(
     () => ({
+      spawnEngine: (command, args, options) =>
+        windows
+          ? NodeChildProcess.spawn(command, args, { ...options, detached: false })
+          : NodeChildProcess.spawn("/bin/sh", ["-c", posixLauncher, command, ...args], {
+              ...options,
+              // The launcher writes to descriptor 4 whatever comes before it.
+              stdio: [
+                ...options.stdio,
+                ...Array.from({ length: Math.max(0, 4 - options.stdio.length) }, () => "ignore"),
+                lifeline,
+              ],
+              // Its own process group, so the whole tree can be ended from its id.
+              detached: true,
+            } as NodeChildProcess.SpawnOptions),
       arm: async (enginePid: number) => {
-        lifeline.write(`${enginePid}${input.platform === "win32" ? "\r\n" : "\n"}`);
+        if (windows) lifeline.write(`${enginePid}\r\n`);
         await awaitLine(`armed ${enginePid}`);
         // Neither the guard nor its pipes may keep this process alive.
         guard.unref();
@@ -109,9 +146,17 @@ export function startParentGuard(input: {
         replies.unref?.();
       },
       disarm: () => {
+        if (disarmed) return;
         disarmed = true;
-        lifeline.end(input.platform === "win32" ? "disarm\r\n" : "disarm\n");
+        lifeline.end(windows ? "disarm\r\n" : "disarm\n");
       },
+      abandon: () => {
+        disarmed = true;
+        guard.kill("SIGKILL");
+        lifeline.destroy();
+        replies.destroy();
+      },
+      ended: () => gone && !disarmed,
       lost,
       closed: ended.then(() => {}),
     }),

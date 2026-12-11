@@ -66,12 +66,14 @@ export function parseMacMount(text: string): ReadonlyArray<Mount> {
 }
 
 /** The mount holding `path` by its text alone, so nothing on that path is touched. */
-export function mountOf(path: string, mounts: ReadonlyArray<Mount>) {
+export function mountOf(path: string, mounts: ReadonlyArray<Mount>, caseInsensitive = false) {
+  const fold = (text: string) => (caseInsensitive ? text.toLowerCase() : text);
   let best: Mount | undefined;
   for (const mount of mounts) {
-    const root = mount.mountPoint.endsWith("/") ? mount.mountPoint : `${mount.mountPoint}/`;
+    const point = fold(mount.mountPoint);
+    const root = point.endsWith("/") ? point : `${point}/`;
     if (
-      (path === mount.mountPoint || path.startsWith(root)) &&
+      (fold(path) === point || fold(path).startsWith(root)) &&
       mount.mountPoint.length >= (best?.mountPoint.length ?? -1)
     )
       best = mount;
@@ -79,8 +81,25 @@ export function mountOf(path: string, mounts: ReadonlyArray<Mount>) {
   return best;
 }
 
+/** Listed network types, and any FUSE file system, which may well be remote. */
 export const isNetworkMount = (mount: Mount | undefined) =>
-  mount !== undefined && NETWORK_TYPES.has(mount.type.toLowerCase());
+  mount !== undefined &&
+  (NETWORK_TYPES.has(mount.type.toLowerCase()) || /^fuse(\.|$)/iu.test(mount.type));
+
+/**
+ * Whether reading `folder` can reach another machine: it lies on a network mount, or a network
+ * mount sits inside it (such as a `.git` folder on a share), which stock may read too.
+ */
+export function isNetworkFolder(
+  folder: string,
+  mounts: ReadonlyArray<Mount>,
+  caseInsensitive = false,
+) {
+  if (isNetworkMount(mountOf(folder, mounts, caseInsensitive))) return true;
+  const fold = (text: string) => (caseInsensitive ? text.toLowerCase() : text);
+  const inside = fold(folder.endsWith("/") ? folder : `${folder}/`);
+  return mounts.some((mount) => isNetworkMount(mount) && fold(mount.mountPoint).startsWith(inside));
+}
 
 /** `\\server\share\…` and `\\?\UNC\server\…`, but not `\\?\C:\…` or a device such as `\\.\…`. */
 export const isUncPath = (path: string) =>
@@ -116,24 +135,43 @@ function windowsDriveTypes() {
 }
 
 /**
- * The paths among `paths` that live on another machine: UNC paths and mapped network drives on
- * Windows, network and automounted file systems on macOS and Linux. A link from a local folder
- * onto a share cannot be seen without following it, which would reach the share, so it is not.
+ * The paths whose folders are on another machine, as far as the system says. A link from a local
+ * folder onto a share is not followed, since that would reach the share. `complete` is false when
+ * the system could not be asked.
  */
-export function findNetworkPaths(paths: ReadonlyArray<string>, platform: NodeJS.Platform) {
-  if (platform === "win32") {
-    const driveType = windowsDriveTypes();
-    return paths.filter((path) => {
-      if (isUncPath(path)) return true;
-      const drive = /^([a-z]):[\\/]/iu.exec(path)?.[1];
-      return drive !== undefined && driveType(drive) === DRIVE_REMOTE;
-    });
-  }
-  const mounts =
+export function findNetworkPaths(
+  paths: ReadonlyArray<string>,
+  platform: NodeJS.Platform,
+  readMounts: () => ReadonlyArray<Mount> = () =>
     platform === "linux"
       ? parseMountInfo(NodeFS.readFileSync("/proc/self/mountinfo", "utf8"))
       : platform === "darwin"
-        ? parseMacMount(NodeChildProcess.execFileSync("/sbin/mount", { encoding: "utf8" }))
-        : [];
-  return paths.filter((path) => isNetworkMount(mountOf(NodePath.posix.normalize(path), mounts)));
+        ? parseMacMount(
+            NodeChildProcess.execFileSync("/sbin/mount", { encoding: "utf8", timeout: 5000 }),
+          )
+        : [],
+): { readonly paths: ReadonlyArray<string>; readonly complete: boolean } {
+  try {
+    if (platform === "win32") {
+      const driveType = windowsDriveTypes();
+      return {
+        paths: paths.filter((path) => {
+          if (isUncPath(path)) return true;
+          // `\\?\T:\…` names drive T: as well.
+          const drive = /^(?:[\\/]{2}\?[\\/])?([a-z]):[\\/]/iu.exec(path)?.[1];
+          return drive !== undefined && driveType(drive) === DRIVE_REMOTE;
+        }),
+        complete: true,
+      };
+    }
+    const mounts = readMounts();
+    return {
+      paths: paths.filter((path) =>
+        isNetworkFolder(NodePath.posix.normalize(path), mounts, platform === "darwin"),
+      ),
+      complete: true,
+    };
+  } catch {
+    return { paths: [], complete: false };
+  }
 }

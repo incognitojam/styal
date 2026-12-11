@@ -22,53 +22,68 @@ const alive = (pid: number) => {
     return false;
   }
 };
+const idle = ["-e", "setInterval(() => {}, 1 << 30)"];
 
-// A stand-in mover: starts the guard, then a stand-in engine sharing the test's output pipe whose
-// own child outlives it, arms the guard, and reports once the engine itself has exited. The pipe
-// closes only once every one of them has exited.
-const parentScript = (guardModule: string) => `
-import * as ChildProcess from "node:child_process";
+/**
+ * A stand-in mover: starts the guard, then a stand-in engine through it that shares the test's
+ * output pipe and whose own child outlives it. `when` says when the mover dies: right after
+ * starting the engine, or once the guard watches it and the engine itself has exited. The pipe
+ * closes only once every process holding it has exited.
+ */
+const parentScript = (guardModule: string, when: "at-spawn" | "armed") => `
 import { startParentGuard } from ${JSON.stringify(guardModule)};
 const guard = await startParentGuard({ platform: process.platform, systemRoot: process.env.SystemRoot });
-const engine = ChildProcess.spawn(
+const engine = guard.spawnEngine(
   process.execPath,
-  ["-e", 'require("node:child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], { stdio: ["ignore", "inherit", "ignore"] }).on("spawn", () => process.exit(0))'],
-  { stdio: ["ignore", "inherit", "ignore"], detached: process.platform !== "win32" },
+  ["-e", 'require("node:child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], { stdio: ["ignore", "inherit", "ignore"] }).on("spawn", () => setTimeout(() => process.exit(0), 50))'],
+  { stdio: ["ignore", "inherit", "ignore"] },
 );
-engine.on("spawn", () => guard.arm(engine.pid));
-engine.on("exit", () => process.stdout.write("armed\\n"));
+${
+  when === "at-spawn"
+    ? 'process.stdout.write("started\\n", () => process.kill(process.pid, "SIGKILL"));'
+    : `engine.on("spawn", () => guard.arm(engine.pid));
+engine.on("exit", () => process.stdout.write("started\\n"));`
+}
 setInterval(() => {}, 1 << 30);
 `;
 
+/** Runs the stand-in mover, kills it outright once it reports, and waits for its pipe to close. */
+const runParent = (when: "at-spawn" | "armed") =>
+  Effect.promise(async () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "parent-guard-"));
+    try {
+      const script = NodePath.join(dir, "parent.mjs");
+      const guardModule = NodeURL.pathToFileURL(
+        NodePath.join(import.meta.dirname, "parentGuard.ts"),
+      ).href;
+      NodeFS.writeFileSync(script, parentScript(guardModule, when));
+      const parent = NodeChildProcess.spawn(process.execPath, [script], {
+        stdio: ["ignore", "pipe", "inherit"],
+      });
+      const closed = new Promise<void>((resolve) => parent.stdout.on("end", resolve));
+      let output = "";
+      await new Promise<void>((resolve) =>
+        parent.stdout.on("data", (chunk) => {
+          output += String(chunk);
+          if (output.includes("started")) resolve();
+        }),
+      );
+      parent.kill("SIGKILL");
+      // Ends only when the engine and its surviving child, which hold the pipe too, have exited.
+      await closed;
+      return output;
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
 describe("startParentGuard", () => {
-  it.live("stops the engine's whole tree when the mover is killed outright", () =>
-    Effect.promise(async () => {
-      const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "parent-guard-"));
-      try {
-        const script = NodePath.join(dir, "parent.mjs");
-        const guardModule = NodeURL.pathToFileURL(
-          NodePath.join(import.meta.dirname, "parentGuard.ts"),
-        ).href;
-        NodeFS.writeFileSync(script, parentScript(guardModule));
-        const parent = NodeChildProcess.spawn(process.execPath, [script], {
-          stdio: ["ignore", "pipe", "inherit"],
-        });
-        const closed = new Promise<void>((resolve) => parent.stdout.on("end", resolve));
-        let output = "";
-        await new Promise<void>((resolve) =>
-          parent.stdout.on("data", (chunk) => {
-            output += String(chunk);
-            if (output.includes("armed")) resolve();
-          }),
-        );
-        parent.kill("SIGKILL");
-        // Ends only when the engine's surviving child, which also holds the pipe, has exited.
-        await closed;
-        expect(output).toBe("armed\n");
-      } finally {
-        NodeFS.rmSync(dir, { recursive: true, force: true });
-      }
-    }),
+  it.live("stops the engine when the mover dies the moment it has started it", () =>
+    Effect.map(runParent("at-spawn"), (output) => expect(output).toBe("started\n")),
+  );
+
+  it.live("stops the engine's whole tree when the mover is killed once it is armed", () =>
+    Effect.map(runParent("armed"), (output) => expect(output).toBe("started\n")),
   );
 
   it.live("fails before any engine starts when the guard cannot run", () =>
@@ -85,16 +100,14 @@ describe("startParentGuard", () => {
     }),
   );
 
-  it.live("leaves the engine alone once disarmed", () =>
+  it.live("leaves the engine alone once disarmed, and ends when abandoned", () =>
     Effect.promise(async () => {
-      const engine = NodeChildProcess.spawn(
-        process.execPath,
-        ["-e", "setInterval(() => {}, 1 << 30)"],
-        { stdio: "ignore", detached: platform !== "win32" },
-      );
+      const guard = await startParentGuard({ platform, systemRoot });
+      const engine = guard.spawnEngine(process.execPath, idle, {
+        stdio: ["ignore", "ignore", "ignore"],
+      });
       try {
         await new Promise((resolve) => engine.once("spawn", resolve));
-        const guard = await startParentGuard({ platform, systemRoot });
         await guard.arm(engine.pid!);
         guard.disarm();
         await guard.closed;
@@ -102,6 +115,9 @@ describe("startParentGuard", () => {
       } finally {
         engine.kill("SIGKILL");
       }
+      const unused = await startParentGuard({ platform, systemRoot });
+      unused.abandon();
+      await unused.closed;
     }),
   );
 });

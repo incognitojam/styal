@@ -8,6 +8,7 @@ import { expect } from "vite-plus/test";
 
 import {
   findNetworkPaths,
+  isNetworkFolder,
   isNetworkMount,
   isUncPath,
   mountOf,
@@ -60,22 +61,53 @@ describe("network path detection", () => {
   });
 
   it.skipIf(platform === "win32")("finds no network path among local folders here", () => {
-    expect(findNetworkPaths([NodeOS.tmpdir(), "/"], platform)).toEqual([]);
+    expect(findNetworkPaths([NodeOS.tmpdir()], platform)).toEqual({
+      paths: [],
+      complete: true,
+    });
   });
 
   it.skipIf(platform !== "win32")(
     "finds UNC paths and mapped network drives, but not local drives",
     () => {
-      expect(findNetworkPaths(["\\\\localhost\\C$\\app", "C:\\app"], platform)).toEqual([
+      expect(findNetworkPaths(["\\\\localhost\\C$\\app", "C:\\app"], platform).paths).toEqual([
         "\\\\localhost\\C$\\app",
       ]);
       const mapped = NodeChildProcess.spawnSync("net", ["use", "T:", "\\\\localhost\\C$"]);
       expect(mapped.status).toBe(0);
       try {
-        expect(findNetworkPaths(["T:\\app"], platform)).toEqual(["T:\\app"]);
+        expect(findNetworkPaths(["T:\\app", "\\\\?\\T:\\app"], platform).paths).toEqual([
+          "T:\\app",
+          "\\\\?\\T:\\app",
+        ]);
       } finally {
         NodeChildProcess.spawnSync("net", ["use", "T:", "/delete", "/y"]);
       }
     },
   );
+
+  it("counts a share mounted inside a local folder, case on macOS, and FUSE file systems", () => {
+    const mounts = [
+      { mountPoint: "/", type: "ext4" },
+      { mountPoint: "/home/person/repo/.git", type: "nfs4" },
+      { mountPoint: "/Volumes/Team", type: "smbfs" },
+      { mountPoint: "/mnt/vault", type: "fuse.gocryptfs" },
+    ];
+    expect(isNetworkFolder("/home/person/repo", mounts)).toBe(true);
+    expect(isNetworkFolder("/home/person/other", mounts)).toBe(false);
+    expect(isNetworkFolder("/mnt/vault/app", mounts)).toBe(true);
+    expect(findNetworkPaths(["/volumes/team/app"], "darwin", () => mounts).paths).toEqual([
+      "/volumes/team/app",
+    ]);
+  });
+
+  it("reports an incomplete answer instead of failing when the system cannot be asked", () => {
+    const unreadable = () => {
+      throw new Error("mount table unavailable");
+    };
+    expect(findNetworkPaths(["/home/person/repo"], "linux", unreadable)).toEqual({
+      paths: [],
+      complete: false,
+    });
+  });
 });
