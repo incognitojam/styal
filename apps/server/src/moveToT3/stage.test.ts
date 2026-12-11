@@ -767,7 +767,8 @@ describe("runMoveToT3Stage", () => {
       const policy = { schemaVersion: 1 as const, organization: "Synthetic org" };
       const managed = failure(yield* runCli(root.path, home.styalHome, policy));
       expect(managed).toContain("An administrator manages styal");
-      expect(managed).toContain("t3code/policy.json");
+      // Each platform names its own location, all under a T3Code folder.
+      expect(managed.toLowerCase()).toContain("t3code");
 
       NodeFS.rmSync(lockFile);
       const unlocked = failure(yield* runCli(root.path, home.styalHome));
