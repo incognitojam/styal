@@ -87,11 +87,12 @@ export const obtainStockEngine = Effect.fn("moveToT3.obtainStockEngine")(functio
     if ((yield* fileSha256(archive)) === asset.sha256) return archive;
     yield* fs.remove(archive);
   }
-  const partial = `${archive}.partial`;
   const failures: string[] = [];
   for (const source of input.sources) {
     const host = new URL(source).host;
     input.log(`Downloading the T3 Code v0.1.14 engine from ${host}.`);
+    // Each attempt writes its own file, so a second move downloading at once cannot touch it.
+    const partial = `${archive}.${NodeCrypto.randomUUID()}.partial`;
     const hash = NodeCrypto.createHash("sha256");
     let bytes = 0;
     const outcome = yield* http.execute(HttpClientRequest.get(`${source}/${asset.file}`)).pipe(
@@ -105,7 +106,7 @@ export const obtainStockEngine = Effect.fn("moveToT3.obtainStockEngine")(functio
               ? Effect.fail("larger than the published archive" as const)
               : Effect.void;
           }),
-          Stream.run(fs.sink(partial, { flag: "w", mode: 0o600 })),
+          Stream.run(fs.sink(partial, { flag: "wx", mode: 0o600 })),
         ),
       ),
       Effect.timeout("45 minutes"),
@@ -121,18 +122,22 @@ export const obtainStockEngine = Effect.fn("moveToT3.obtainStockEngine")(functio
                 : "download failed",
         ),
       ),
+      Effect.flatMap((failure) => {
+        const problem =
+          failure ??
+          (bytes !== asset.bytes || hash.digest("hex") !== asset.sha256
+            ? "size or SHA-256 differs from the published archive"
+            : null);
+        // Only verified bytes are ever published under the archive's name.
+        return problem === null
+          ? Effect.as(fs.rename(partial, archive), null)
+          : Effect.succeed(problem);
+      }),
+      // Also on interruption.
+      Effect.ensuring(Effect.ignore(fs.remove(partial, { force: true }))),
     );
-    const problem =
-      outcome ??
-      (bytes !== asset.bytes || hash.digest("hex") !== asset.sha256
-        ? "size or SHA-256 differs from the published archive"
-        : null);
-    if (problem === null) {
-      yield* fs.rename(partial, archive);
-      return archive;
-    }
-    yield* fs.remove(partial, { force: true });
-    failures.push(`${host}: ${problem}`);
+    if (outcome === null) return archive;
+    failures.push(`${host}: ${outcome}`);
   }
   return yield* refuse(
     `Could not get the T3 Code v0.1.14 engine the move starts once to check your data:\n${failures.map((line) => `  ${line}`).join("\n")}\nCheck your internet connection and retry. Nothing changed.`,
