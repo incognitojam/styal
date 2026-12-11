@@ -11,7 +11,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import { expect, vi } from "vite-plus/test";
 
-import { engineLauncher, liveGroupMembers, startParentGuard } from "./parentGuard.ts";
+import { confirmWithin, engineLauncher, groupGone, startParentGuard } from "./parentGuard.ts";
 
 const platform = HostProcess.Platform.defaultValue();
 const systemRoot = HostProcess.Environment.defaultValue().SystemRoot;
@@ -292,8 +292,8 @@ describe("startParentGuard", () => {
         expect(() => process.kill(-engine.pid, 0)).not.toThrow();
         using kill = vi.spyOn(process, "kill");
         expect(await guard.terminate(30_000)).toBe(true);
-        // The group was ended from inside it: this process signalled nothing.
-        expect(kill).not.toHaveBeenCalled();
+        // The group was ended from inside it: this process only asked whether it was gone.
+        expect(kill.mock.calls.every(([, signal]) => signal === 0)).toBe(true);
         guard.disarm();
       }),
   );
@@ -317,7 +317,7 @@ describe("startParentGuard", () => {
   );
 
   it.live.skipIf(platform === "win32")(
-    "tells whether a process group still has running members, without signalling it",
+    "tells a process group gone only once no process of it is left",
     () =>
       Effect.promise(async () => {
         const member = NodeChildProcess.spawn(process.execPath, idle, {
@@ -326,11 +326,57 @@ describe("startParentGuard", () => {
         });
         const exited = new Promise((resolve) => member.once("exit", resolve));
         await new Promise((resolve) => member.once("spawn", resolve));
-        expect(await liveGroupMembers(member.pid!, platform)).toBe(1);
+        expect(groupGone(member.pid!)).toBe(false);
         member.kill("SIGKILL");
         await exited;
-        expect(await liveGroupMembers(member.pid!, platform)).toBe(0);
+        expect(groupGone(member.pid!)).toBe(true);
       }),
+  );
+
+  it.live.runIf(platform === "linux")(
+    "does not take a process whose first thread has exited for gone",
+    () =>
+      Effect.promise(async () => {
+        // Its first thread exits while another, once that is done, waits on its input.
+        const member = NodeChildProcess.spawn(
+          "python3",
+          [
+            "-c",
+            [
+              "import ctypes, threading, sys",
+              "libc = ctypes.CDLL(None)",
+              "first = threading.main_thread().ident",
+              "def wait():",
+              "    libc.pthread_join(ctypes.c_ulong(first), None)",
+              "    sys.stdout.write('ready\\n'); sys.stdout.flush(); sys.stdin.read()",
+              "threading.Thread(target=wait).start()",
+              "libc.pthread_exit(None)",
+            ].join("\n"),
+          ],
+          { stdio: ["pipe", "pipe", "inherit"], detached: true },
+        );
+        const exited = new Promise((resolve) => member.once("exit", resolve));
+        await new Promise((resolve) => member.stdout.once("data", resolve));
+        expect(groupGone(member.pid!)).toBe(false);
+        member.stdin.end();
+        await exited;
+        expect(groupGone(member.pid!)).toBe(true);
+      }),
+  );
+
+  it.live("starts no check once the deadline has passed, though it is told to after", () =>
+    Effect.promise(async () => {
+      let notify: (ready: boolean) => void = () => {};
+      const ready = new Promise<boolean>((resolve) => {
+        notify = resolve;
+      });
+      const check = vi.fn(() => true);
+      expect(await confirmWithin(10, ready, check)).toBe(false);
+      notify(true);
+      // What it waits for settled first, so it has already had its turn.
+      await ready;
+      expect(check).not.toHaveBeenCalled();
+    }),
   );
 
   it.live.skipIf(platform === "win32")(

@@ -23,53 +23,16 @@ const fixedProgram = (paths: ReadonlyArray<string>) =>
   });
 
 /**
- * How many processes still running, zombies aside, belong to process group `pgid`, without
- * signalling it; `undefined` when that cannot be told.
+ * Whether process group `pgid` has no process left, as this process's kernel tells it: signal 0
+ * delivers nothing. Zombies, members it may not signal, and a reused id all read as still there.
  */
-export const liveGroupMembers = async (
-  pgid: number,
-  platform: NodeJS.Platform,
-): Promise<number | undefined> => {
-  if (platform === "linux") {
-    let entries: Array<string>;
-    try {
-      entries = await NodeFS.promises.readdir("/proc");
-    } catch {
-      return undefined;
-    }
-    let live = 0;
-    for (const entry of entries) {
-      if (!/^\d+$/u.test(entry)) continue;
-      let stat: string;
-      try {
-        stat = await NodeFS.promises.readFile(`/proc/${entry}/stat`, "utf8");
-      } catch {
-        continue;
-      }
-      // After the command name: state, parent id, process group.
-      const [state, , group] = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-      if (Number(group) === pgid && state !== "Z") live += 1;
-    }
-    return live;
+export const groupGone = (pgid: number) => {
+  try {
+    process.kill(-pgid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
   }
-  const ps = fixedProgram(["/bin/ps", "/usr/bin/ps"]);
-  if (ps === undefined) return undefined;
-  return new Promise((resolve) =>
-    NodeChildProcess.execFile(
-      ps,
-      ["-A", "-o", "pgid=", "-o", "stat="],
-      { env: {}, timeout: SETUP_WITHIN_MS },
-      (error, stdout) => {
-        if (error) return resolve(undefined);
-        resolve(
-          stdout
-            .split("\n")
-            .map((line) => line.trim().split(/\s+/u))
-            .filter(([group, state]) => Number(group) === pgid && !state?.startsWith("Z")).length,
-        );
-      },
-    ),
-  );
 };
 
 /**
@@ -146,6 +109,32 @@ const goneOf = (child: NodeChildProcess.ChildProcess) =>
     });
   });
 
+/**
+ * Once `ready` settles true, checks until `check` passes: `true` if that happens within `withinMs`,
+ * else `false`. One deadline covers it all, and no check starts after it.
+ */
+export const confirmWithin = (withinMs: number, ready: Promise<boolean>, check: () => boolean) => {
+  let expired = false;
+  let next: ReturnType<typeof setTimeout> | undefined;
+  return new Promise<boolean>((resolve) => {
+    const deadline = setTimeout(() => {
+      expired = true;
+      clearTimeout(next);
+      resolve(false);
+    }, withinMs);
+    const settle = (confirmed: boolean) => {
+      clearTimeout(deadline);
+      resolve(confirmed);
+    };
+    const poll = () => {
+      if (expired) return;
+      if (check()) return settle(true);
+      next = setTimeout(poll, GROUP_CHECK_MS);
+    };
+    void ready.then((ok) => (ok ? poll() : settle(false)));
+  });
+};
+
 /** `promise`, or `fallback` once `ms` have passed. */
 const within = <A>(promise: Promise<A>, ms: number, fallback: A) =>
   Promise.race([
@@ -179,10 +168,10 @@ export function startParentGuard(input: {
         launcher: input.launcher,
         answerWithinMs: input.answerWithinMs ?? SETUP_WITHIN_MS,
       })
-    : startPosixGuard(input.unavailable ? "/missing/sh" : "/bin/sh", input.platform);
+    : startPosixGuard(input.unavailable ? "/missing/sh" : "/bin/sh");
 }
 
-function startPosixGuard(shell: string, platform: NodeJS.Platform): Promise<ParentGuard> {
+function startPosixGuard(shell: string): Promise<ParentGuard> {
   try {
     NodeFS.accessSync(shell, NodeFS.constants.X_OK);
   } catch (error) {
@@ -291,16 +280,8 @@ function startPosixGuard(shell: string, platform: NodeJS.Platform): Promise<Pare
         return Promise.resolve(false);
       }
       const pgid = child.pid!;
-      let checks = Math.ceil(withinMs / GROUP_CHECK_MS);
-      // Gone once no process in the group runs any more, told without signalling it.
-      const emptied = async (): Promise<boolean> => {
-        const live = await liveGroupMembers(pgid, platform);
-        if (live === 0) return true;
-        if (live === undefined || checks-- <= 0) return false;
-        await new Promise((resolve) => setTimeout(resolve, GROUP_CHECK_MS));
-        return emptied();
-      };
-      return within(
+      return confirmWithin(
+        withinMs,
         new Promise<boolean>((resolve) =>
           lifeline!.write("end\n", (error) => {
             // A supervisor that never heard `end` ended nothing that can be counted on.
@@ -308,13 +289,10 @@ function startPosixGuard(shell: string, platform: NodeJS.Platform): Promise<Pare
               child.kill("SIGKILL");
               return resolve(false);
             }
-            void Promise.all([goneOf(child), supervisorGone])
-              .then(emptied)
-              .then(resolve);
+            void Promise.all([goneOf(child), supervisorGone]).then(() => resolve(true));
           }),
         ),
-        withinMs,
-        false,
+        () => groupGone(pgid),
       );
     },
     disarm: () => {
@@ -344,7 +322,6 @@ const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1;
 // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, and where its ActiveProcesses sits.
 const BASIC_ACCOUNTING_BYTES = 48;
 const ACTIVE_PROCESSES_OFFSET = 40;
-const TERMINATE_CHECK_MS = 50;
 
 /**
  * On Windows the engine starts through this launcher, run in a process of its own that starts
@@ -573,25 +550,16 @@ function startWindowsGuard(input: {
       },
       terminate: (withinMs) => {
         if (!open_) return Promise.resolve(false);
-        // Windows ends the job's processes after returning; they are gone once none is active.
-        return new Promise<boolean>((resolve) => {
-          let checks = Math.ceil(withinMs / TERMINATE_CHECK_MS);
-          const check = () => {
-            try {
-              const active = activeProcesses();
-              if (active === 0) return resolve(true);
-              if (active === undefined || checks-- <= 0) return resolve(false);
-            } catch {
-              return resolve(false);
-            }
-            setTimeout(check, TERMINATE_CHECK_MS);
-          };
+        try {
+          call<number>("TerminateJobObject", I32, [Handle, U32], [job, 1]);
+        } catch {}
+        // Windows ends the job's processes after returning; only an empty job confirms it.
+        return confirmWithin(withinMs, Promise.resolve(true), () => {
           try {
-            call<number>("TerminateJobObject", I32, [Handle, U32], [job, 1]);
+            return activeProcesses() === 0;
           } catch {
-            return resolve(false);
+            return false;
           }
-          check();
         });
       },
       arm: async () => {},

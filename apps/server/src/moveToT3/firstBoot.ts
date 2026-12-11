@@ -460,7 +460,8 @@ const hasExited = (child: NodeChildProcess.ChildProcess) =>
   child.exitCode !== null || child.signalCode !== null;
 /**
  * How first boot ended: stock exited as it does when asked to stop, as stock's own service
- * launcher asks, or the move ended it. Either way nothing it started is left running.
+ * launcher asks, or the move ended it. Either way nothing is left in what the guard holds:
+ * stock's job on Windows, its process group elsewhere.
  */
 type StopOutcome = "exited" | "ended";
 // Stock v0.1.14 stops by interrupting its server, and Effect exits 130 when only an interrupt
