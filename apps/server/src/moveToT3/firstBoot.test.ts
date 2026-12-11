@@ -5,6 +5,7 @@ import * as NodeSqlite from "node:sqlite";
 
 import { describe, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -263,7 +264,10 @@ describe("withBootSettings", () => {
             Effect.provideService(FileSystem.FileSystem, broken),
           ),
         );
-        expect(Exit.isSuccess(exit)).toBe(false);
+        // A typed failure, so the move still writes its report; a defect would skip it.
+        expect(
+          Exit.isFailure(exit) && Cause.hasFails(exit.cause) && !Cause.hasDies(exit.cause),
+        ).toBe(true);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

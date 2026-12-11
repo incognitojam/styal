@@ -3,6 +3,7 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
@@ -18,7 +19,7 @@ import { HttpClient, HttpClientRequest } from "effect/http";
 
 import { STOCK_ENGINE_VERSION, type StockEngineAsset, unpackStockEngine } from "./engine.ts";
 import { checkStockHome, firstOutstandingRecovery } from "./gate.ts";
-import { armParentGuard } from "./parentGuard.ts";
+import { type ParentGuard, startParentGuard } from "./parentGuard.ts";
 import { MoveToT3Failed, MoveToT3Refusal } from "./refusal.ts";
 
 /** Stock v0.1.14's last migration; first boot must reach exactly this ledger. */
@@ -297,8 +298,14 @@ function engineEnvironment(input: {
       USERPROFILE: home,
       APPDATA: NodePath.join(home, "AppData", "Roaming"),
       LOCALAPPDATA: NodePath.join(home, "AppData", "Local"),
+      // libuv fills these in from the parent when a child environment lacks them.
+      HOMEDRIVE: NodePath.win32.parse(home).root.replace(/\\$/u, ""),
+      HOMEPATH: home.slice(NodePath.win32.parse(home).root.replace(/\\$/u, "").length),
       TEMP: input.tmpDir,
       TMP: input.tmpDir,
+      // Without it a bare `git` is looked for first in the working folder, the person's
+      // repository. Stock's Claude SDK also sets it, but only once that module has loaded.
+      NoDefaultCurrentDirectoryInExePath: "1",
       // Windows networking does not start without it.
       ...(input.systemRoot ? { SystemRoot: input.systemRoot } : {}),
     });
@@ -411,7 +418,7 @@ export const withBootSettings = Effect.fn("moveToT3.withBootSettings")(function*
         JSON.stringify(bootSettings(JSON.parse(staged)).settings, null, 2) + "\n",
       ),
       () => use(staged),
-      () => writeFileAtomically(settingsPath, staged).pipe(Effect.orDie),
+      () => writeFileAtomically(settingsPath, staged),
     ),
   );
   const result = yield* restored;
@@ -497,8 +504,12 @@ const stopEngine = Effect.fn("moveToT3.stopEngine")(function* (
     if (Option.isSome(yield* exitOf(child).pipe(Effect.timeoutOption(input.timing.stopWithin))))
       return "graceful" satisfies StopOutcome;
   }
-  yield* killTree(child, input.platform, input.systemRoot);
-  if (Option.isNone(yield* exitOf(child).pipe(Effect.timeoutOption(input.timing.exitWithin))))
+  // One deadline for the kill and the exit it should cause, so a hung `taskkill` counts too.
+  const confirmed = yield* killTree(child, input.platform, input.systemRoot).pipe(
+    Effect.andThen(exitOf(child)),
+    Effect.timeoutOption(input.timing.exitWithin),
+  );
+  if (Option.isNone(confirmed))
     return yield* refuse(
       `T3 Code (process ${child.pid}) did not stop. It runs only on the staging copy; end that process before retrying.`,
       ["First boot: engine did not stop"],
@@ -571,7 +582,19 @@ export const firstBootStock = Effect.fn("moveToT3.firstBootStock")(
       environment: input.environment,
     });
     // Short, so stock's sockets fit, and private; removed once the engine has stopped.
-    const tmpDir = yield* fs.makeTempDirectoryScoped({ prefix: "styal-move-" });
+    // Stock's longest socket, `<tmp>/effect-proxy-XXXXXX/socket`, must fit Unix's 103 bytes;
+    // otherwise it falls back to the shared /tmp.
+    const fits = (dir: string) =>
+      Buffer.byteLength(dir) + "/styal-move-XXXXXX/effect-proxy-XXXXXX/socket".length <= 103;
+    const tmpParent = platform === "win32" || fits(NodeOS.tmpdir()) ? NodeOS.tmpdir() : "/tmp";
+    if (!fits(tmpParent) && platform !== "win32")
+      return yield* refuse("No temporary folder with a short enough path is available.", [
+        "First boot: temporary folder path too long",
+      ]);
+    const tmpDir = yield* fs.makeTempDirectoryScoped({
+      directory: tmpParent,
+      prefix: "styal-move-",
+    });
     const env = engineEnvironment({ platform, stageDir, tmpDir, systemRoot });
     for (const dir of [env.HOME, env.PATH, env.T3CODE_RESOURCE_MONITOR_PATH])
       yield* fs.makeDirectory(dir!, { recursive: true, mode: 0o700 });
@@ -634,6 +657,15 @@ export const firstBootStock = Effect.fn("moveToT3.firstBootStock")(
       Effect.scoped(
         Effect.gen(function* () {
           const started = yield* Clock.currentTimeMillis;
+          // The guard must run before the engine exists, so no moment leaves it unguarded.
+          const guard = yield* Effect.tryPromise({
+            try: () => startParentGuard({ platform, systemRoot }),
+            catch: (cause) =>
+              refuse(
+                `The move could not start its guard process (${cause instanceof Error ? cause.message : String(cause)}), so T3 Code was not started.`,
+                ["First boot: guard did not start"],
+              ),
+          });
           const engine = yield* Effect.acquireRelease(
             Effect.callback<NodeChildProcess.ChildProcess, MoveToT3Failed>((resume) => {
               const output = NodeFS.openSync(logPath, "wx", 0o600);
@@ -655,21 +687,39 @@ export const firstBootStock = Effect.fn("moveToT3.firstBootStock")(
             }).pipe(
               Effect.map((child) => ({
                 child,
-                guard: armParentGuard({ enginePid: child.pid!, platform, systemRoot }),
+                guard: guard as ParentGuard,
                 stopped: undefined as StopOutcome | undefined,
               })),
             ),
-            // A failure or interrupt while it runs still stops it, gracefully where it can.
+            // A failure or interrupt while it runs still stops it, gracefully where it can. The
+            // guard is released only once the exit is confirmed, so it still acts if this fails.
             (engine) =>
               (engine.stopped === undefined
-                ? Effect.ignore(stopEngine(engine.child, stopInput))
-                : Effect.void
-              ).pipe(Effect.ensuring(Effect.sync(() => engine.guard.disarm()))),
+                ? stopEngine(engine.child, stopInput)
+                : Effect.succeed(engine.stopped)
+              ).pipe(Effect.andThen(Effect.sync(() => engine.guard.disarm())), Effect.ignore),
           );
+          yield* Effect.tryPromise({
+            try: () => guard.arm(engine.child.pid!),
+            catch: () =>
+              refuse(
+                "The move's guard process did not take charge of T3 Code, so it was stopped.",
+                ["First boot: guard did not arm"],
+              ),
+          });
           const pid = engine.child.pid!;
           log(`Started T3 Code v${STOCK_ENGINE_VERSION} as process ${pid} on ${origin}.`);
-          const settled = yield* Effect.raceFirst(
+          const settled = yield* Effect.raceAll([
             waitForStock(probe, timing, log),
+            Effect.promise(() => guard.lost).pipe(
+              Effect.andThen(
+                Effect.fail(
+                  refuse("The move's guard process ended while T3 Code ran, so it was stopped.", [
+                    "First boot: guard ended early",
+                  ]),
+                ),
+              ),
+            ),
             exitOf(engine.child).pipe(
               Effect.andThen(
                 Effect.fail(
@@ -680,7 +730,7 @@ export const firstBootStock = Effect.fn("moveToT3.firstBootStock")(
                 ),
               ),
             ),
-          );
+          ]);
           if (hasExited(engine.child))
             return yield* refuse(
               "T3 Code v0.1.14 exited on its own before it was asked to stop. The staging folder is kept for diagnosis.",
@@ -691,6 +741,7 @@ export const firstBootStock = Effect.fn("moveToT3.firstBootStock")(
             `T3 Code started and settled ${settled.settled} threads in ${Math.round((ready - started) / 1000)} s.`,
           );
           engine.stopped = yield* stopEngine(engine.child, stopInput);
+          engine.guard.disarm();
           log(`Stopped process ${pid} (${engine.stopped}).`);
           return { pid, stop: engine.stopped, settled: settled.settled };
         }),

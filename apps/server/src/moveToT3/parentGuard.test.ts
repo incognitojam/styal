@@ -6,27 +6,42 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
 import { describe, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import { expect } from "vite-plus/test";
 
-// A stand-in mover: starts a long-running stand-in engine that shares the test's output pipe,
-// arms the guard over it, and reports. The pipe closes only once both have exited.
+import { startParentGuard } from "./parentGuard.ts";
+
+const platform = HostProcess.Platform.defaultValue();
+const systemRoot = HostProcess.Environment.defaultValue().SystemRoot;
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+// A stand-in mover: starts the guard, then a stand-in engine sharing the test's output pipe whose
+// own child outlives it, arms the guard, and reports once the engine itself has exited. The pipe
+// closes only once every one of them has exited.
 const parentScript = (guardModule: string) => `
 import * as ChildProcess from "node:child_process";
-import { armParentGuard } from ${JSON.stringify(guardModule)};
-const engine = ChildProcess.spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], {
-  stdio: ["ignore", "inherit", "ignore"],
-  detached: process.platform !== "win32",
-});
-engine.on("spawn", () => {
-  armParentGuard({ enginePid: engine.pid, platform: process.platform, systemRoot: process.env.SystemRoot });
-  process.stdout.write("armed\\n");
-});
+import { startParentGuard } from ${JSON.stringify(guardModule)};
+const guard = await startParentGuard({ platform: process.platform, systemRoot: process.env.SystemRoot });
+const engine = ChildProcess.spawn(
+  process.execPath,
+  ["-e", 'require("node:child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], { stdio: ["ignore", "inherit", "ignore"] }).on("spawn", () => process.exit(0))'],
+  { stdio: ["ignore", "inherit", "ignore"], detached: process.platform !== "win32" },
+);
+engine.on("spawn", () => guard.arm(engine.pid));
+engine.on("exit", () => process.stdout.write("armed\\n"));
 setInterval(() => {}, 1 << 30);
 `;
 
-describe("armParentGuard", () => {
-  it.live("stops the engine when the process that started it is killed outright", () =>
+describe("startParentGuard", () => {
+  it.live("stops the engine's whole tree when the mover is killed outright", () =>
     Effect.promise(async () => {
       const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "parent-guard-"));
       try {
@@ -47,11 +62,45 @@ describe("armParentGuard", () => {
           }),
         );
         parent.kill("SIGKILL");
-        // Ends only when the stand-in engine, which also holds the pipe, has exited.
+        // Ends only when the engine's surviving child, which also holds the pipe, has exited.
         await closed;
         expect(output).toBe("armed\n");
       } finally {
         NodeFS.rmSync(dir, { recursive: true, force: true });
+      }
+    }),
+  );
+
+  it.live("fails before any engine starts when the guard cannot run", () =>
+    Effect.promise(async () => {
+      const error = await startParentGuard({
+        platform,
+        systemRoot: "Z:\\missing",
+        shell: "/missing/sh",
+      }).then(
+        () => undefined,
+        (cause: unknown) => cause,
+      );
+      expect(String(error)).toContain("guard process could not start");
+    }),
+  );
+
+  it.live("leaves the engine alone once disarmed", () =>
+    Effect.promise(async () => {
+      const engine = NodeChildProcess.spawn(
+        process.execPath,
+        ["-e", "setInterval(() => {}, 1 << 30)"],
+        { stdio: "ignore", detached: platform !== "win32" },
+      );
+      try {
+        await new Promise((resolve) => engine.once("spawn", resolve));
+        const guard = await startParentGuard({ platform, systemRoot });
+        await guard.arm(engine.pid!);
+        guard.disarm();
+        await guard.closed;
+        expect(alive(engine.pid!)).toBe(true);
+      } finally {
+        engine.kill("SIGKILL");
       }
     }),
   );
