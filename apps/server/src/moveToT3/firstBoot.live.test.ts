@@ -293,14 +293,28 @@ describe("first boot on the published stock engine", () => {
           worktrees: git(home.repo, "worktree", "list", "--porcelain"),
           styal: treeDigest(home.styalHome),
         });
-        // Control: a bare `git` started in the repository does run the recording one there, so
-        // the checks below would see stock do the same.
+        // Controls: a bare `git` started in the repository runs the recording one there, unless
+        // the starting process has NoDefaultCurrentDirectoryInExePath set, as the engine does.
         if (windows) {
-          NodeChildProcess.spawnSync(
-            "git",
-            ["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            { cwd: home.repo, env: { SystemRoot: environment.SystemRoot, PATH: home.bin } },
-          );
+          const bareGit = (switchedOff: boolean) =>
+            NodeChildProcess.spawnSync(
+              process.execPath,
+              [
+                "-e",
+                'require("node:child_process").spawnSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"])',
+              ],
+              {
+                cwd: home.repo,
+                env: {
+                  SystemRoot: environment.SystemRoot,
+                  PATH: home.bin,
+                  ...(switchedOff ? { NoDefaultCurrentDirectoryInExePath: "1" } : {}),
+                },
+              },
+            );
+          bareGit(true);
+          expect(NodeFS.existsSync(home.calls)).toBe(false);
+          bareGit(false);
           expect(NodeFS.readFileSync(home.calls, "utf8")).toContain(
             "repo-local git --path-format=absolute",
           );
