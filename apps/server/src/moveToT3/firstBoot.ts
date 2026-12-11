@@ -785,7 +785,9 @@ export const firstBootStock = Effect.fn("moveToT3.firstBootStock")(
     const tmpDir = yield* Effect.acquireRelease(
       fs.makeTempDirectory({ directory: tmpParent, prefix: "styal-move-" }),
       (dir) =>
-        engineState.confirmed ? Effect.ignore(fs.remove(dir, { recursive: true })) : Effect.void,
+        engineState.confirmed
+          ? Effect.ignore(fs.remove(dir, { recursive: true }))
+          : Effect.sync(() => log(`Kept its temporary folder, which it may still use: ${dir}`)),
     );
     const env = engineEnvironment({ platform, stageDir, tmpDir, systemRoot });
     for (const dir of [env.HOME, env.PATH, env.T3CODE_RESOURCE_MONITOR_PATH])

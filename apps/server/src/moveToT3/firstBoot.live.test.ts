@@ -449,11 +449,6 @@ describe("first boot on the published stock engine", () => {
             log: () => {},
           }),
         );
-        const temps = () =>
-          new Set(
-            NodeFS.readdirSync(NodeOS.tmpdir()).filter((name) => name.startsWith("styal-move-")),
-          );
-        const tempsBefore = temps();
         const lines: string[] = [];
         const exit = yield* Effect.exit(
           firstBootStock({
@@ -475,6 +470,9 @@ describe("first boot on the published stock engine", () => {
           }),
         );
         const enginePid = Number(/as process (\d+) /.exec(lines.join("\n"))?.[1]);
+        const keptTemp = /temporary folder, which it may still use: (.+)$/mu.exec(
+          lines.join("\n"),
+        )?.[1];
         try {
           expect(String(exit)).toContain("could not be confirmed stopped");
           expect(NodeFS.existsSync(NodePath.join(unconfirmed.stageDir, STAGE_COMPLETE_FILE))).toBe(
@@ -484,15 +482,17 @@ describe("first boot on the published stock engine", () => {
             NodeFS.readFileSync(NodePath.join(unconfirmed.userdataDir, "settings.json"), "utf8"),
           );
           expect(left.providerInstances["codex-work"]).toEqual({ driver: "codex", enabled: false });
-          expect([...temps()].filter((name) => !tempsBefore.has(name))).toHaveLength(1);
+          expect(NodePath.basename(keptTemp ?? "")).toMatch(/^styal-move-/u);
+          expect(NodeFS.existsSync(keptTemp!)).toBe(true);
         } finally {
-          // Stopped by the id it was started with, as the guard would once this process ends.
-          if (windows)
-            NodeChildProcess.spawnSync("taskkill", ["/pid", String(enginePid), "/T", "/F"]);
-          else process.kill(-enginePid, "SIGKILL");
-          for (const name of temps())
-            if (!tempsBefore.has(name))
-              NodeFS.rmSync(NodePath.join(NodeOS.tmpdir(), name), { recursive: true, force: true });
+          // Stopped by the id it was started with, as the guard would once this process ends;
+          // only then is the folder it kept, and no other move's, removed.
+          const stopped = windows
+            ? NodeChildProcess.spawnSync("taskkill", ["/pid", String(enginePid), "/T", "/F"])
+                .status === 0
+            : process.kill(-enginePid, "SIGKILL");
+          if (stopped && keptTemp?.includes("styal-move-"))
+            NodeFS.rmSync(keptTemp, { recursive: true, force: true });
         }
       }).pipe(
         Effect.scoped,
