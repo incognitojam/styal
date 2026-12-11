@@ -14,14 +14,6 @@ import { POSIX_GUARD_SCRIPT, startParentGuard } from "./parentGuard.ts";
 
 const platform = HostProcess.Platform.defaultValue();
 const systemRoot = HostProcess.Environment.defaultValue().SystemRoot;
-const alive = (pid: number) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
 const idle = ["-e", "setInterval(() => {}, 1 << 30)"];
 
 /**
@@ -101,23 +93,25 @@ describe("startParentGuard", () => {
     }),
   );
 
-  it.live("leaves the engine alone once disarmed, and ends when abandoned", () =>
+  it.live("answers each arming, and ends when disarmed or abandoned", () =>
     Effect.promise(async () => {
       const guard = await startParentGuard({ platform, systemRoot });
       const engine = guard.spawnEngine(process.execPath, idle, {
         stdio: ["ignore", "ignore", "ignore"],
       });
+      const exited = new Promise((resolve) => engine.once("exit", resolve));
       try {
         await new Promise((resolve) => engine.once("spawn", resolve));
         await guard.arm(engine.pid!);
         // The answer has already arrived; asking again must not wait for another.
         await guard.arm(engine.pid!);
-        guard.disarm();
-        await guard.closed;
-        expect(alive(engine.pid!)).toBe(true);
       } finally {
         engine.kill("SIGKILL");
       }
+      await exited;
+      guard.disarm();
+      await guard.closed;
+      expect(guard.ended()).toBe(false);
       const unused = await startParentGuard({ platform, systemRoot });
       unused.abandon();
       await unused.closed;

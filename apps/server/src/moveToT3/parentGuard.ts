@@ -41,7 +41,7 @@ export interface ParentGuard {
   ) => NodeChildProcess.ChildProcess;
   /** Resolves once the guard has confirmed it watches `enginePid`. */
   readonly arm: (enginePid: number) => Promise<void>;
-  /** Releases the guard. Only once the engine's exit is confirmed. */
+  /** Releases the guard once the engine's exit is confirmed; on Windows it ends what is left in its job. */
   readonly disarm: () => void;
   /** Ends the guard when no engine was started. */
   readonly abandon: () => void;
