@@ -23,6 +23,7 @@ import * as BootService from "./bootService.ts";
 import { pinnedRuntimePaths } from "./pinnedRuntime.ts";
 import {
   disabledServiceTask,
+  MOVED_MARKER_FILE,
   parseServiceState,
   serviceTaskIsDisabled,
   SERVICE_ENV_FILE,
@@ -180,10 +181,18 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
     /** The user bus is found only through `XDG_RUNTIME_DIR`, as without a login session. */
     busNeedsRuntimeDir: boolean;
     lingerStartsManager: boolean;
-    enabled: boolean;
+    /** What `is-enabled` prints instead of what the unit's start links say. */
+    enablement?: string;
     active: boolean;
+    /** A unit waiting out `Restart=`: `is-active` prints `activating` and fails. */
+    restarting?: boolean;
+    /** Whether launchd has the agent loaded. */
+    loaded: boolean;
+    launchdDisabled: boolean;
     /** A Windows launcher: it holds its lock until its task ends. */
     launcher?: { readonly close: () => void };
+    /** The lock a launcher that `schtasks /Run` starts takes. */
+    launcherLock?: string;
     /** Task Scheduler's own copy of the task. */
     task?: { xml: string; enabled: boolean };
   } = {
@@ -192,9 +201,24 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
     managerReachable: true,
     busNeedsRuntimeDir: false,
     lingerStartsManager: true,
-    enabled: true,
     active: true,
+    loaded: true,
+    launchdDisabled: false,
   };
+  // Enablement is the unit's start links, as systemd reads it.
+  const links = Effect.fn("test.boot_service_links")(function* () {
+    if (!(yield* fs.exists(managerUnitDir))) return [];
+    const found: Array<{ path: string; target: string }> = [];
+    for (const entry of yield* fs.readDirectory(managerUnitDir)) {
+      const link = path.join(managerUnitDir, entry, "styal.service");
+      const target = yield* fs.readLink(link).pipe(Effect.option);
+      if (target._tag === "Some") found.push({ path: link, target: target.value });
+    }
+    return found;
+  });
+  const unlinkAll = Effect.fn("test.boot_service_unlink_all")(function* () {
+    for (const link of yield* links()) yield* fs.remove(link.path);
+  });
   const runner = ProcessRunner.ProcessRunner.of({
     run: Effect.fn("test.run_boot_service_command")(function* (
       input: ProcessRunner.ProcessRunInput,
@@ -208,7 +232,32 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
         control.linger = "yes";
         control.managerReachable ||= control.lingerStartsManager;
       }
-      if (!failed && command === "systemctl --user enable styal.service") control.enabled = true;
+      const unitPath = path.join(managerUnitDir, "styal.service");
+      if (
+        !failed &&
+        command === "systemctl --user enable styal.service" &&
+        (yield* fs.exists(unitPath)) &&
+        (yield* links()).length === 0
+      ) {
+        yield* fs.makeDirectory(path.join(managerUnitDir, "default.target.wants"), {
+          recursive: true,
+        });
+        yield* fs.symlink(
+          unitPath,
+          path.join(managerUnitDir, "default.target.wants", "styal.service"),
+        );
+      }
+      const enablement =
+        control.enablement ?? ((yield* links()).length > 0 ? "enabled" : "disabled");
+      if (!failed && input.command === "launchctl" && input.args[0] === "disable") {
+        control.launchdDisabled = true;
+      }
+      if (!failed && input.command === "launchctl" && input.args[0] === "enable") {
+        control.launchdDisabled = false;
+      }
+      const refused =
+        (command.startsWith("launchctl bootstrap ") && control.launchdDisabled) ||
+        (command.startsWith("schtasks /Run ") && control.task?.enabled === false);
       const taskMissing =
         input.command === "schtasks" && input.args[0] !== "/Create" && control.task === undefined;
       if (input.command === "schtasks" && !failed) {
@@ -220,15 +269,34 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
           control.task.enabled = input.args.includes("/ENABLE");
         }
         if (input.args[0] === "/Delete") delete control.task;
-        if (input.args[0] === "/End") control.launcher?.close();
+        if (input.args[0] === "/End") {
+          control.launcher?.close();
+          delete control.launcher;
+        }
+        if (input.args[0] === "/Run" && !refused && control.launcherLock !== undefined) {
+          const launcher = new NodeSqlite.DatabaseSync(control.launcherLock);
+          launcher.exec("BEGIN EXCLUSIVE");
+          control.launcher = launcher;
+        }
       }
-      if (!failed && command === "systemctl --user restart styal.service") control.active = true;
+      if (
+        !failed &&
+        (command === "systemctl --user restart styal.service" ||
+          command === "systemctl --user start styal.service")
+      )
+        control.active = true;
       // The manager loads units only from its own unit directory.
       const unitOutsideManager =
         command === "systemctl --user enable styal.service" &&
         !(yield* fs.exists(path.join(managerUnitDir, "styal.service")));
       // A timed-out stop may still stop the service.
       if (command === "systemctl --user stop styal.service") control.active = false;
+      if (!failed && command.startsWith("launchctl bootout ")) control.loaded = false;
+      if (!failed && !refused && command.startsWith("launchctl bootstrap ")) control.loaded = true;
+      if (!failed && command === "systemctl --user disable --now styal.service") {
+        yield* unlinkAll();
+        control.active = false;
+      }
       if (
         control.stateAfterStop !== undefined &&
         (command === "systemctl --user stop styal.service" ||
@@ -258,15 +326,22 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
                 : input.command === "loginctl" && input.args[0] === "show-user"
                   ? `${control.linger ?? ""}\n`
                   : input.args[1] === "is-enabled"
-                    ? control.enabled
-                      ? "enabled\n"
-                      : "disabled\n"
-                    : "",
+                    ? `${enablement}\n`
+                    : input.args[1] === "is-active"
+                      ? control.restarting === true
+                        ? "activating\n"
+                        : control.active
+                          ? "active\n"
+                          : "inactive\n"
+                      : input.args[0] === "print-disabled"
+                        ? `disabled services = {\n\t"com.apple.other" => enabled\n\t"build.styal.app.service" => ${control.launchdDisabled ? "disabled" : "enabled"}\n}\n`
+                        : "",
         stderr: "",
         code: ChildProcessSpawner.ExitCode(
           taskMissing && input.args.includes("/HRESULT")
             ? 0x80070002
             : failed ||
+                refused ||
                 taskMissing ||
                 unitOutsideManager ||
                 ((command === "systemctl --user show-environment" || input.command === "busctl") &&
@@ -275,8 +350,10 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
                 (input.command === "loginctl" &&
                   input.args[0] === "show-user" &&
                   control.linger === undefined) ||
-                (input.args[1] === "is-active" && !control.active) ||
-                (input.args[1] === "is-enabled" && !control.enabled)
+                (input.args[1] === "is-active" &&
+                  (!control.active || control.restarting === true)) ||
+                (input.command === "launchctl" && input.args[0] === "print" && !control.loaded) ||
+                (input.args[1] === "is-enabled" && ["disabled", "masked"].includes(enablement))
               ? 1
               : 0,
         ),
@@ -360,6 +437,9 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
     timeouts,
     control,
     runtime,
+    links,
+    unlinkAll,
+    managerUnitDir,
   };
 });
 
@@ -421,7 +501,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
 
   it.effect("enables lingering before installing and repairs stopped or disabled services", () =>
     Effect.gen(function* () {
-      const { service, commands, control } = yield* makeHarness();
+      const { service, commands, control, unlinkAll } = yield* makeHarness();
       control.linger = "no";
       yield* service.install();
       expect(control.linger).toBe("yes");
@@ -429,7 +509,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
         commands.indexOf("systemctl --user daemon-reload"),
       );
 
-      control.enabled = false;
+      yield* unlinkAll();
       control.active = false;
       expect(yield* service.status).toMatchObject({
         current: false,
@@ -1166,7 +1246,7 @@ process.disconnect();
 
   it.effect("pauses only this home's running service for maintenance, even when it fails", () =>
     Effect.gen(function* () {
-      const { service, commands, control, makeService } = yield* makeHarness();
+      const { service, commands, control, makeService, links, unlinkAll } = yield* makeHarness();
       yield* service.install();
       const failure = yield* service
         .withStopped(Effect.failSync(() => (control.active ? "running" : "repair failed")))
@@ -1203,17 +1283,16 @@ process.disconnect();
         "systemctl --user restart styal.service",
       ]);
       expect(control.active).toBe(true);
-      control.enabled = false;
+      yield* unlinkAll();
       yield* service.withStopped(Effect.void);
-      expect(control).toMatchObject({ active: true, enabled: false });
+      expect(control.active).toBe(true);
+      expect(yield* links()).toEqual([]);
       control.active = false;
-      control.enabled = false;
       commands.length = 0;
       yield* service.withStopped(Effect.sync(() => commands.push("repair")));
       expect(commands).toContain("systemctl --user stop styal.service");
       expect(commands).not.toContain("systemctl --user restart styal.service");
       expect(control.active).toBe(false);
-      control.enabled = true;
       control.active = true;
 
       const fs = yield* FileSystem.FileSystem;
@@ -1265,6 +1344,20 @@ process.disconnect();
         "systemctl --user daemon-reload",
         "systemctl --user restart styal.service",
       ]);
+    }),
+  );
+
+  it.effect("restart leaves the service of a home moved to T3 Code off", () =>
+    Effect.gen(function* () {
+      const { service, fs, baseDir, commands } = yield* makeHarness();
+      yield* service.install();
+      yield* fs.writeFileString(`${baseDir}/userdata/${MOVED_MARKER_FILE}`, "{}\n");
+      commands.length = 0;
+
+      const error = yield* service.restart.pipe(Effect.flip);
+      expect(error._tag).toBe("MovedToT3Error");
+      expect(CliError.getUserMessage(error)).toBe(error.message);
+      expect(commands).toEqual([]);
     }),
   );
 
@@ -1458,6 +1551,181 @@ process.disconnect();
           "systemctl --user restart styal.service",
         ]);
       }
+    }),
+  );
+
+  it.effect.each(["linux", "darwin", "win32"] as const)(
+    "suspends this home's service through a reboot for a move, and resumes it, on %s",
+    (platform) =>
+      Effect.gen(function* () {
+        const { service, commands, control, makeService, unlinkAll, managerUnitDir } =
+          yield* makeHarness(platform);
+        const plan = yield* service.install();
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const otherHome = yield* fs.makeTempDirectoryScoped({ prefix: "styal-move-other-" });
+        const other = yield* makeService(undefined, "1.2.3", otherHome);
+        const ofService = () => commands.filter((command) => !/ (is-|print|\/Query)/.test(command));
+        const lock = serviceLauncherLockPath(plan.baseDir);
+        control.launcherLock = lock;
+        yield* Effect.addFinalizer(() => Effect.sync(() => control.launcher?.close()));
+
+        expect(yield* other.snapshot).toBeUndefined();
+        commands.length = 0;
+        yield* other.suspend({ enabled: true, running: true });
+        yield* other.resume({ enabled: true, running: true });
+        expect(ofService()).toEqual([]);
+
+        const target = "gui/501/build.styal.app.service";
+        const task = "/TN styal-PC-theo";
+        const setState = Effect.fn("test.set_service_state")(function* (
+          enabled: boolean,
+          running: boolean,
+        ) {
+          if (platform === "linux") {
+            yield* unlinkAll();
+            // A link made by hand, which `systemctl enable` would not recreate.
+            for (const wants of enabled ? ["default.target.wants", "custom.target.wants"] : []) {
+              yield* fs.makeDirectory(path.join(managerUnitDir, wants), { recursive: true });
+              yield* fs.symlink(plan.unitPath, path.join(managerUnitDir, wants, "styal.service"));
+            }
+            control.active = running;
+          } else if (platform === "darwin") {
+            control.launchdDisabled = !enabled;
+            control.loaded = running;
+          } else {
+            control.task = { xml: control.task?.xml ?? "", enabled };
+            control.launcher?.close();
+            delete control.launcher;
+            if (running) {
+              const launcher = new NodeSqlite.DatabaseSync(lock);
+              launcher.exec("BEGIN EXCLUSIVE");
+              control.launcher = launcher;
+            }
+          }
+        });
+        const expected = (enabled: boolean, running: boolean) =>
+          platform === "linux"
+            ? {
+                suspend: [
+                  ...(enabled ? ["systemctl --user daemon-reload"] : []),
+                  ...(running ? ["systemctl --user stop styal.service"] : []),
+                ],
+                resume: [
+                  ...(enabled || running ? ["systemctl --user daemon-reload"] : []),
+                  ...(running ? ["systemctl --user start styal.service"] : []),
+                ],
+              }
+            : platform === "darwin"
+              ? {
+                  suspend: [
+                    ...(enabled ? [`launchctl disable ${target}`] : []),
+                    ...(running ? [`launchctl bootout --wait ${target}`] : []),
+                  ],
+                  // launchd refuses to load a disabled agent.
+                  resume: [
+                    ...(enabled || running ? [`launchctl enable ${target}`] : []),
+                    ...(running ? [`launchctl bootstrap gui/501 ${plan.unitPath}`] : []),
+                    ...(enabled ? [] : [`launchctl disable ${target}`]),
+                  ],
+                }
+              : {
+                  suspend: [
+                    ...(enabled ? [`schtasks /Change ${task} /DISABLE`] : []),
+                    ...(running ? [`schtasks /End ${task}`] : []),
+                  ],
+                  resume: [
+                    ...(enabled || running ? [`schtasks /Change ${task} /ENABLE`] : []),
+                    ...(running ? [`schtasks /Run ${task}`] : []),
+                    ...(enabled ? [] : [`schtasks /Change ${task} /DISABLE`]),
+                  ],
+                };
+
+        for (const [enabled, running] of [
+          [true, true],
+          [true, false],
+          [false, true],
+          [false, false],
+        ] as const) {
+          yield* setState(enabled, running);
+          const before = yield* service.snapshot;
+          expect(before).toMatchObject({ enabled, running });
+          if (platform === "linux") expect(before?.links).toHaveLength(enabled ? 2 : 0);
+          if (before === undefined) return;
+
+          commands.length = 0;
+          yield* service.suspend(before);
+          expect(ofService()).toEqual(expected(enabled, running).suspend);
+          expect(yield* service.snapshot).toMatchObject({ enabled: false, running: false });
+
+          commands.length = 0;
+          yield* service.resume(before);
+          expect(ofService()).toEqual(expected(enabled, running).resume);
+          expect(yield* service.snapshot).toEqual(before);
+          yield* service.resume(before);
+          expect(yield* service.snapshot).toEqual(before);
+
+          // Interrupted after it stopped the service starting by itself, or mid-resume, where
+          // launchd and Task Scheduler start a disabled service by enabling it for the start.
+          for (const [partlyEnabled, partlyRunning] of [
+            [false, running],
+            [enabled, false],
+            ...(platform === "linux" ? [] : ([[true, running]] as const)),
+          ] as const) {
+            yield* setState(partlyEnabled, partlyRunning);
+            yield* service.resume(before);
+            expect(yield* service.snapshot).toEqual(before);
+          }
+        }
+      }),
+  );
+
+  it.effect("suspends only a systemd service it can restore exactly", () =>
+    Effect.gen(function* () {
+      const { service, control, links, unlinkAll, fs } = yield* makeHarness();
+      const plan = yield* service.install();
+
+      control.restarting = true;
+      expect(yield* service.snapshot).toMatchObject({ enabled: true, running: true });
+      control.restarting = false;
+
+      for (const enablement of ["linked", "static", "masked", "enabled-runtime", "indirect"]) {
+        control.enablement = enablement;
+        expect(yield* service.snapshot.pipe(Effect.flip)).toMatchObject({
+          _tag: "BootServiceCustomSetupError",
+        });
+      }
+      // Enabled through links somewhere the move cannot see.
+      control.enablement = "enabled";
+      yield* unlinkAll();
+      expect(yield* service.snapshot.pipe(Effect.flip)).toMatchObject({
+        _tag: "BootServiceCustomSetupError",
+      });
+      delete control.enablement;
+
+      yield* service.install();
+      const before = yield* service.snapshot;
+      if (before === undefined) return expect.unreachable();
+      yield* service.suspend(before);
+      const [link] = before.links ?? [];
+      if (link === undefined) return expect.unreachable();
+      yield* fs.writeFileString(link.path, "someone else's\n");
+      expect(yield* service.resume(before).pipe(Effect.flip)).toMatchObject({
+        _tag: "BootServiceCustomSetupError",
+      });
+      yield* fs.remove(link.path);
+      yield* service.resume(before);
+      expect(yield* links()).toEqual(before.links);
+
+      // An unreadable unit is not a missing one.
+      const unit = yield* fs.readFileString(plan.unitPath);
+      yield* fs.remove(plan.unitPath);
+      yield* fs.makeDirectory(plan.unitPath);
+      expect(yield* service.snapshot.pipe(Effect.flip)).toMatchObject({
+        _tag: "BootServiceCommandError",
+      });
+      yield* fs.remove(plan.unitPath, { recursive: true });
+      yield* fs.writeFileString(plan.unitPath, unit);
     }),
   );
 

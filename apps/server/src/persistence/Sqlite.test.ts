@@ -8,16 +8,24 @@ import type * as NodeWorkerThreads from "node:worker_threads";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import { SERVER_EXIT_CODE_STATE_DIR_OWNED } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Runtime from "effect/Runtime";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 import { vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
+import {
+  MOVE_FENCE_FILE,
+  MOVED_MARKER_FILE,
+  MoveInProgressError,
+  MovedToT3Error,
+} from "../moveToT3/marker.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import {
@@ -348,6 +356,49 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("layerCliConfig",
       if (opened._tag === "Failure") {
         assert.instanceOf(opened.failure, SqlitePersistence.ServerOwnsDatabaseError);
       }
+    }).pipe(Effect.scoped, Effect.provide(layerT3Home)),
+  );
+
+  it.effect(
+    "opens nothing in a home moved to T3 Code, with the exit code supervisors stop on",
+    () =>
+      Effect.gen(function* () {
+        const { baseDir, stateDir, dbPath } = yield* ServerConfig.ServerConfig;
+        // Another styal home moved this data; this home's userdata links to the same folder.
+        const moved = NodePath.join(baseDir, "other-home", "userdata");
+        NodeFS.mkdirSync(moved, { recursive: true });
+        NodeFS.rmSync(stateDir, { recursive: true, force: true });
+        NodeFS.symlinkSync(moved, stateDir, "junction");
+        NodeFS.writeFileSync(NodePath.join(moved, MOVED_MARKER_FILE), "{}");
+
+        const opened = yield* Effect.void.pipe(
+          Effect.provide(SqlitePersistence.layerCliConfig),
+          Effect.result,
+        );
+
+        assert.equal(opened._tag, "Failure");
+        if (opened._tag === "Failure") {
+          assert.instanceOf(opened.failure, MovedToT3Error);
+          assert.equal(opened.failure[Runtime.errorExitCode], SERVER_EXIT_CODE_STATE_DIR_OWNED);
+        }
+        assert.isFalse(NodeFS.existsSync(dbPath));
+      }).pipe(Effect.scoped, Effect.provide(layerT3Home)),
+  );
+
+  it.effect("opens nothing while `styal move-to-t3` copies the home", () =>
+    Effect.gen(function* () {
+      const { stateDir, dbPath } = yield* ServerConfig.ServerConfig;
+      NodeFS.mkdirSync(stateDir, { recursive: true });
+      const mover = new NodeSqlite.DatabaseSync(NodePath.join(stateDir, MOVE_FENCE_FILE));
+      mover.exec("PRAGMA journal_mode = MEMORY; BEGIN EXCLUSIVE;");
+      const opened = yield* Effect.void.pipe(
+        Effect.provide(SqlitePersistence.layerCliConfig),
+        Effect.result,
+      );
+      mover.close();
+      assert.equal(opened._tag, "Failure");
+      if (opened._tag === "Failure") assert.instanceOf(opened.failure, MoveInProgressError);
+      assert.isFalse(NodeFS.existsSync(dbPath));
     }).pipe(Effect.scoped, Effect.provide(layerT3Home)),
   );
 

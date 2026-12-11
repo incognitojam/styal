@@ -16,6 +16,7 @@ import * as Schema from "effect/Schema";
 
 import { CLI_RELEASE_BASE_URL_ENV } from "@t3tools/shared/cliRelease";
 
+import { MovedToT3Error } from "../moveToT3/marker.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { acquireServiceSelectionLock } from "./serviceSelectionLock.ts";
 import {
@@ -34,6 +35,7 @@ import {
   PinnedRuntimeInstallError,
 } from "./pinnedRuntime.ts";
 import {
+  MOVED_MARKER_FILE,
   SERVICE_LAUNCHER_PROTOCOL,
   SERVICE_RESTART_PENDING_FILE,
   SERVICE_STATE_FILE,
@@ -319,6 +321,20 @@ function systemdManager(input: {
       args: ["--user", "enable", BOOT_SERVICE_UNIT_FILE],
     },
   ];
+  const disableNow = {
+    step: "stopping the service",
+    command: "systemctl",
+    args: ["--user", "disable", "--now", BOOT_SERVICE_UNIT_FILE],
+    timeout: STOP_STEP_TIMEOUT,
+  };
+  const activate = [
+    ...prepareActivation,
+    {
+      step: "starting the service",
+      command: "systemctl",
+      args: ["--user", "restart", BOOT_SERVICE_UNIT_FILE],
+    },
+  ];
   return {
     kind: "systemd",
     unitPath,
@@ -331,14 +347,7 @@ function systemdManager(input: {
         timeout: STOP_STEP_TIMEOUT,
       },
     ],
-    activate: [
-      ...prepareActivation,
-      {
-        step: "starting the service",
-        command: "systemctl",
-        args: ["--user", "restart", BOOT_SERVICE_UNIT_FILE],
-      },
-    ],
+    activate,
     restart: [
       {
         step: "reloading restored systemd user units",
@@ -360,14 +369,7 @@ function systemdManager(input: {
         args: ["--user", "restart", "--no-block", BOOT_SERVICE_UNIT_FILE],
       },
     ],
-    deactivate: [
-      {
-        step: "stopping the service",
-        command: "systemctl",
-        args: ["--user", "disable", "--now", BOOT_SERVICE_UNIT_FILE],
-        timeout: STOP_STEP_TIMEOUT,
-      },
-    ],
+    deactivate: [disableNow],
     finalize: [
       {
         step: "reloading systemd user units",
@@ -388,6 +390,27 @@ function launchdManager(input: {
   const domainTarget = `gui/${input.uid}`;
   const serviceTarget = `${domainTarget}/${BOOT_SERVICE_LAUNCHD_LABEL}`;
   // Unloaded jobs may reject bootout/enable. Bootstrap starts RunAtLoad/KeepAlive jobs; kickstart would restart them.
+  const bootout = {
+    step: "stopping the service",
+    command: "launchctl",
+    args: ["bootout", "--wait", serviceTarget],
+    optional: true,
+    timeout: STOP_STEP_TIMEOUT,
+  };
+  const activate = [
+    // A persisted `launchctl disable` override refuses bootstrap; clear it.
+    {
+      step: "enabling the launch agent",
+      command: "launchctl",
+      args: ["enable", serviceTarget],
+      optional: true,
+    },
+    {
+      step: "starting the service",
+      command: "launchctl",
+      args: ["bootstrap", domainTarget, unitPath],
+    },
+  ];
   return {
     kind: "launchd",
     unitPath,
@@ -406,20 +429,7 @@ function launchdManager(input: {
         timeout: STOP_STEP_TIMEOUT,
       },
     ],
-    activate: [
-      // A persisted `launchctl disable` override refuses bootstrap; clear it.
-      {
-        step: "enabling the launch agent",
-        command: "launchctl",
-        args: ["enable", serviceTarget],
-        optional: true,
-      },
-      {
-        step: "starting the service",
-        command: "launchctl",
-        args: ["bootstrap", domainTarget, unitPath],
-      },
-    ],
+    activate,
     restart: [
       {
         step: "restarting the service after a failed update",
@@ -428,15 +438,7 @@ function launchdManager(input: {
       },
     ],
     // Persisted launchctl disable overrides would block reinstall.
-    deactivate: [
-      {
-        step: "stopping the service",
-        command: "launchctl",
-        args: ["bootout", "--wait", serviceTarget],
-        optional: true,
-        timeout: STOP_STEP_TIMEOUT,
-      },
-    ],
+    deactivate: [bootout],
     finalize: [],
   };
 }
@@ -472,6 +474,14 @@ function schtasksManager(input: {
     args: ["/Create", "/XML", unitPath, ...task, "/F"],
   };
   const run = { step: "starting the service", command: "schtasks", args: ["/Run", ...task] };
+  const restart = [
+    {
+      step: "enabling the scheduled task",
+      command: "schtasks",
+      args: ["/Change", ...task, "/ENABLE"],
+    },
+    { ...run, step: "restarting the service after a failed update" },
+  ];
   const stop: ReadonlyArray<BootServiceStep> = [
     { step: "disabling the scheduled task", run: input.steps.disable },
     {
@@ -492,14 +502,7 @@ function schtasksManager(input: {
     stop,
     // Registration also enables the task.
     activate: [register, run],
-    restart: [
-      {
-        step: "enabling the scheduled task",
-        command: "schtasks",
-        args: ["/Change", ...task, "/ENABLE"],
-      },
-      { ...run, step: "restarting the service after a failed update" },
-    ],
+    restart,
     // Ending the task kills only its console host; the launcher sees the console close and
     // stops gracefully while the replacement waits for its lock.
     handoff: [
@@ -728,8 +731,19 @@ export class BootServiceOtherBaseDirError extends Schema.TaggedError<BootService
   }
 }
 
+/** The service is set up in a way that suspending and resuming it could not restore exactly. */
+export class BootServiceCustomSetupError extends Schema.TaggedError<BootServiceCustomSetupError>()(
+  "BootServiceCustomSetupError",
+  { detail: Schema.String },
+) {
+  override get message(): string {
+    return `styal's background service has a custom setup that could not be restored exactly afterwards: ${this.detail}`;
+  }
+}
+
 export type BootServiceError =
   | BootServiceUnsupportedError
+  | BootServiceCustomSetupError
   | BootServiceOtherBaseDirError
   | BootServiceCommandError
   | BootServiceInstallError
@@ -737,6 +751,19 @@ export type BootServiceError =
   | BootServiceUpdatePendingError
   | BootServiceDowngradeRefusedError
   | BootServiceMigrationRestartRequiredError;
+
+/** How this home's service starts and runs, so a suspend can be undone exactly. */
+export const ServiceSnapshot = Schema.Struct({
+  /** Starts by itself: at login (systemd links, launchd not disabled) or on its trigger (Windows task enabled). */
+  enabled: Schema.Boolean,
+  /** Running now, or loaded/waiting to restart. */
+  running: Schema.Boolean,
+  /** systemd only: the enablement symlinks to recreate exactly, as found before suspending. */
+  links: Schema.optional(
+    Schema.Array(Schema.Struct({ path: Schema.String, target: Schema.String })),
+  ),
+});
+export type ServiceSnapshot = typeof ServiceSnapshot.Type;
 
 export interface BootServiceStatus {
   readonly supported: boolean;
@@ -771,12 +798,14 @@ export class BootService extends Context.Service<
       readonly start?: boolean;
     }) => Effect.Effect<BootServicePlan, BootServiceError>;
     /**
-     * Only when the unit serves this base dir: the unit name is per user, so
-     * another home's service is left alone, which resolves `skipped`. From
-     * inside the service the restart can only be `queued` with the service
-     * manager, since the stop ends this process.
+     * Only for this base dir's unit; another home's resolves `skipped`. From inside the service it
+     * can only be `queued`, since the stop ends this process. Refuses a moved home, whose service
+     * `styal move-to-t3` turned off.
      */
-    readonly restart: Effect.Effect<"restarted" | "queued" | "skipped", BootServiceError>;
+    readonly restart: Effect.Effect<
+      "restarted" | "queued" | "skipped",
+      BootServiceError | MovedToT3Error
+    >;
     /**
      * Runs the operation with this home's service stopped; other homes are left alone.
      * Restores a previously enabled or loaded service even if stopping failed.
@@ -787,6 +816,15 @@ export class BootService extends Context.Service<
     ) => Effect.Effect<A, E | BootServiceError, R>;
     readonly uninstall: Effect.Effect<boolean, BootServiceError>;
     readonly status: Effect.Effect<BootServiceStatus, BootServiceError>;
+    /**
+     * For moving this home's data away: how this home's service starts and runs. `undefined`
+     * when no unit for this home is installed; another home's unit is left alone.
+     */
+    readonly snapshot: Effect.Effect<ServiceSnapshot | undefined, BootServiceError>;
+    /** Stops what the snapshot found on, so it stays stopped even after a reboot, until `resume`. */
+    readonly suspend: (snapshot: ServiceSnapshot) => Effect.Effect<void, BootServiceError>;
+    /** Returns the service to the snapshot; repeating it, even after a crash, is harmless. */
+    readonly resume: (snapshot: ServiceSnapshot) => Effect.Effect<void, BootServiceError>;
   }
 >()("@styal/cli/cloud/bootService") {}
 
@@ -1453,6 +1491,10 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
   });
 
   const restart: BootService["Service"]["restart"] = Effect.gen(function* () {
+    const stateDir = path.join(input.baseDir, "userdata");
+    if (yield* fs.exists(path.join(stateDir, MOVED_MARKER_FILE))) {
+      return yield* new MovedToT3Error({ stateDir });
+    }
     const manager = yield* requireManager;
     const unit = yield* fs.readFileString(unitPath).pipe(Effect.option);
     if (Option.isNone(unit)) return "skipped" as const;
@@ -1482,45 +1524,62 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     Effect.withSpan("cloud.boot_service.restart"),
   );
 
+  /** This home's installed unit; the unit name is per user, so another home's is left alone. */
+  const thisHomeUnit = Effect.gen(function* () {
+    if (detectedManager === undefined) return Option.none();
+    const manager = detectedManager;
+    const unit = yield* fs.readFileString(unitPath).pipe(
+      Effect.asSome,
+      Effect.catchIf(
+        (error) => error.reason._tag === "NotFound",
+        () => Effect.succeed(Option.none<string>()),
+      ),
+      Effect.mapError(
+        (cause) => new BootServiceCommandError({ step: "reading the installed service", cause }),
+      ),
+    );
+    if (Option.isNone(unit)) return Option.none();
+    const installedBaseDir = bootServiceBaseDirOf(unit.value);
+    return installedBaseDir !== undefined &&
+      path.resolve(installedBaseDir) === path.resolve(input.baseDir)
+      ? Option.some({ manager, unit })
+      : Option.none();
+  });
+
+  // `is-active` misses crash-looping systemd units; launchd can be loaded without a pid.
+  // On means active, enabled, or loaded, so disabled crash loops stay stopped.
+  const serviceIsOn = (manager: BootServiceManager, unit: Option.Option<string>) =>
+    manager.kind === "systemd"
+      ? Effect.map(
+          Effect.all(
+            [
+              probe("systemctl", ["--user", "is-enabled", BOOT_SERVICE_UNIT_FILE]),
+              probe("systemctl", ["--user", "is-active", BOOT_SERVICE_UNIT_FILE]),
+            ],
+            { concurrency: "unbounded" },
+          ),
+          ([enabled, active]) => succeeded(active) || succeeded(enabled),
+        )
+      : manager.kind === "schtasks"
+        ? // A task disabled while its launcher runs was left that way by an interrupted stop.
+          Effect.map(
+            readSchtasksProblems(unit),
+            (problems) =>
+              !problems.includes("service-disabled") || !problems.includes("service-stopped"),
+          )
+        : Effect.map(
+            probe("launchctl", ["print", `gui/${uid}/${BOOT_SERVICE_LAUNCHD_LABEL}`]),
+            succeeded,
+          );
+
   const withStopped = Effect.fn("cloud.boot_service.with_stopped")(function* <A, E, R>(
     operation: Effect.Effect<A, E, R>,
   ): Effect.fn.Return<A, E | BootServiceError, R> {
-    if (detectedManager === undefined) return yield* operation;
-    const manager = detectedManager;
-    const unit = yield* fs.readFileString(unitPath).pipe(Effect.option);
-    if (Option.isNone(unit)) return yield* operation;
-    const installedBaseDir = bootServiceBaseDirOf(unit.value);
-    if (
-      installedBaseDir === undefined ||
-      path.resolve(installedBaseDir) !== path.resolve(input.baseDir)
-    ) {
-      return yield* operation;
-    }
-    // `is-active` misses crash-looping systemd units; launchd can be loaded without a pid.
-    // Always stop; restore only if previously active, enabled, or loaded,
-    // so disabled crash loops stay stopped.
-    const restore =
-      manager.kind === "systemd"
-        ? yield* Effect.map(
-            Effect.all(
-              [
-                probe("systemctl", ["--user", "is-enabled", BOOT_SERVICE_UNIT_FILE]),
-                probe("systemctl", ["--user", "is-active", BOOT_SERVICE_UNIT_FILE]),
-              ],
-              { concurrency: "unbounded" },
-            ),
-            ([enabled, active]) => succeeded(active) || succeeded(enabled),
-          )
-        : manager.kind === "schtasks"
-          ? // A task disabled while its launcher runs was left that way by an interrupted stop.
-            yield* Effect.map(
-              readSchtasksProblems(unit),
-              (problems) =>
-                !problems.includes("service-disabled") || !problems.includes("service-stopped"),
-            )
-          : succeeded(
-              yield* probe("launchctl", ["print", `gui/${uid}/${BOOT_SERVICE_LAUNCHD_LABEL}`]),
-            );
+    const target = yield* thisHomeUnit;
+    if (Option.isNone(target)) return yield* operation;
+    const { manager, unit } = target.value;
+    // Always stop; restore only a service that was on.
+    const restore = yield* serviceIsOn(manager, unit);
     return yield* Effect.acquireUseRelease(
       // Require every stop before repair when restoring, so the server releases the database.
       // Otherwise stops are best-effort; launchd rejects bootout of an unloaded job.
@@ -1617,7 +1676,252 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     Effect.withSpan("cloud.boot_service.status"),
   );
 
-  return BootService.of({ install, restart, withStopped, uninstall, status });
+  const query = (step: string, command: string, args: ReadonlyArray<string>) =>
+    runner
+      .run({ command, args, timeout: Duration.seconds(5) })
+      .pipe(Effect.mapError((cause) => new BootServiceCommandError({ step, cause })));
+  const fileStep =
+    (step: string) =>
+    <A, E>(effect: Effect.Effect<A, E>) =>
+      Effect.mapError(effect, (cause) => new BootServiceCommandError({ step, cause }));
+  const launcherIsRunning = (unit: Option.Option<string>) =>
+    Effect.tryPromise({
+      try: () => serviceLauncherIsRunning(launcherLockPath(unit)),
+      catch: (cause) => new BootServiceCommandError({ step: "checking the service", cause }),
+    });
+  const launchdTarget = `gui/${uid}/${BOOT_SERVICE_LAUNCHD_LABEL}`;
+  const launchdLoaded = Effect.map(
+    query("checking the launch agent", "launchctl", ["print", launchdTarget]),
+    (result) => result.code === 0,
+  );
+  const launchdDisabled = new RegExp(
+    `^\\s*"${BOOT_SERVICE_LAUNCHD_LABEL.replaceAll(".", "\\.")}"\\s*=>\\s*(disabled|true)\\s*$`,
+    "m",
+  );
+  const systemdEnablement = Effect.map(
+    query("checking the service", "systemctl", ["--user", "is-enabled", BOOT_SERVICE_UNIT_FILE]),
+    (result) => result.stdout.trim() || `exit code ${result.code}`,
+  );
+  const customSystemdSetup = (state: string) =>
+    new BootServiceCustomSetupError({
+      detail: `systemd reports it as '${state}', or it is enabled outside ${path.dirname(unitPath)}. Make it a plain enabled or disabled service, or remove it with \`styal service uninstall\`, then retry.`,
+    });
+
+  const snapshot: BootService["Service"]["snapshot"] = Effect.gen(function* () {
+    const target = yield* thisHomeUnit;
+    if (Option.isNone(target)) return undefined;
+    const { manager, unit } = target.value;
+    if (manager.kind === "systemd") {
+      const [active, enablement] = yield* Effect.all([
+        query("checking the service", "systemctl", ["--user", "is-active", BOOT_SERVICE_UNIT_FILE]),
+        systemdEnablement,
+      ]);
+      if (enablement !== "enabled" && enablement !== "disabled") {
+        return yield* customSystemdSetup(enablement);
+      }
+      const unitDir = path.dirname(unitPath);
+      const links: Array<{ path: string; target: string }> = [];
+      const entries = yield* fileStep("reading the service's start links")(
+        fs.readDirectory(unitDir),
+      );
+      for (const entry of [...entries].sort()) {
+        if (!/\.(wants|requires|upholds)$/.test(entry)) continue;
+        const link = path.join(unitDir, entry, BOOT_SERVICE_UNIT_FILE);
+        const linkTarget = yield* fs.readLink(link).pipe(Effect.option);
+        if (Option.isSome(linkTarget)) links.push({ path: link, target: linkTarget.value });
+      }
+      if ((enablement === "enabled") !== links.length > 0) {
+        return yield* customSystemdSetup(enablement);
+      }
+      // A unit waiting out Restart= reports `activating` and exits non-zero.
+      const state = active.stdout.trim();
+      return {
+        enabled: enablement === "enabled",
+        running: active.code === 0 || ["activating", "deactivating", "reloading"].includes(state),
+        links,
+      };
+    }
+    if (manager.kind === "launchd") {
+      const disabled = yield* query("checking the launch agent", "launchctl", [
+        "print-disabled",
+        `gui/${uid}`,
+      ]);
+      if (disabled.code !== 0) {
+        return yield* new BootServiceCommandError({
+          step: "checking the launch agent",
+          exitCode: Number(disabled.code),
+        });
+      }
+      return { enabled: !launchdDisabled.test(disabled.stdout), running: yield* launchdLoaded };
+    }
+    const task = yield* query("checking the scheduled task", "schtasks", [
+      "/Query",
+      ...windowsTask,
+      "/XML",
+    ]);
+    if (task.code !== 0) {
+      const found = yield* query("checking the scheduled task", "schtasks", [
+        "/Query",
+        ...windowsTask,
+        "/HRESULT",
+      ]);
+      if (Number(found.code) >>> 0 !== WINDOWS_TASK_NOT_FOUND) {
+        return yield* new BootServiceCommandError({
+          step: "checking the scheduled task",
+          exitCode: Number(task.code),
+        });
+      }
+    }
+    return {
+      enabled: task.code === 0 && !serviceTaskIsDisabled(task.stdout),
+      running: yield* launcherIsRunning(unit),
+    };
+  }).pipe(Effect.withSpan("cloud.boot_service.snapshot"));
+
+  const systemctl = (step: string, ...args: ReadonlyArray<string>) =>
+    ({ step, command: "systemctl", args: ["--user", ...args] }) satisfies BootServiceStep;
+  const reloadSystemd = systemctl("reloading systemd user units", "daemon-reload");
+  const launchctl = (step: string, ...args: ReadonlyArray<string>) =>
+    ({ step, command: "launchctl", args }) satisfies BootServiceStep;
+  const disableLaunchAgent = launchctl("disabling the launch agent", "disable", launchdTarget);
+  const enableLaunchAgent = launchctl("enabling the launch agent", "enable", launchdTarget);
+  const enableWindowsTask = {
+    step: "enabling the scheduled task",
+    command: "schtasks",
+    args: ["/Change", ...windowsTask, "/ENABLE"],
+  } satisfies BootServiceStep;
+  const disableWindowsTaskStep = { step: "disabling the scheduled task", run: disableWindowsTask };
+
+  // Stops it starting by itself before stopping it, and changes only what the snapshot found on.
+  const suspend = Effect.fn("cloud.boot_service.suspend")(function* (state: ServiceSnapshot) {
+    const target = yield* thisHomeUnit;
+    if (Option.isNone(target)) return;
+    const { manager } = target.value;
+    const steps: Array<BootServiceStep> = [];
+    if (manager.kind === "systemd") {
+      if ((state.links ?? []).length > 0) {
+        for (const link of state.links ?? []) {
+          const current = yield* fs.readLink(link.path).pipe(Effect.option);
+          if (Option.isSome(current) && current.value === link.target) {
+            yield* fileStep("removing the service's start links")(fs.remove(link.path));
+          }
+        }
+        yield* runSteps([reloadSystemd]);
+        if ((yield* systemdEnablement) === "enabled") return yield* customSystemdSetup("enabled");
+      }
+      if (state.running) {
+        steps.push({
+          ...systemctl("stopping the service", "stop", BOOT_SERVICE_UNIT_FILE),
+          timeout: STOP_STEP_TIMEOUT,
+        });
+      }
+    } else if (manager.kind === "launchd") {
+      if (state.enabled) steps.push(disableLaunchAgent);
+      if (state.running) {
+        steps.push({
+          step: "stopping the service",
+          // launchd rejects bootout of an agent that is no longer loaded.
+          run: runStep("stopping the service", "launchctl", ["bootout", "--wait", launchdTarget], {
+            timeout: STOP_STEP_TIMEOUT,
+          }).pipe(
+            Effect.catch((error) =>
+              Effect.flatMap(launchdLoaded, (loaded) =>
+                loaded ? Effect.fail(error) : Effect.void,
+              ),
+            ),
+            Effect.asVoid,
+          ),
+          timeout: STOP_STEP_TIMEOUT,
+        });
+      }
+    } else {
+      if (state.enabled) steps.push(disableWindowsTaskStep);
+      if (state.running) {
+        steps.push({
+          step: "stopping the service",
+          run: stopWindowsLauncher,
+          timeout: STOP_STEP_TIMEOUT,
+        });
+      }
+    }
+    yield* runSteps(steps);
+  });
+
+  // Every step checks first, so a resume after a crash in either direction ends at the snapshot.
+  const resume = Effect.fn("cloud.boot_service.resume")(function* (state: ServiceSnapshot) {
+    const target = yield* thisHomeUnit;
+    if (Option.isNone(target)) return;
+    const { manager, unit } = target.value;
+    if (manager.kind === "systemd") {
+      let recreated = false;
+      for (const link of state.links ?? []) {
+        const restored = yield* Effect.gen(function* () {
+          const current = yield* fs.readLink(link.path).pipe(Effect.option);
+          if (Option.isSome(current) && current.value === link.target) return false;
+          if (Option.isSome(current) || (yield* fs.exists(link.path))) {
+            return yield* new BootServiceCustomSetupError({
+              detail: `something else is at ${link.path}, where its start link belongs. Remove it, then run the command again.`,
+            });
+          }
+          yield* fs.makeDirectory(path.dirname(link.path), { recursive: true });
+          yield* fs.symlink(link.target, link.path);
+          return true;
+        }).pipe(
+          Effect.mapError((cause) =>
+            cause._tag === "PlatformError"
+              ? new BootServiceCommandError({ step: "restoring the service's start links", cause })
+              : cause,
+          ),
+        );
+        recreated ||= restored;
+      }
+      yield* runSteps([
+        ...(recreated || state.running ? [reloadSystemd] : []),
+        // Start, not restart: a service that is already running stays as it is.
+        ...(state.running
+          ? [systemctl("starting the service", "start", BOOT_SERVICE_UNIT_FILE)]
+          : []),
+      ]);
+      return;
+    }
+    // A disabled service can only be started enabled, so enablement is set last, whether or not
+    // this call started it: a resume killed before disabling it again left it enabled.
+    if (manager.kind === "launchd") {
+      // launchd refuses to load a disabled agent, and to load one twice.
+      const start = state.running && !(yield* launchdLoaded);
+      return yield* runSteps([
+        ...(start
+          ? [
+              enableLaunchAgent,
+              launchctl("starting the service", "bootstrap", `gui/${uid}`, unitPath),
+            ]
+          : []),
+        ...(state.enabled ? (start ? [] : [enableLaunchAgent]) : [disableLaunchAgent]),
+      ]);
+    }
+    // Task Scheduler refuses to run a disabled task.
+    const start = state.running && !(yield* launcherIsRunning(unit));
+    yield* runSteps([
+      ...(start
+        ? [
+            enableWindowsTask,
+            { step: "starting the service", command: "schtasks", args: ["/Run", ...windowsTask] },
+          ]
+        : []),
+      ...(state.enabled ? (start ? [] : [enableWindowsTask]) : [disableWindowsTaskStep]),
+    ]);
+  });
+
+  return BootService.of({
+    install,
+    restart,
+    withStopped,
+    uninstall,
+    status,
+    snapshot,
+    suspend,
+    resume,
+  });
 });
 
 export const layer = (input: {

@@ -335,6 +335,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
             BootService.BootService.of({
               status: Effect.succeed(status),
               withStopped: (operation) => operation,
+              snapshot: Effect.die("unexpected service check"),
+              suspend: () => Effect.die("unexpected suspend"),
+              resume: () => Effect.die("unexpected resume"),
               restart: Effect.sync(() => restarts++).pipe(
                 Effect.andThen(
                   input.restartFails === true

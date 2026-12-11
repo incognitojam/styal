@@ -33,6 +33,7 @@ import {
   legacyOwnerStartedBeforeRecord,
   legacyOwnerStartTimeCommand,
 } from "./legacyServerOwner.ts";
+import { refuseMovedHome } from "./moveToT3/marker.ts";
 import * as ProcessRunner from "./processRunner.ts";
 import {
   clearPersistedServerRuntimeState,
@@ -305,6 +306,8 @@ export const holdServerOwnershipLock = Effect.fn("holdServerOwnershipLock")(func
   yield* Effect.acquireRelease(openOwnershipLock(stateDir), ({ db }) =>
     Effect.sync(() => db.close()),
   );
+  // Under the lock: a repair that waited at a prompt while the home was moved stops here.
+  yield* refuseMovedHome(stateDir);
   yield* clearServiceBackupClaim(stateDir);
 });
 
