@@ -29,8 +29,13 @@ import { stageMoveToT3 } from "./stage.ts";
 
 const at = "2026-01-01T00:00:00.000Z";
 const json = (value: unknown) => JSON.stringify(value).replaceAll("'", "''");
-const git = (cwd: string, ...args: string[]) =>
-  NodeChildProcess.execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+// Run from the repository's parent: on Windows a bare `git` run inside the repository would be
+// the recording one the fixture places there.
+const git = (repo: string, ...args: string[]) =>
+  NodeChildProcess.execFileSync("git", ["-C", repo, ...args], {
+    cwd: NodePath.dirname(repo),
+    encoding: "utf8",
+  }).trim();
 const windows = HostProcess.Platform.defaultValue() === "win32";
 
 /** Every file under `root`, `.git` included, by content; links by target. */
