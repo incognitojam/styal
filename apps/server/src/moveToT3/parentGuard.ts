@@ -2,6 +2,7 @@
 // @effect-diagnostics globalTimers:off
 // Plain Node, so a test's stand-in parent process can load it directly.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
 import * as NodeSea from "node:sea";
 import type * as NodeStream from "node:stream";
@@ -9,29 +10,35 @@ import type * as NodeStream from "node:stream";
 /** How long the guard may take to answer each step of its setup. */
 const SETUP_WITHIN_MS = 15_000;
 
+// A `sleep` at a fixed path, so the supervisor never looks one up; without one it does not wait.
+const SLEEP = ["/bin/sleep", "/usr/bin/sleep"].find((path) => {
+  try {
+    NodeFS.accessSync(path, NodeFS.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+});
+
 /**
- * The POSIX guard reads, line by line from a pipe: the engine's process id, then `disarm`. When
- * the pipe closes first, because the mover ended in any way, it stops the engine's process group.
- * It says `ready` and `armed <pid>` so the mover knows it works.
+ * On macOS and Linux the wrapper starts a supervisor in the engine's process group, or nothing,
+ * then `exec`s the engine. The group never empties, so its id stays the engine's, and the
+ * supervisor signals it from inside: when the mover says `end`, or when the mover's pipe closes.
  */
-export const POSIX_GUARD_SCRIPT = [
-  // Its answers go to the mover, which may be gone; a failed answer must not end the guard.
-  "trap '' PIPE",
-  "echo ready",
-  "read pid || exit 0",
-  'echo "armed $pid"',
-  "read cmd",
-  '[ "$cmd" = disarm ] && exit 0',
-  // The engine leads its own process group; give its shutdown a moment before forcing it.
-  // `kill -s` is the form every POSIX shell accepts, dash included.
-  'kill -s TERM -- "-$pid" 2>/dev/null; sleep 5; kill -s KILL -- "-$pid" 2>/dev/null',
+const posixLauncher = [
+  "(",
+  // Its answer goes to the mover, which may be gone; only the final signal may end it.
+  "  trap '' PIPE TERM INT HUP",
+  "  echo ready >&5",
+  '  while read -r cmd <&4; do [ "$cmd" = end ] && kill -s KILL 0; done',
+  // The mover is gone: give the engine's shutdown a moment before forcing it.
+  "  kill -s TERM 0",
+  ...(SLEEP ? [`  '${SLEEP}' 5`] : []),
+  "  kill -s KILL 0",
+  ") </dev/null >/dev/null 2>&1 3>&- &",
+  '[ -n "$!" ] || exit 1',
+  'exec "$0" "$@" 4<&- 5>&-',
 ].join("\n");
-/**
- * On macOS and Linux the engine starts through this wrapper, which writes its own id, the
- * engine's once it `exec`s, to the guard before anything else, and does not start the engine if
- * it cannot. So the guard knows the engine even if the mover dies the moment it has started it.
- */
-const posixLauncher = 'echo "$$" >&4 || exit 1; exec 4>&-; exec "$0" "$@"';
 
 /** The engine as the guard started it. */
 export interface GuardedEngine {
@@ -123,127 +130,131 @@ export function startParentGuard(input: {
 }
 
 function startPosixGuard(shell: string): Promise<ParentGuard> {
-  const guard = NodeChildProcess.spawn(shell, ["-c", POSIX_GUARD_SCRIPT], {
-    stdio: ["pipe", "pipe", "ignore"],
-    detached: true,
+  try {
+    NodeFS.accessSync(shell, NodeFS.constants.X_OK);
+  } catch (error) {
+    return Promise.reject(
+      new Error(
+        `The move's guard process could not start: ${error instanceof Error ? error.message : String(error)}`,
+      ),
+    );
+  }
+  let engine: NodeChildProcess.ChildProcess | undefined;
+  let lifeline: (NodeStream.Writable & { unref?: () => void }) | undefined;
+  let replies: (NodeStream.Readable & { unref?: () => void }) | undefined;
+  let released = false;
+  let supervising = false;
+  let supervisorGone: Promise<void> = Promise.resolve();
+  let supervisorReady: Promise<void> = Promise.resolve();
+  let resolveLost: () => void = () => {};
+  const lost = new Promise<void>((resolve) => {
+    resolveLost = resolve;
   });
-  const lifeline = guard.stdin as NodeStream.Writable & { unref?: () => void };
-  const replies = guard.stdout as NodeStream.Readable & { unref?: () => void };
-  let disarmed = false;
-  let gone = false;
-  // Every line the guard has said, so an answer that came before anyone waited still counts.
-  const said = new Set<string>();
-  let partial = "";
-  const waiters: Array<{ line: string; resolve: () => void }> = [];
-  replies.setEncoding("utf8");
-  replies.on("data", (chunk: string) => {
-    const lines = (partial + chunk).split(/\r?\n/u);
-    partial = lines.pop()!;
-    for (const line of lines) said.add(line.trim());
-    for (let index = waiters.length - 1; index >= 0; index--)
-      if (said.has(waiters[index]!.line)) waiters.splice(index, 1)[0]!.resolve();
+  let resolveClosed: () => void = () => {};
+  const closed = new Promise<void>((resolve) => {
+    resolveClosed = resolve;
   });
-  const ended = new Promise<string>((resolve) => {
-    guard.once("error", (error) => resolve(`could not start: ${error.message}`));
-    guard.once("exit", (code) => resolve(`exited with code ${code}`));
-  });
-  void ended.then(() => {
-    gone = true;
-  });
-  lifeline.on("error", () => {});
-  const awaitLine = (line: string) =>
-    said.has(line)
-      ? Promise.resolve()
-      : Promise.race([
-          new Promise<void>((resolve) => waiters.push({ line, resolve })),
-          ended.then((why) => Promise.reject(new Error(`The move's guard process ${why}.`))),
+  return Promise.resolve({
+    spawnEngine: (command, args, options) => {
+      const child = NodeChildProcess.spawn(shell, ["-c", posixLauncher, command, ...args], {
+        ...options,
+        // Descriptor 4 carries the mover's words to the supervisor, 5 its answer back.
+        stdio: [0, 1, 2, 3].map((fd) => options.stdio[fd] ?? "ignore").concat("pipe", "pipe"),
+        // Its own process group, which the supervisor joins.
+        detached: true,
+      } as NodeChildProcess.SpawnOptions);
+      engine = child;
+      child.on("error", () => {});
+      const pipes = child.stdio as Array<unknown>;
+      lifeline = pipes[4] as NodeStream.Writable;
+      replies = pipes[5] as NodeStream.Readable;
+      lifeline.on("error", () => {});
+      replies.on("error", () => {});
+      supervising = true;
+      // Read from the start, so its answer is kept and its end is seen.
+      replies.setEncoding("utf8");
+      let said = "";
+      supervisorReady = new Promise<void>((resolve) =>
+        replies!.on("data", (chunk: string) => {
+          said += chunk;
+          if (said.includes("ready\n")) resolve();
+        }),
+      );
+      supervisorGone = new Promise<void>((resolve) => replies!.once("close", () => resolve()));
+      void supervisorGone.then(() => {
+        supervising = false;
+        if (!released) resolveLost();
+        resolveClosed();
+      });
+      return new Promise<GuardedEngine>((resolve, reject) => {
+        // The wrapper `exec`s the engine, so its process is the engine's.
+        child.once("spawn", () =>
+          resolve({
+            pid: child.pid!,
+            child,
+            send: (message) => {
+              if (child.connected) child.send(message, () => {});
+            },
+            exited: goneOf(child).then(() => ({ code: child.exitCode, signal: child.signalCode })),
+          }),
+        );
+        child.once("error", (error) => {
+          if (child.pid === undefined) reject(error);
+        });
+      });
+    },
+    arm: async () => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          supervisorReady,
+          supervisorGone.then(() => {
+            throw new Error("The move's guard process ended before it took charge.");
+          }),
           new Promise<void>((_, reject) => {
-            const timer = setTimeout(
+            timer = setTimeout(
               () => reject(new Error("The move's guard process did not answer.")),
               SETUP_WITHIN_MS,
             );
-            timer.unref();
           }),
         ]);
-  const lost = ended.then(() => {
-    if (disarmed) return new Promise<void>(() => {});
-  });
-  let engine: NodeChildProcess.ChildProcess | undefined;
-  return awaitLine("ready").then(
-    () => ({
-      spawnEngine: (command, args, options) => {
-        const child = NodeChildProcess.spawn("/bin/sh", ["-c", posixLauncher, command, ...args], {
-          ...options,
-          // The launcher writes to descriptor 4 whatever comes before it.
-          stdio: [
-            ...options.stdio,
-            ...Array.from({ length: Math.max(0, 4 - options.stdio.length) }, () => "ignore"),
-            lifeline,
-          ],
-          // Its own process group, so the whole tree can be ended from its id.
-          detached: true,
-        } as NodeChildProcess.SpawnOptions);
-        engine = child;
-        child.on("error", () => {});
-        const gone = goneOf(child);
-        return new Promise<GuardedEngine>((resolve, reject) => {
-          // The wrapper `exec`s the engine, so its process is the engine's.
-          child.once("spawn", () =>
-            resolve({
-              pid: child.pid!,
-              child,
-              send: (message) => {
-                if (child.connected) child.send(message, () => {});
-              },
-              exited: gone.then(() => ({ code: child.exitCode, signal: child.signalCode })),
-            }),
-          );
-          child.once("error", (error) => {
-            if (child.pid === undefined) reject(error);
-          });
-        });
-      },
-      terminate: (withinMs) => {
-        const child = engine;
-        if (child?.pid === undefined) return Promise.resolve(true);
-        try {
-          process.kill(-child.pid, "SIGKILL");
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ESRCH") return Promise.resolve(false);
-        }
-        return within(
-          goneOf(child).then(() => true),
-          withinMs,
-          false,
-        );
-      },
-      arm: async (enginePid: number) => {
-        await awaitLine(`armed ${enginePid}`);
-        // Neither the guard nor its pipes may keep this process alive.
-        guard.unref();
-        lifeline.unref?.();
-        replies.unref?.();
-      },
-      disarm: () => {
-        if (disarmed) return;
-        disarmed = true;
-        lifeline.end("disarm\n");
-      },
-      abandon: () => {
-        disarmed = true;
-        guard.kill("SIGKILL");
-        lifeline.destroy();
-        replies.destroy();
-      },
-      ended: () => gone && !disarmed,
-      lost,
-      closed: ended.then(() => {}),
-    }),
-    (error: unknown) => {
-      guard.kill("SIGKILL");
-      throw error;
+      } finally {
+        clearTimeout(timer);
+      }
+      // Its pipes may not keep this process alive.
+      lifeline?.unref?.();
+      replies?.unref?.();
     },
-  );
+    terminate: (withinMs) => {
+      const child = engine;
+      if (child === undefined) return Promise.resolve(true);
+      released = true;
+      if (!supervising) {
+        // No one is left in the group to end it from inside: the engine itself can still be
+        // ended by its id while Node holds it unreaped, but what it started cannot be confirmed.
+        child.kill("SIGKILL");
+        return Promise.resolve(false);
+      }
+      lifeline!.write("end\n");
+      return within(
+        Promise.all([goneOf(child), supervisorGone]).then(() => true),
+        withinMs,
+        false,
+      );
+    },
+    disarm: () => {
+      released = true;
+      if (engine === undefined) resolveClosed();
+      lifeline?.end();
+    },
+    abandon: () => {
+      released = true;
+      resolveClosed();
+    },
+    ended: () => engine !== undefined && !supervising && !released,
+    lost,
+    closed,
+  });
 }
 
 // A single-executable server resolves packages on disk only through `require`.

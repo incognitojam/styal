@@ -16,6 +16,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { expect } from "vite-plus/test";
 
 import { type ParentGuard, startParentGuard } from "./parentGuard.ts";
+import { MoveToT3Refusal } from "./refusal.ts";
 
 import * as NodeServices from "../nodeServices.ts";
 import {
@@ -503,6 +504,53 @@ describe("first boot on Windows when the launcher misbehaves", () => {
           expect(alive(Number(NodeFS.readFileSync(logPath, "utf8")))).toBe(false);
         }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     );
+});
+
+describe("startGuardedEngine's one stop", () => {
+  it.live.each([
+    {
+      how: "is refused",
+      failing: Effect.fail(new MoveToT3Refusal({ detail: "stop refused", report: [] })),
+    },
+    { how: "dies", failing: Effect.die(new Error("stop died")) },
+  ])("keeps the boot-only state when the stop $how, and stops only once", ({ failing }) =>
+    Effect.gen(function* () {
+      const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+      const state = { confirmed: true };
+      let stops = 0;
+      yield* Effect.exit(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const { stop } = yield* startGuardedEngine({
+              platform,
+              systemRoot: HostProcess.Environment.defaultValue().SystemRoot,
+              executable: process.execPath,
+              args: ["-e", "setInterval(() => {}, 1 << 30)"],
+              cwd: dir,
+              env: {},
+              logPath: NodePath.join(dir, "first-boot.log"),
+              stopInput: { timing: FIRST_BOOT_TIMING, forced: false },
+              // Ends the engine, so nothing outlives the test, and then fails anyway.
+              stop: (_engine, guard) =>
+                Effect.suspend(() => {
+                  stops += 1;
+                  return Effect.andThen(
+                    Effect.promise(() => guard.terminate(30_000)),
+                    failing,
+                  );
+                }),
+              state,
+            });
+            expect(state.confirmed).toBe(false);
+            // The normal path stops it; closing the scope must not stop it again.
+            yield* Effect.exit(stop);
+          }),
+        ),
+      );
+      expect(stops).toBe(1);
+      expect(state.confirmed).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
 });
 
 describe("stopEngine", () => {

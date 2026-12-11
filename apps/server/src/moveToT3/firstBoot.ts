@@ -499,9 +499,9 @@ type StopEngine = (...args: Parameters<typeof stopEngine>) => ReturnType<typeof 
 
 /**
  * Starts the guard, then the engine under it, and waits until the guard watches the engine. The
- * guard runs before the engine exists, so no moment leaves the engine unguarded. Once the engine
- * may have been started, closing the scope stops it, and only a confirmed stop releases the
- * guard; otherwise `state.confirmed` turns false.
+ * guard runs before the engine exists, so no moment leaves the engine unguarded. From the moment
+ * the engine is asked for, `state.confirmed` is false until one shared stop succeeds: the stop
+ * returned here, which closing the scope runs too if nothing has.
  */
 export const startGuardedEngine = Effect.fn("moveToT3.startGuardedEngine")(function* (input: {
   readonly platform: NodeJS.Platform;
@@ -519,7 +519,8 @@ export const startGuardedEngine = Effect.fn("moveToT3.startGuardedEngine")(funct
   readonly startGuard?: () => Promise<ParentGuard>;
 }) {
   let spawned = false;
-  const running: { engine?: GuardedEngine; stopped?: StopOutcome } = {};
+  let engine: GuardedEngine | undefined;
+  let stop: ReturnType<StopEngine> | undefined;
   const guard = yield* Effect.acquireRelease(
     Effect.tryPromise({
       try: () =>
@@ -532,26 +533,24 @@ export const startGuardedEngine = Effect.fn("moveToT3.startGuardedEngine")(funct
         ),
     }),
     // A failure or interrupt, even while the engine is starting, still stops it.
-    (guard) =>
-      !spawned
-        ? Effect.sync(() => guard.abandon())
-        : (running.stopped === undefined
-            ? (input.stop ?? stopEngine)(running.engine, guard, input.stopInput)
-            : Effect.succeed(running.stopped)
-          ).pipe(
-            Effect.match({
-              onSuccess: () => guard.disarm(),
-              onFailure: () => {
-                input.state.confirmed = false;
-              },
-            }),
-          ),
+    (guard) => (spawned ? Effect.asVoid(Effect.exit(stop!)) : Effect.sync(() => guard.abandon())),
   );
-  const engine = yield* Effect.tryPromise({
+  stop = yield* Effect.cached(
+    Effect.suspend(() => (input.stop ?? stopEngine)(engine, guard, input.stopInput)).pipe(
+      Effect.tap(() =>
+        Effect.sync(() => {
+          input.state.confirmed = true;
+          guard.disarm();
+        }),
+      ),
+    ),
+  );
+  engine = yield* Effect.tryPromise({
     try: async () => {
       const output = NodeFS.openSync(input.logPath, "wx", 0o600);
       try {
         spawned = true;
+        input.state.confirmed = false;
         return await guard.spawnEngine(input.executable, input.args, {
           cwd: input.cwd,
           env: input.env,
@@ -564,15 +563,15 @@ export const startGuardedEngine = Effect.fn("moveToT3.startGuardedEngine")(funct
     },
     catch: (cause) => new MoveToT3Failed({ cause }),
   });
-  running.engine = engine;
+  const started = engine;
   yield* Effect.tryPromise({
-    try: () => guard.arm(engine.pid),
+    try: () => guard.arm(started.pid),
     catch: () =>
       refuse("The move's guard process did not take charge of T3 Code, so it was stopped.", [
         "First boot: guard did not arm",
       ]),
   });
-  return { engine, running, guard };
+  return { engine: started, guard, stop };
 });
 
 /**
@@ -839,7 +838,7 @@ export const firstBootStock = Effect.fn("moveToT3.firstBootStock")(
         Effect.scoped(
           Effect.gen(function* () {
             const started = yield* Clock.currentTimeMillis;
-            const { engine, running, guard } = yield* startGuardedEngine({
+            const { engine, guard, stop } = yield* startGuardedEngine({
               platform,
               systemRoot,
               executable,
@@ -876,7 +875,7 @@ export const firstBootStock = Effect.fn("moveToT3.firstBootStock")(
             log(
               `T3 Code started and settled ${settled.settled} threads in ${Math.round((ready - started) / 1000)} s.`,
             );
-            running.stopped = yield* (input.stop ?? stopEngine)(engine, guard, stopInput);
+            const stopped = yield* stop;
             // Watched until the stop was confirmed: a guard that ended first left stock unguarded.
             if (guard.ended())
               return yield* refuse(
@@ -884,11 +883,11 @@ export const firstBootStock = Effect.fn("moveToT3.firstBootStock")(
                 ["First boot: guard ended early"],
               );
             log(
-              running.stopped === "exited"
+              stopped === "exited"
                 ? `Process ${pid} exited when asked to stop.`
                 : `The move ended process ${pid}.`,
             );
-            return { pid, stop: running.stopped, settled: settled.settled };
+            return { pid, stop: stopped, settled: settled.settled };
           }),
         ),
       () => engineState.confirmed,

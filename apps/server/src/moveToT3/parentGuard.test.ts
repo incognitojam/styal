@@ -8,9 +8,9 @@ import * as NodeURL from "node:url";
 import { describe, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
-import { expect } from "vite-plus/test";
+import { expect, vi } from "vite-plus/test";
 
-import { POSIX_GUARD_SCRIPT, engineLauncher, startParentGuard } from "./parentGuard.ts";
+import { engineLauncher, startParentGuard } from "./parentGuard.ts";
 
 const platform = HostProcess.Platform.defaultValue();
 const systemRoot = HostProcess.Environment.defaultValue().SystemRoot;
@@ -21,7 +21,7 @@ const idle = ["-e", "setInterval(() => {}, 1 << 30)"];
  * that outlives it. The mover dies inside the call that creates the engine, or once the guard
  * watches it and the engine has exited. The pipe closes once every process holding it has exited.
  */
-type Death = "at-spawn" | "armed" | "after-boot" | "after-disarm";
+type Death = "at-spawn" | "armed" | "armed-past-term" | "after-boot" | "after-disarm";
 
 /** Started detached by the mover after first boot; says so, and exits, once the mover's pipe to it closes. */
 const laterProcess = [
@@ -54,12 +54,12 @@ const engine = await guard.spawnEngine(
       ? '["-e", ""]'
       : // On Windows the child is detached, so Node's own job, which ends with the engine, cannot
         // be what stops it; on POSIX it stays in the engine's process group.
-        `["-e", 'require("node:child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], { stdio: ["ignore", "inherit", "ignore"], detached: process.platform === "win32" }).on("spawn", () => setTimeout(() => process.exit(0), 50))']`
+        `["-e", 'require("node:child_process").spawn(process.execPath, ["-e", "${when === "armed-past-term" ? "process.on(\\'SIGTERM\\', () => {}); " : ""}setInterval(() => {}, 1 << 30)"], { stdio: ["ignore", "inherit", "ignore"], detached: process.platform === "win32" }).on("spawn", () => setTimeout(() => process.exit(0), 50))']`
   },
   { stdio: ["ignore", "inherit", "ignore"] },
 );
 ${
-  when === "armed"
+  when === "armed" || when === "armed-past-term"
     ? `await guard.arm(engine.pid);
 await engine.exited;
 process.stdout.write("started\\n");`
@@ -80,7 +80,7 @@ setInterval(() => {}, 1 << 30);
  * Runs the stand-in mover, kills it outright once it reports, and waits for its pipe to close.
  * A process it started after first boot must say it outlived the mover.
  */
-const runParent = (when: Death) =>
+const runParent = (when: Death, env?: Record<string, string | undefined>) =>
   Effect.promise(async () => {
     const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "parent-guard-"));
     try {
@@ -91,6 +91,7 @@ const runParent = (when: Death) =>
       NodeFS.writeFileSync(script, parentScript(guardModule, when));
       const parent = NodeChildProcess.spawn(process.execPath, [script], {
         stdio: ["ignore", "pipe", "inherit"],
+        ...(env ? { env } : {}),
       });
       const closed = new Promise<void>((resolve) => parent.stdout.on("end", resolve));
       let output = "";
@@ -277,27 +278,46 @@ describe("startParentGuard", () => {
   );
 
   it.live.skipIf(platform === "win32")(
-    "still stops the engine when its answer meets the mover's closed pipe",
+    "keeps the engine's process group its own until it ends it from inside",
     () =>
       Effect.promise(async () => {
-        const guard = NodeChildProcess.spawn("/bin/sh", ["-c", POSIX_GUARD_SCRIPT], {
-          stdio: ["pipe", "pipe", "ignore"],
-          detached: true,
+        const guard = await startParentGuard({ platform, systemRoot });
+        const engine = await guard.spawnEngine(process.execPath, ["-e", ""], {
+          stdio: ["ignore", "ignore", "ignore"],
         });
-        await new Promise((resolve) => guard.stdout.once("data", resolve));
-        // The mover is gone: nobody reads the guard's answers any more.
-        guard.stdout.destroy();
-        const engine = NodeChildProcess.spawn(process.execPath, idle, {
-          stdio: "ignore",
-          detached: true,
-        });
-        const stopped = new Promise((resolve) => engine.once("exit", resolve));
+        await guard.arm(engine.pid);
+        expect(await engine.exited).toEqual({ code: 0, signal: null });
+        // The engine has exited, yet its group still has a member, so its id cannot pass on.
+        expect(() => process.kill(-engine.pid, 0)).not.toThrow();
+        using kill = vi.spyOn(process, "kill");
+        expect(await guard.terminate(30_000)).toBe(true);
+        // The group was ended from inside it: this process signalled nothing.
+        expect(kill).not.toHaveBeenCalled();
+        guard.disarm();
+      }),
+  );
+
+  it.live.skipIf(platform === "win32")(
+    "ends the engine after the mover dies without running a program from its PATH",
+    () =>
+      Effect.gen(function* () {
+        const shims = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "parent-guard-path-"));
+        const ran = NodePath.join(shims, "ran");
         try {
-          await new Promise((resolve) => engine.once("spawn", resolve));
-          guard.stdin.end(`${engine.pid}\n`);
-          await stopped;
+          NodeFS.writeFileSync(NodePath.join(shims, "sleep"), `#!/bin/sh\n: > '${ran}'\n`, {
+            mode: 0o755,
+          });
+          const environment = HostProcess.Environment.defaultValue();
+          // The engine's child outlasts the first signal, so only the second, after the
+          // pause between them, ends it.
+          const output = yield* runParent("armed-past-term", {
+            ...environment,
+            PATH: `${shims}${NodePath.delimiter}${environment.PATH ?? ""}`,
+          });
+          expect(output).toBe("started\n");
+          expect(NodeFS.existsSync(ran)).toBe(false);
         } finally {
-          engine.kill("SIGKILL");
+          NodeFS.rmSync(shims, { recursive: true, force: true });
         }
       }),
   );
