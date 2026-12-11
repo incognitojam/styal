@@ -17,7 +17,10 @@ const stockRecoveryChecks = {
   "pending-settle-scripts": `SELECT 1 FROM pending_settle_scripts LIMIT 1`,
 } as const;
 
-export function checkStockHome(userdata: string, progress: (table: string, rows: number) => void) {
+export function checkStockHome(
+  userdata: string,
+  progress: (table: string, rows: number, skipped: number) => void,
+) {
   const db = new NodeSqlite.DatabaseSync(NodePath.join(userdata, "statev2.sqlite"), {
     readOnly: true,
   });

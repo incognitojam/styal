@@ -541,6 +541,60 @@ describe("stageMoveToT3", () => {
 
   it.effect.each([
     {
+      name: "invalid default runtime mode",
+      settings: () => ({ projectSettingsFolded: true, defaultRuntimeMode: "not-a-mode" }),
+      step: "stock-shape",
+      label: "settings.json $.defaultRuntimeMode",
+    },
+    ...Object.entries({
+      codex: "binaryPath",
+      claudeAgent: "homePath",
+      antigravity: "authMethod",
+      cursor: "binaryPath",
+      fx: "binaryPath",
+      opencode: "binaryPath",
+      kiro: "binaryPath",
+      pi: "binaryPath",
+      muse: "binaryPath",
+      acpRegistry: "commandPath",
+    }).map(([driver, field]) => ({
+      name: "malformed " + driver + " instance config",
+      settings: () => ({
+        projectSettingsFolded: true,
+        providerInstances: { "private-canary": { driver, enabled: false, config: { [field]: 5 } } },
+      }),
+      step: "stock-shape",
+      label: "settings.json $.providerInstances " + driver + " $." + field,
+    })),
+    {
+      name: "missing prompt anchor",
+      seed: event(1, "thread", "t1", "subagent.updated", {
+        id: "n1",
+        threadId: "t1",
+        runId: null,
+        parentNodeId: "parent",
+        origin: "provider_native",
+        createdBy: "agent",
+        driver: "claudeAgent",
+        providerInstanceId: "claudeAgent",
+        providerThreadId: null,
+        childThreadId: null,
+        nativeTaskRef: null,
+        prompt: "",
+        promptSequence: 12345,
+        progress: "",
+        title: "Fixture",
+        model: null,
+        status: "running",
+        result: null,
+        startedAt: at,
+        completedAt: null,
+        updatedAt: at,
+      }),
+      step: "stock-shape",
+      label: "orchestration_events subagent.updated $.event.payload.prompt",
+    },
+    {
       name: "malformed project deletion",
       seed: event(1, "project", "p1", "project.deleted", { projectId: "p1", deletedAt: null }),
       step: "stock-shape",
@@ -761,7 +815,76 @@ describe("stageMoveToT3", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("stages invalid setting values as written, for the stock schema check to judge", () =>
+  it.effect("skips an unknown event and restores a turn item's prompt from its stored anchor", () =>
+    Effect.gen(function* () {
+      const root = yield* tempRoot;
+      const home = yield* makeHome(root.path);
+      home.seed(
+        event(1, "thread", "t1", "private-canary", { prompt: "Fixture prompt" }) +
+          event(2, "thread", "t1", "turn-item.updated", {
+            type: "subagent",
+            id: "item",
+            threadId: "t1",
+            runId: null,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "running",
+            title: "Fixture",
+            subagentId: "n1",
+            origin: "provider_native",
+            driver: "claudeAgent",
+            providerInstanceId: "claudeAgent",
+            childThreadId: null,
+            prompt: null,
+            promptSequence: 1,
+            progress: "",
+            result: null,
+            startedAt: at,
+            completedAt: null,
+            updatedAt: at,
+          }),
+      );
+      const lines: string[] = [];
+      yield* stage(home, { log: (line) => lines.push(line) });
+      expect(lines).toContain(
+        "Checking orchestration_events: 2 rows (1 skipped with unknown event types)",
+      );
+      expect(lines.join(" ")).not.toContain("private-canary");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("checks persisted settings with stock's file reader", () =>
+    Effect.gen(function* () {
+      const root = yield* tempRoot;
+      const home = yield* makeHome(root.path);
+      const { userdataDir } = yield* stage(home);
+      const path = NodePath.join(userdataDir, "settings.json");
+      const check = () => checkStockHome(userdataDir, () => {});
+      for (const field of ["github", "bitbucket", "providers"]) {
+        NodeFS.writeFileSync(path, JSON.stringify({ [field]: [] }));
+        expect(check).toThrow("settings.json $." + field);
+      }
+      NodeFS.writeFileSync(
+        path,
+        JSON.stringify({
+          responseStreamingMode: "token",
+          projectSettingsOverrides: { p1: { responseStreamingMode: "token" } },
+          mcpServers: { fixture: { command: "test", args: [] } },
+          providerInstances: {
+            legacy: { driver: "grok", config: 5 },
+            future: { driver: "unknown", config: "opaque" },
+            work: { driver: "codex", binaryPath: "custom" },
+          },
+        }),
+      );
+      expect(check).not.toThrow();
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+  it.effect("carries raw invalid setting values into staging and refuses the move", () =>
     Effect.gen(function* () {
       const root = yield* tempRoot;
       const home = yield* makeHome(root.path);
@@ -778,7 +901,9 @@ describe("stageMoveToT3", () => {
       };
       home.writeSettings(written);
 
-      const { userdataDir } = yield* stage(home);
+      const error = yield* refusal(stage(home));
+      expect(error.report).toEqual(["settings.json $.defaultProjectScripts"]);
+      const userdataDir = NodePath.join(stageDir(home), "userdata");
 
       const staged = JSON.parse(
         NodeFS.readFileSync(NodePath.join(userdataDir, "settings.json"), "utf8"),

@@ -12,12 +12,43 @@ import {
   ProviderInstanceId,
   RuntimeMode,
   ThreadId,
-  ServerSettings,
+  ClaudeSettings,
+  CodexSettings,
+  AntigravitySettings,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import * as Result from "effect/Result";
 import * as Issue from "effect/SchemaIssue";
 import * as C from "./packages/contracts/src/orchestrationV2.ts";
+import { CursorSettings } from "./packages/provider-cursor/src/settings.ts";
+import { FxSettings } from "./packages/provider-fx/src/settings.ts";
+import { PiSettings } from "./packages/provider-pi/src/settings.ts";
+import { MuseSettings } from "./packages/provider-muse/src/settings.ts";
+import { KiroSettings } from "./packages/provider-kiro/src/settings.ts";
+import { OpenCodeSettings } from "./packages/provider-opencode/src/settings.ts";
+import { AcpRegistrySettings } from "./packages/provider-acp-registry/src/settings.ts";
+import {
+  fromLenientJson,
+  PersistedServerSettings,
+  LegacyProviderSettingsJson,
+  readInstanceBinaryPaths,
+  readMcpServerSnippets,
+} from "./stockSettings.ts";
+
+const driverSchemas = new Map(
+  Object.entries({
+    codex: CodexSettings,
+    claudeAgent: ClaudeSettings,
+    antigravity: AntigravitySettings,
+    cursor: CursorSettings,
+    fx: FxSettings,
+    pi: PiSettings,
+    muse: MuseSettings,
+    kiro: KiroSettings,
+    opencode: OpenCodeSettings,
+    acpRegistry: AcpRegistrySettings,
+  }),
+);
 const tables = {
   threads: C.OrchestrationV2AppThreadJson,
   runs: C.OrchestrationV2RunJson,
@@ -91,6 +122,7 @@ export function checkStock(db, settingsPath, progress) {
     return (value) => {
       const result = read(value);
       if (Result.isFailure(result)) invalid(fieldPath(reportSchema, result.failure.issue));
+      return result.success;
     };
   }
   function json(value, field) {
@@ -100,18 +132,33 @@ export function checkStock(db, settingsPath, progress) {
       invalid(field);
     }
   }
+  let skippedEvents = 0;
   function* scan(name, sql) {
     table = name;
     let rows = 0;
-    progress(table, rows);
+    const report = () => progress(table, rows, name === "orchestration_events" ? skippedEvents : 0);
+    report();
     for (const row of db.prepare(sql).iterate()) {
       yield row;
-      if (++rows % 25000 === 0) progress(table, rows);
+      if (++rows % 25000 === 0) report();
     }
-    if (rows % 25000 !== 0) progress(table, rows);
+    if (rows % 25000 !== 0) report();
   }
   try {
-    decode(ServerSettings)(json(NodeFS.readFileSync(settingsPath, "utf8"), "$"));
+    const raw = NodeFS.readFileSync(settingsPath, "utf8");
+    const file = decode(fromLenientJson(Schema.Unknown))(raw);
+    // Stock falls back to restrictive defaults on file errors, losing instance entries and the project-fold flag.
+    const settings = decode(PersistedServerSettings)(
+      readInstanceBinaryPaths(readMcpServerSnippets(file)),
+    );
+    decode(LegacyProviderSettingsJson.to)(file);
+    for (const { driver, config } of Object.values(settings.providerInstances)) {
+      const schema = driverSchemas.get(driver);
+      if (!schema) continue;
+      const result = Schema.decodeUnknownResult(schema)(config ?? {});
+      if (Result.isFailure(result))
+        invalid("$.providerInstances " + driver + " " + fieldPath(schema, result.failure.issue));
+    }
     for (const [t, s] of Object.entries(tables)) {
       table = "orchestration_v2_projection_" + t;
       const info = db.prepare("pragma table_info(" + table + ")").all();
@@ -187,25 +234,40 @@ export function checkStock(db, settingsPath, progress) {
     const checkProject = decode(ProjectDbRow);
     for (const row of projects) checkProject(row);
     const project = decode(ApplicationProjectEvent);
-    const thread = decode(
-      Schema.Struct({
-        sequence: C.OrchestrationV2StoredEvent.fields.sequence,
-        commandId: C.OrchestrationV2StoredEvent.fields.commandId,
-        event: C.OrchestrationV2DomainEventJson,
-      }),
-    );
+    const threadEvents = new Map();
+    for (const event of C.OrchestrationV2DomainEventJson.members) {
+      const read = decode(
+        Schema.Struct({
+          sequence: C.OrchestrationV2StoredEvent.fields.sequence,
+          commandId: C.OrchestrationV2StoredEvent.fields.commandId,
+          event,
+        }),
+      );
+      for (const type of event.fields.type.literals ?? [event.fields.type.literal])
+        threadEvents.set(type, read);
+    }
     for (const r of scan(
       "orchestration_events",
-      `SELECT * FROM orchestration_events NOT INDEXED WHERE aggregate_kind='project'
+      `SELECT event_type,metadata_json,sequence,command_id,event_id,stream_id,occurred_at,
+        causation_event_id,correlation_id,aggregate_kind,
+        CASE WHEN event_type IN ('subagent.updated','turn-item.updated')
+          AND json_valid(payload_json) AND json_type(payload_json,'$.promptSequence')='integer'
+        THEN json_set(json_remove(payload_json,'$.promptSequence'),'$.prompt',
+          (SELECT json_extract(anchor.payload_json,'$.prompt') FROM orchestration_events AS anchor
+           WHERE anchor.sequence=json_extract(orchestration_events.payload_json,'$.promptSequence')))
+        ELSE payload_json END AS payload_json
+        FROM orchestration_events NOT INDEXED WHERE aggregate_kind='project'
     OR (aggregate_kind='thread' AND application_event_version=2) ORDER BY sequence`,
     )) {
       const isProject = r.aggregate_kind === "project";
       if (
         isProject
           ? !["project.created", "project.meta-updated", "project.deleted"].includes(r.event_type)
-          : !C.isKnownOrchestrationV2EventType(r.event_type)
-      )
+          : !threadEvents.has(r.event_type)
+      ) {
+        skippedEvents++;
         continue;
+      }
       eventType = r.event_type;
       const metadata = json(r.metadata_json, "metadata_json");
       const payload = json(r.payload_json, "payload_json");
@@ -224,7 +286,7 @@ export function checkStock(db, settingsPath, progress) {
           payload,
         });
       } else {
-        thread({
+        threadEvents.get(eventType)({
           ...header,
           event: {
             ...metadata,

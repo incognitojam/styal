@@ -271,6 +271,17 @@ jobs:
       - name: Setup cached dependencies
         uses: ./.github/actions/setup-deps
 
+      - name: Reproduce the stock settings and history decoder
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if git rev-parse --verify "$BASE_SHA^{commit}" >/dev/null 2>&1 &&
+             git diff --quiet "$BASE_SHA...HEAD" -- scripts/move-to-t3 apps/server/src/moveToT3/stock.generated.mjs; then
+            exit 0
+          fi
+          git fetch --no-tags --depth=1 https://github.com/pingdotgg/t3code.git refs/tags/v0.1.14
+          scripts/move-to-t3/rebuild.sh
+
       - name: Review pull request overlap with fork features
         if: github.event_name == 'pull_request'
         continue-on-error: true

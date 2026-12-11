@@ -651,7 +651,10 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
     }
     step = "stock-shape";
     const { checkStockHome } = await import("./gate.ts");
-    checkStockHome(userdataDir, (table, rows) => log(`Checking ${table}: ${rows} rows`));
+    checkStockHome(userdataDir, (table, rows, skipped) => {
+      const note = skipped ? ` (${skipped} skipped with unknown event types)` : "";
+      log(`Checking ${table}: ${rows} ${rows === 1 ? "row" : "rows"}${note}`);
+    });
     // A writer that ignores styal's lock would have changed these while they were carried.
     step = "recheck";
     if (!unchanged()) throw refuse(changed);
