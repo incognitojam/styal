@@ -1,11 +1,30 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
+
 import { describe, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
-import * as Fiber from "effect/Fiber";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as PlatformError from "effect/PlatformError";
 import * as TestClock from "effect/testing/TestClock";
 import { expect } from "vite-plus/test";
 
-import { FIRST_BOOT_TIMING, type StockProbe, waitForStock } from "./firstBoot.ts";
+import * as NodeServices from "../nodeServices.ts";
+import {
+  FIRST_BOOT_TIMING,
+  type StockProbe,
+  bootLogProblems,
+  bootSettings,
+  checkPrivatePath,
+  historyDifferences,
+  waitForStock,
+  withBootSettings,
+  writeFileAtomically,
+} from "./firstBoot.ts";
 
 /** A stock engine whose state the test sets as its clock advances. */
 const fakeStock = () => {
@@ -16,7 +35,7 @@ const fakeStock = () => {
     outstanding: undefined as string | undefined,
   };
   const probe: StockProbe = {
-    started: Effect.sync(() => state.started),
+    started: Effect.sync(() => ({ ready: state.started })),
     settlement: Effect.sync(() => ({
       settled: state.settled,
       pendingScripts: state.pendingScripts,
@@ -102,5 +121,207 @@ describe("waitForStock", () => {
       const error = yield* Fiber.join(fiber);
       expect(error).toMatchObject({ report: ["First boot: settlements did not stabilise"] });
     }),
+  );
+});
+
+describe("bootSettings", () => {
+  it("disables every provider stock would otherwise create, not only the configured ones", () => {
+    const disabled = (ids: string[]) =>
+      Object.fromEntries(ids.map((id) => [id, expect.objectContaining({ enabled: false })]));
+    const defaults = [
+      "codex",
+      "claudeAgent",
+      "cursor",
+      "fx",
+      "opencode",
+      "antigravity",
+      "kiro",
+      "pi",
+      "muse",
+    ];
+    expect(bootSettings({}).settings.providerInstances).toEqual(disabled(defaults));
+    const custom = bootSettings({
+      providerInstances: {
+        "codex-work": {
+          driver: "codex",
+          config: { homePath: "/elsewhere", binaryPath: "/bin/codex" },
+        },
+      },
+    }).settings.providerInstances;
+    expect(custom).toEqual(disabled([...defaults, "codex-work"]));
+    expect(custom).toMatchObject({ "codex-work": { driver: "codex", enabled: false } });
+    expect(JSON.stringify(custom)).not.toContain("/elsewhere");
+  });
+});
+
+describe("historyDifferences", () => {
+  const history = (dir: string, name: string, threads: string[][], messages: string[][]) => {
+    const path = NodePath.join(dir, name);
+    const db = new NodeSqlite.DatabaseSync(path);
+    db.exec(`CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY);
+      CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, deleted_at TEXT);
+      CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT);
+      CREATE TABLE orchestration_v2_projection_turn_items (turn_item_id TEXT PRIMARY KEY, thread_id TEXT);
+      INSERT INTO projection_projects VALUES ('p1');`);
+    for (const [id, deletedAt] of threads)
+      db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?)").run(
+        id!,
+        deletedAt ?? null,
+      );
+    for (const [id, thread] of messages)
+      db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?)").run(
+        id!,
+        thread!,
+      );
+    db.close();
+    return path;
+  };
+
+  it.effect(
+    "finds a replaced row even when the counts match, and allows only deleted history to go",
+    () =>
+      Effect.gen(function* () {
+        const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+        const threads = [["live"], ["gone", "2026-01-01T00:00:00.000Z"]];
+        const snapshot = history(dir, "snapshot.sqlite", threads, [
+          ["m1", "live"],
+          ["m2", "gone"],
+        ]);
+        const pruned = history(dir, "pruned.sqlite", threads, [["m1", "live"]]);
+        const replaced = history(dir, "replaced.sqlite", threads, [
+          ["m3", "live"],
+          ["m2", "gone"],
+        ]);
+        const swapped = history(
+          dir,
+          "swapped.sqlite",
+          [["live"], ["other"]],
+          [
+            ["m1", "live"],
+            ["m2", "gone"],
+          ],
+        );
+
+        expect(historyDifferences(pruned, snapshot).problems).toEqual([]);
+        expect(historyDifferences(replaced, snapshot).problems).toEqual([
+          "orchestration_v2_projection_messages lost rows that were not deleted history",
+          "orchestration_v2_projection_messages gained rows",
+        ]);
+        expect(historyDifferences(swapped, snapshot).problems).toEqual([
+          "orchestration_v2_projection_threads lost rows that were not deleted history",
+          "orchestration_v2_projection_threads gained rows",
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("bootLogProblems", () => {
+  it("names the pinned engine's diagnostics that make an unchanged settlement count meaningless", () => {
+    expect(
+      bootLogProblems("INFO Listening\nWARN automatic thread settlement sweep failed\n"),
+    ).toEqual(["settlement sweep failed"]);
+    expect(bootLogProblems("WARN Failed to read PATH from login shell /bin/zsh.")).toEqual([
+      "PATH probe left the private shell",
+    ]);
+    expect(bootLogProblems("INFO V2 orchestration shutdown reconciliation completed")).toEqual([]);
+  });
+});
+
+describe("withBootSettings", () => {
+  it.effect(
+    "restores the checked bytes and fails, never succeeds, when they cannot be restored",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped();
+        const settingsPath = NodePath.join(dir, "settings.json");
+        const staged = JSON.stringify({ providerInstances: { a: { driver: "codex" } } });
+        NodeFS.writeFileSync(settingsPath, staged);
+
+        const seen = yield* withBootSettings(settingsPath, () => fs.readFileString(settingsPath));
+        expect(JSON.parse(seen).providerInstances.a).toEqual({ driver: "codex", enabled: false });
+        expect(NodeFS.readFileSync(settingsPath, "utf8")).toBe(staged);
+
+        // The boot settings go in by one rename; the restore is the second, which fails here.
+        let renames = 0;
+        const broken = FileSystem.make({
+          ...fs,
+          rename: (from, to) =>
+            ++renames === 2
+              ? Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "rename",
+                    pathOrDescriptor: to,
+                  }),
+                )
+              : fs.rename(from, to),
+        });
+        const exit = yield* Effect.exit(
+          withBootSettings(settingsPath, () => Effect.void).pipe(
+            Effect.provideService(FileSystem.FileSystem, broken),
+          ),
+        );
+        expect(Exit.isSuccess(exit)).toBe(false);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("writeFileAtomically", () => {
+  it.effect("never leaves a partly written file under the final name", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped();
+      const marker = NodePath.join(dir, "stage-complete.json");
+      // A write that leaves half its bytes on disk and then fails, as a full disk does.
+      const halfWrite = FileSystem.make({
+        ...fs,
+        writeFile: (path, content, options) =>
+          fs.writeFile(path, content.slice(0, 5), options).pipe(
+            Effect.andThen(
+              Effect.fail(
+                PlatformError.systemError({
+                  _tag: "Unknown",
+                  module: "FileSystem",
+                  method: "writeFile",
+                  pathOrDescriptor: path,
+                }),
+              ),
+            ),
+          ),
+      });
+      const exit = yield* Effect.exit(
+        writeFileAtomically(marker, '{"engine":"0.1.14"}').pipe(
+          Effect.provideService(FileSystem.FileSystem, halfWrite),
+        ),
+      );
+      expect(Exit.isSuccess(exit)).toBe(false);
+      expect(NodeFS.readdirSync(dir)).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("checkPrivatePath", () => {
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "refuses unless the private shell answers with the private PATH",
+    () =>
+      Effect.gen(function* () {
+        const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+        const shell = NodePath.join(dir, "login-shell");
+        const env = { PATH: NodePath.join(dir, "bin"), SHELL: shell };
+        NodeFS.writeFileSync(
+          shell,
+          `#!/bin/sh\nprintf '__T3CODE_ENV_PATH_START__\\n%s\\n__T3CODE_ENV_PATH_END__\\n' "$PATH"\n`,
+          { mode: 0o700 },
+        );
+        expect(() => checkPrivatePath(env, "linux")).not.toThrow();
+        // As on a noexec mount: stock would fall back to the person's own login shell.
+        NodeFS.chmodSync(shell, 0o600);
+        expect(() => checkPrivatePath(env, "linux")).toThrow("private shell");
+        expect(() => checkPrivatePath({ ...env, PATH: `${dir}:/usr/bin` }, "linux")).toThrow(
+          'path contains ":"',
+        );
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

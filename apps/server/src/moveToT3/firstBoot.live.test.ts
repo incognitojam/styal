@@ -31,13 +31,17 @@ const at = "2026-01-01T00:00:00.000Z";
 const json = (value: unknown) => JSON.stringify(value).replaceAll("'", "''");
 const git = (cwd: string, ...args: string[]) =>
   NodeChildProcess.execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+const windows = HostProcess.Platform.defaultValue() === "win32";
 
+/** Every file under `root`, `.git` included, by content; links by target. */
 function treeDigest(root: string) {
   const digests: Record<string, string> = {};
   const walk = (dir: string) => {
     for (const entry of NodeFS.readdirSync(dir, { withFileTypes: true })) {
       const path = NodePath.join(dir, entry.name);
       if (entry.isDirectory()) walk(path);
+      else if (entry.isSymbolicLink())
+        digests[NodePath.relative(root, path)] = NodeFS.readlinkSync(path);
       else
         digests[NodePath.relative(root, path)] = NodeCrypto.createHash("sha256")
           .update(NodeFS.readFileSync(path))
@@ -48,7 +52,7 @@ function treeDigest(root: string) {
   return digests;
 }
 
-const threadPayload = (id: string, deletedAt: string | null) => ({
+const thread = (id: string, extra: Record<string, unknown> = {}) => ({
   id,
   projectId: "p1",
   title: `Thread ${id}`,
@@ -66,22 +70,60 @@ const threadPayload = (id: string, deletedAt: string | null) => ({
   createdAt: at,
   updatedAt: at,
   archivedAt: null,
-  deletedAt,
+  deletedAt: null,
+  ...extra,
+});
+const run = (id: string, threadId: string) => ({
+  id,
+  threadId,
+  ordinal: 1,
+  providerInstanceId: "codex-work",
+  modelSelection: { instanceId: "codex-work", model: "sample" },
+  providerThreadId: null,
+  userMessageId: `m-${id}`,
+  rootNodeId: null,
+  activeAttemptId: null,
+  status: "completed",
+  requestedAt: at,
+  startedAt: at,
+  completedAt: at,
+  checkpointId: null,
+  contextHandoffId: null,
 });
 
 /**
- * A styal home at ledgers 86/16 whose project is a real Git repository holding the checkpoint
- * ref of a deleted thread, which stock deletes on start whenever it can run Git there.
+ * A styal home with decoys stock would touch if it could: a repository and worktree of a
+ * finished delegated thread, a deleted thread's checkpoint ref, a provider home and binary, a
+ * settle script, and recording CLIs first on the mover's PATH.
  */
 const makeHome = Effect.fn("makeHome")(function* (root: string) {
   const styalHome = NodePath.join(root, "styal");
   const userdata = NodePath.join(styalHome, "userdata");
-  const repo = NodePath.join(root, "repo");
-  const providerHome = NodePath.join(root, "codex-home");
-  NodeFS.mkdirSync(userdata, { recursive: true });
-  NodeFS.mkdirSync(repo);
-  NodeFS.mkdirSync(providerHome);
-  NodeFS.writeFileSync(NodePath.join(providerHome, "config.toml"), "# synthetic\n");
+  const decoy = NodePath.join(root, "decoy");
+  const repo = NodePath.join(decoy, "repo");
+  const worktree = NodePath.join(decoy, "worktree");
+  const providerHome = NodePath.join(decoy, "codex-home");
+  const home = NodePath.join(decoy, "home");
+  const bin = NodePath.join(decoy, "bin");
+  const calls = NodePath.join(root, "calls.log");
+  for (const dir of [userdata, repo, providerHome, bin, NodePath.join(home, ".codex")])
+    NodeFS.mkdirSync(dir, { recursive: true });
+  NodeFS.writeFileSync(NodePath.join(providerHome, "config.toml"), "# decoy\n");
+  NodeFS.writeFileSync(NodePath.join(home, ".codex", "auth.json"), "{}\n");
+  for (const name of ["git", "gh", "codex", "claude", "opencode", "cursor-agent", "node"])
+    if (windows)
+      NodeFS.writeFileSync(
+        NodePath.join(bin, `${name}.cmd`),
+        `@echo ${name} %*>>"${calls}"\r\n@exit /b 1\r\n`,
+      );
+    else
+      NodeFS.writeFileSync(
+        NodePath.join(bin, name),
+        `#!/bin/sh\necho "${name} $*" >> '${calls}'\nexit 1\n`,
+        {
+          mode: 0o755,
+        },
+      );
   git(repo, "init", "-q");
   git(
     repo,
@@ -95,8 +137,13 @@ const makeHome = Effect.fn("makeHome")(function* (root: string) {
     "-m",
     "init",
   );
-  const checkpointRef = `refs/t3/checkpoints/${Buffer.from("t2").toString("base64url")}/turn/1`;
-  git(repo, "update-ref", checkpointRef, "HEAD");
+  git(repo, "worktree", "add", "-q", worktree);
+  git(
+    repo,
+    "update-ref",
+    `refs/t3/checkpoints/${Buffer.from("t-deleted").toString("base64url")}/turn/1`,
+    "HEAD",
+  );
 
   const dbPath = NodePath.join(userdata, "statev2.sqlite");
   yield* Effect.gen(function* () {
@@ -105,6 +152,19 @@ const makeHome = Effect.fn("makeHome")(function* (root: string) {
     yield* sql`PRAGMA synchronous=OFF`;
     yield* runAllMigrations();
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })));
+  const threads = [
+    thread("t-live"),
+    thread("t-deleted", { deletedAt: at }),
+    thread("t-delegated", {
+      worktreePath: worktree,
+      branch: "worktree",
+      delegatedFrom: {
+        environmentId: "env-elsewhere",
+        threadId: "t-remote",
+        title: "Remote parent",
+      },
+    }),
+  ];
   const db = new NodeSqlite.DatabaseSync(dbPath);
   try {
     db.exec(
@@ -120,22 +180,30 @@ const makeHome = Effect.fn("makeHome")(function* (root: string) {
         .join("") +
         `INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at)
            VALUES ('p1','Fixture project','${repo.replaceAll("'", "''")}','[]','${at}','${at}');` +
-        (
-          [
-            ["t1", null],
-            ["t2", at],
-          ] as const
-        )
+        threads
           .map(
-            ([id, deletedAt]) =>
-              `INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,deleted_at,payload_json)
-                 VALUES ('${id}','p1','Thread ${id}','codex','full-access','default','${at}','${at}',${deletedAt === null ? "NULL" : `'${deletedAt}'`},'${json(threadPayload(id, deletedAt))}');`,
+            (
+              t,
+            ) => `INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,deleted_at,payload_json)
+               VALUES ('${t.id}','p1','${t.title}','codex','full-access','default','${at}','${at}',${t.deletedAt === null ? "NULL" : `'${at}'`},'${json(t)}');
+             INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,status,requested_at,completed_at,payload_json)
+               VALUES ('r-${t.id}','${t.id}',1,'codex','completed','${at}','${at}','${json(run(`r-${t.id}`, t.id))}');`,
           )
           .join(""),
     );
   } finally {
     db.close();
   }
+  const secret = { name: "OPENAI_API_KEY", value: "", sensitive: true, valueRedacted: true };
+  NodeFS.mkdirSync(NodePath.join(userdata, "secrets"));
+  NodeFS.writeFileSync(
+    NodePath.join(
+      userdata,
+      "secrets",
+      `provider-env-${Buffer.from("codex-work").toString("base64url")}-${Buffer.from(secret.name).toString("base64url")}.bin`,
+    ),
+    "synthetic-protected-value",
+  );
   NodeFS.writeFileSync(
     NodePath.join(userdata, "settings.json"),
     JSON.stringify({
@@ -144,26 +212,34 @@ const makeHome = Effect.fn("makeHome")(function* (root: string) {
         {
           id: "s",
           name: "Tidy",
-          command: "true",
+          command: windows ? `echo settle>>"${calls}"` : `echo settle >> '${calls}'`,
           icon: "play",
           runOnWorktreeCreate: false,
           runOnSettle: true,
         },
       ],
       providerInstances: {
-        "codex-work": { driver: "codex", enabled: true, config: { homePath: providerHome } },
+        "codex-work": {
+          driver: "codex",
+          enabled: true,
+          environment: [secret],
+          config: {
+            homePath: providerHome,
+            binaryPath: NodePath.join(bin, windows ? "codex.cmd" : "codex"),
+          },
+        },
       },
     }),
   );
   NodeFS.writeFileSync(NodePath.join(userdata, "server-owner.sqlite"), "");
-  return { root, styalHome, repo, providerHome, checkpointRef };
+  return { styalHome, decoy, repo, home, bin, calls };
 });
 
 const live = process.env.STYAL_MOVE_TO_T3_LIVE === "1";
 
 describe("first boot on the published stock engine", () => {
   it.live.runIf(live)(
-    "boots a converted home, stops it gracefully and by force, and keeps it inside staging",
+    "boots a converted home, stops it gracefully and by force, and touches nothing outside staging",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -182,15 +258,22 @@ describe("first boot on the published stock engine", () => {
           sources: STOCK_ENGINE_SOURCES,
           log: () => {},
         });
+        // The mover's own environment, with the decoys first on its PATH.
+        const moverEnvironment = {
+          ...environment,
+          PATH: `${home.bin}${NodePath.delimiter}${environment.PATH ?? ""}`,
+          HOME: home.home,
+          USERPROFILE: home.home,
+        };
         const outside = () => ({
-          repo: treeDigest(home.repo),
-          providerHome: treeDigest(home.providerHome),
+          decoys: treeDigest(home.decoy),
+          refs: git(home.repo, "for-each-ref", "--format=%(refname) %(objectname)"),
+          worktrees: git(home.repo, "worktree", "list", "--porcelain"),
           styal: treeDigest(home.styalHome),
         });
         const before = outside();
 
         for (const forcedStop of [false, true]) {
-          const attempt = forcedStop ? "forced" : "graceful";
           const { stageDir, userdataDir, protectedValues } = yield* Effect.promise(() =>
             stageMoveToT3({
               styalHome: home.styalHome,
@@ -198,19 +281,19 @@ describe("first boot on the published stock engine", () => {
               t3Home,
               allowSettleScripts: true,
               rehearsal: false,
-              attempt,
+              attempt: forcedStop ? "forced" : "graceful",
               platform,
               log: () => {},
             }),
           );
-          const staged = NodeFS.readFileSync(NodePath.join(userdataDir, "settings.json"));
-          const lines: string[] = [];
+          const stagedSettings = NodeFS.readFileSync(NodePath.join(userdataDir, "settings.json"));
+          const stagedSecrets = treeDigest(NodePath.join(userdataDir, "secrets"));
           const result = yield* firstBootStock({
             stageDir,
             archive,
             asset,
             platform,
-            environment,
+            environment: moverEnvironment,
             protectedValues,
             forcedStop,
             timing: {
@@ -219,15 +302,19 @@ describe("first boot on the published stock engine", () => {
               stableFor: Duration.seconds(3),
               settleAtLeast: Duration.seconds(5),
             },
-            log: (line) => lines.push(line),
+            log: () => {},
           });
 
-          expect(result.graceful).toBe(!forcedStop);
-          expect(result.counts).toEqual({ projects: 1, threads: 2, messages: 0, turnItems: 0 });
+          expect(result.stop).toBe(forcedStop ? "forced" : "graceful");
+          expect(result.threadsSettledAtFirstBoot).toBe(1);
+          expect(result.counts).toEqual({ projects: 1, threads: 3, messages: 0, turnItems: 0 });
           expect(
             JSON.parse(NodeFS.readFileSync(NodePath.join(stageDir, STAGE_COMPLETE_FILE), "utf8")),
-          ).toMatchObject({ engine: "0.1.14" });
-          expect(NodeFS.readFileSync(NodePath.join(userdataDir, "settings.json"))).toEqual(staged);
+          ).toMatchObject({ engine: "0.1.14", ledger: 130, stop: result.stop });
+          expect(NodeFS.readFileSync(NodePath.join(userdataDir, "settings.json"))).toEqual(
+            stagedSettings,
+          );
+          expect(treeDigest(NodePath.join(userdataDir, "secrets"))).toMatchObject(stagedSecrets);
           for (const sidecar of ["-wal", "-shm"])
             expect(NodeFS.existsSync(NodePath.join(userdataDir, `statev2.sqlite${sidecar}`))).toBe(
               false,
@@ -240,19 +327,34 @@ describe("first boot on the published stock engine", () => {
               db.prepare("SELECT max(migration_id) AS n FROM effect_sql_migrations").get()?.n,
             ).toBe(130);
             expect(db.prepare("SELECT count(*) AS n FROM auth_pairing_links").get()?.n).toBe(0);
+            expect(
+              db
+                .prepare(
+                  "SELECT json_extract(payload_json, '$.settledOverride') AS s FROM orchestration_v2_projection_threads WHERE thread_id = 't-delegated'",
+                )
+                .get()?.s,
+            ).toBe("settled");
           } finally {
             db.close();
           }
-          // Stock would have deleted this ref, and touched the provider home, had it reached them.
-          expect(git(home.repo, "for-each-ref", "--format=%(refname)", "refs/t3/")).toBe(
-            home.checkpointRef,
-          );
+          // Every provider stock knows of stayed disabled, so none was probed.
+          const caches = NodePath.join(stageDir, "caches");
+          for (const name of NodeFS.readdirSync(caches).filter((file) => file.endsWith(".json")))
+            expect(
+              JSON.parse(NodeFS.readFileSync(NodePath.join(caches, name), "utf8")),
+            ).toMatchObject({
+              enabled: false,
+            });
+          expect(
+            NodeFS.readFileSync(NodePath.join(stageDir, "first-boot.log"), "utf8"),
+          ).not.toMatch(/health check/i);
+          // Nothing was run, written, deleted or settled outside the staging folder.
+          expect(NodeFS.existsSync(home.calls)).toBe(false);
           expect(outside()).toEqual(before);
         }
       }).pipe(
         Effect.scoped,
         Effect.provide([NodeServices.layer, FetchHttpClient.layer, NetService.layer]),
       ),
-    600_000,
   );
 });

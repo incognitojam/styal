@@ -125,7 +125,7 @@ export const runMoveToT3Stage = Effect.fn("cli.moveToT3.stage")(function* (input
     catch: (cause) => (isRefusal(cause) ? cause : new MoveToT3Failed({ cause })),
     // The lock must outlive every copy; an interrupt waits for staging to stop.
   }).pipe(Effect.uninterruptible);
-  yield* firstBootStock({
+  const booted = yield* firstBootStock({
     stageDir: staged.stageDir,
     archive,
     asset,
@@ -135,7 +135,7 @@ export const runMoveToT3Stage = Effect.fn("cli.moveToT3.stage")(function* (input
     // @effect-diagnostics-next-line globalConsole:off
     log: (line) => console.log(line),
   });
-  return staged;
+  return { ...staged, ...booted, moveRoot };
 }, Effect.scoped);
 
 export const moveToT3Command = Command.make("move-to-t3", {
@@ -166,7 +166,7 @@ export const moveToT3Command = Command.make("move-to-t3", {
     Effect.gen(function* () {
       if (!flags.stageOnly)
         return yield* refusal("Only `styal move-to-t3 --stage-only` is available in this build.");
-      const { stageDir } = yield* runMoveToT3Stage({
+      const result = yield* runMoveToT3Stage({
         ...flags,
         obtainEngine: (cacheDir, asset) =>
           obtainStockEngine({
@@ -187,7 +187,10 @@ export const moveToT3Command = Command.make("move-to-t3", {
         }),
       );
       yield* Console.log(
-        `Staged in ${stageDir}. Nothing outside it changed; styal is untouched and can be started again.\nT3 Code v0.1.14 started once on the staged data, ran its own upgrade and stopped, and the result passed every check.`,
+        [
+          `Staged in ${result.stageDir}. The move wrote only inside ${result.moveRoot} and a private temporary folder it removed; styal is untouched and can be started again.`,
+          `T3 Code v0.1.14 upgraded the staged copy to its migration ${result.ledger}, settled ${result.threadsSettledAtFirstBoot} finished threads and was stopped ${result.stop === "graceful" ? "cleanly" : "by force"}. It could find no git, gh or agent program and had every provider turned off; it read, but could not change, your project folders. The result passed T3 Code's own data checks, its recovery checks and a row-by-row comparison with styal's data.`,
+        ].join("\n"),
       );
     }).pipe(
       // A refusal is an answer, not a crash: print it without a stack trace.
