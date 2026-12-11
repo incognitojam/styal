@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-11T06:57:04.296Z",
+  "updatedAt": "2026-12-11T23:56:53.565Z",
   "compatibility": [
     {
       "driver": "codex",
@@ -18,7 +18,7 @@
           "styal": "0.1.1-nightly.20261127.1681"
         },
         {
-          "version": "0.177.1",
+          "version": "0.177.3",
           "package": "@openai/codex",
           "styal": "0.1.1-nightly.20261129.1697"
         }
