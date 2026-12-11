@@ -17,13 +17,14 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { expect, vi } from "vite-plus/test";
 
-import { MoveToT3Failed, runMoveToT3Stage } from "../cli/moveToT3.ts";
+import { runMoveToT3Stage } from "../cli/moveToT3.ts";
 import * as NodeServices from "../nodeServices.ts";
 import { runAllMigrations } from "../persistence/ForkMigrations.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
-import { MoveToT3Refusal } from "./refusal.ts";
-import { stageMoveToT3 } from "./stage.ts";
+import { MoveToT3Failed, MoveToT3Refusal } from "./refusal.ts";
+import { STAGE_COMPLETE_FILE, stageMoveToT3 } from "./stage.ts";
 
 const at = "2026-01-01T00:00:00.000Z";
 const isRefusal = Schema.is(MoveToT3Refusal);
@@ -33,7 +34,10 @@ const tempRoot = Effect.gen(function* () {
   return { path: yield* fs.makeTempDirectoryScoped({ prefix: "move-to-t3-" }) };
 });
 
-// A synthetic styal home whose database has styal's real schema and ledgers 1–86 and 1–16.
+/**
+ * A synthetic styal home as a current release leaves it after a clean start and quit: styal's
+ * real schema at ledgers 1–86 and 1–16, old-history passes finished, settings folded, a lock file.
+ */
 const makeHome = Effect.fn("makeHome")(function* (root: string) {
   const styalHome = NodePath.join(root, "styal");
   const userdata = NodePath.join(styalHome, "userdata");
@@ -54,11 +58,26 @@ const makeHome = Effect.fn("makeHome")(function* (root: string) {
       db.close();
     }
   };
-  return { styalHome, userdata, dbPath, t3Home: NodePath.join(root, "t3"), seed };
+  seed(
+    ["legacy-activity-references", "legacy-plans-reasoning-imported", "legacy-tool-items-rederived"]
+      .map((name) => marker(name))
+      .join(""),
+  );
+  const writeSettings = (settings: unknown) =>
+    NodeFS.writeFileSync(
+      NodePath.join(userdata, "settings.json"),
+      typeof settings === "string" ? settings : JSON.stringify(settings),
+    );
+  writeSettings({ projectSettingsFolded: true });
+  NodeFS.writeFileSync(NodePath.join(userdata, "server-owner.sqlite"), "");
+  return { styalHome, userdata, dbPath, t3Home: NodePath.join(root, "t3"), seed, writeSettings };
 });
 type Home = Effect.Success<ReturnType<typeof makeHome>>;
 
 const json = (value: unknown) => JSON.stringify(value).replaceAll("'", "''");
+const marker = (name: string) =>
+  `INSERT INTO orchestration_v2_projection_metadata(projection_name,schema_version,last_sequence,updated_at)
+   VALUES ('${name}',1,0,'${at}');`;
 const project = (id: string, title: string, scripts: unknown[] = []) =>
   `INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at)
    VALUES ('${id}','${title}','/work/${id}','${json(scripts)}','${at}','${at}');`;
@@ -93,20 +112,25 @@ function treeDigest(root: string) {
         digests[NodePath.relative(root, path)] = NodeCrypto.createHash("sha256")
           .update(NodeFS.readFileSync(path))
           .digest("hex");
+      else if (entry.isSymbolicLink())
+        digests[NodePath.relative(root, path)] = NodeFS.readlinkSync(path);
     }
   };
   walk(root);
   return digests;
 }
 
-const stage = (home: Home, options: { readonly allowSettleScripts?: boolean } = {}) =>
+const stage = (
+  home: Home,
+  options: { readonly allowSettleScripts?: boolean; readonly t3Home?: string } = {},
+) =>
   Effect.flatMap(HostProcess.Platform, (platform) =>
     Effect.tryPromise({
       try: () =>
         stageMoveToT3({
           styalHome: home.styalHome,
           otherStyalHomes: [],
-          t3Home: home.t3Home,
+          t3Home: options.t3Home ?? home.t3Home,
           allowSettleScripts: options.allowSettleScripts ?? false,
           rehearsal: false,
           attempt: "attempt",
@@ -132,6 +156,19 @@ const query = (path: string, sql: string) => {
 };
 const payloads = (path: string, sql: string) =>
   query(path, sql).map((row) => JSON.parse(String(row.payload_json)));
+
+// Like `taskkill /F` on Windows: the writer dies without checkpointing.
+const killedWriter = (dbPath: string, statement: string) => {
+  const writer = NodeChildProcess.spawnSync(process.execPath, [
+    "-e",
+    `const db = new (require("node:sqlite").DatabaseSync)(process.argv[1]);
+     db.exec("PRAGMA wal_autocheckpoint=0");
+     db.exec(${JSON.stringify(statement)});
+     process.kill(process.pid, "SIGKILL");`,
+    dbPath,
+  ]);
+  expect(writer.status).not.toBe(0);
+};
 
 describe("stageMoveToT3", () => {
   it.effect(
@@ -168,27 +205,49 @@ describe("stageMoveToT3", () => {
               ],
             }) +
             `INSERT INTO orchestration_v2_projection_provider_threads(provider_thread_id,thread_id,provider,status,updated_at,payload_json)
-         VALUES ('pt1','t1','codex','active','${at}','{"status":"active","pendingBackgroundTasks":[{"id":"one"}]}');` +
+             VALUES ('pt1','t1','codex','active','${at}','{"status":"active","pendingBackgroundTasks":[{"id":"one"}]}');` +
             schedule("Nightly fixture", "succeeded") +
             `INSERT INTO auth_sessions(session_id,subject,scopes,method,issued_at,expires_at)
-         VALUES ('s1','owner','[]','pairing','${at}','${at}');`,
+             VALUES ('s1','owner','[]','pairing','${at}','${at}');` +
+            // Present only for a while after a re-derive pass changed items.
+            "CREATE TABLE styal_legacy_v1_rederived_items (turn_item_id TEXT PRIMARY KEY);",
         );
         const env = { name: "OPENAI_API_KEY", value: "", sensitive: true, valueRedacted: true };
-        NodeFS.writeFileSync(
-          NodePath.join(home.userdata, "settings.json"),
-          JSON.stringify({
-            providerInstances: {
-              "codex-work": { driver: "codex", environment: [env, { name: "PLAIN", value: "1" }] },
-              gravity: { driver: "antigravity", config: { apiKey: SECRET_REDACTED } },
+        const reference = { provider: "vault", reference: "synthetic/item" };
+        const secretProviders = { vault: { enabled: true } };
+        home.writeSettings({
+          providerInstances: {
+            "codex-work": {
+              driver: "codex",
+              // The same protected variable twice, as styal's settings code tolerates.
+              environment: [
+                env,
+                env,
+                { name: "PLAIN", value: "1" },
+                { name: "FROM_VAULT", value: "", sensitive: true, secret: reference },
+              ],
             },
-            defaultProjectScripts: [{ id: "s", name: "Setup", command: "true", icon: "deploy" }],
-            projectSettingsFolded: true,
-            projectSettingsOverrides: {
-              p1: { defaultThreadEnvMode: "worktree", defaultAutoPull: true },
+            gravity: { driver: "antigravity", config: { apiKey: SECRET_REDACTED } },
+          },
+          secretProviders,
+          defaultRuntimeMode: "approval-required",
+          enableAgentBrowserAccess: false,
+          linkedEnvironmentsEnabled: true,
+          incomingMachineAccess: "view-only",
+          defaultProjectScripts: [{ id: "s", name: "Setup", command: "true", icon: "deploy" }],
+          projectSettingsFolded: true,
+          projectSettingsOverrides: {
+            p1: {
+              defaultThreadEnvMode: "worktree",
+              defaultRuntimeMode: "approval-required",
+              enableAgentBrowserAccess: false,
+              providerInstances: { "codex-work": { enabled: false } },
+              defaultAutoPull: true,
+              worktreeCleanup: { onMerge: true },
             },
-            projectCoordinatorsEnabled: true,
-          }),
-        );
+          },
+          projectCoordinatorsEnabled: true,
+        });
         const secrets = NodePath.join(home.userdata, "secrets");
         NodeFS.mkdirSync(secrets);
         const envSlot = slot("env", "codex-work", "OPENAI_API_KEY");
@@ -196,14 +255,21 @@ describe("stageMoveToT3", () => {
         NodeFS.writeFileSync(NodePath.join(secrets, envSlot), "synthetic-env");
         NodeFS.writeFileSync(NodePath.join(secrets, configSlot), "synthetic-config");
         NodeFS.writeFileSync(NodePath.join(secrets, "unrelated.bin"), "not carried");
-        NodeFS.mkdirSync(NodePath.join(home.userdata, "attachments", "t1"), { recursive: true });
-        NodeFS.writeFileSync(NodePath.join(home.userdata, "attachments", "t1", "image.png"), "png");
-        const shadow = NodePath.join(home.userdata, "providers", "codex", "work", "shadow");
+        // Attachments relocated to another folder through a link at the tree's root.
+        const attachments = NodePath.join(root.path, "attachments-elsewhere");
+        NodeFS.mkdirSync(NodePath.join(attachments, "t1"), { recursive: true });
+        const image = NodePath.join(attachments, "t1", "image.png");
+        NodeFS.writeFileSync(image, "png");
+        NodeFS.utimesSync(image, 1767225600, 1767225600); // `at`, in seconds
+        NodeFS.symlinkSync(attachments, NodePath.join(home.userdata, "attachments"), "junction");
+        const codex = NodePath.join(home.userdata, "providers", "codex");
+        const shadow = NodePath.join(codex, "work", "shadow");
         NodeFS.mkdirSync(shadow, { recursive: true });
         NodeFS.writeFileSync(NodePath.join(shadow, "auth.json"), "{}");
         const shared = NodePath.join(root.path, "shared-codex");
         NodeFS.mkdirSync(shared);
         NodeFS.symlinkSync(shared, NodePath.join(shadow, "skills"), "junction");
+        NodeFS.symlinkSync("work", NodePath.join(codex, "current"), "dir");
         const before = treeDigest(home.styalHome);
 
         const { userdataDir } = yield* stage(home);
@@ -255,7 +321,7 @@ describe("stageMoveToT3", () => {
         expect(
           query(
             db,
-            "SELECT name FROM sqlite_master WHERE name IN ('yngatech_sql_migrations','hardware_leases')",
+            "SELECT name FROM sqlite_master WHERE name IN ('yngatech_sql_migrations','hardware_leases','styal_legacy_v1_rederived_items')",
           ),
         ).toEqual([]);
 
@@ -265,11 +331,22 @@ describe("stageMoveToT3", () => {
           projectSettingsFolded: true,
           defaultAutoPull: false,
           autoResumeLimitedThreads: false,
+          enablePreviewTunnel: false,
+          defaultRuntimeMode: "approval-required",
+          enableAgentBrowserAccess: false,
+          linkedEnvironmentsEnabled: false,
+          secretProviders,
         });
         expect(settings.providerInstances.gravity.config.apiKey).toBe(SECRET_REDACTED);
+        expect(settings.providerInstances["codex-work"].environment[3].secret).toEqual(reference);
         expect(settings.defaultProjectScripts[0].icon).toBe("play");
         expect(settings.projectSettingsOverrides).toEqual({
-          p1: { defaultThreadEnvMode: "worktree" },
+          p1: {
+            defaultThreadEnvMode: "worktree",
+            defaultRuntimeMode: "approval-required",
+            enableAgentBrowserAccess: false,
+            providerInstances: { "codex-work": { enabled: false } },
+          },
         });
         expect(settings.projectCoordinatorsEnabled).toBeUndefined();
         const stagedSecrets = NodePath.join(userdataDir, "secrets");
@@ -281,14 +358,25 @@ describe("stageMoveToT3", () => {
         );
         if ((yield* HostProcess.Platform) !== "win32")
           expect(NodeFS.statSync(settingsPath).mode & 0o777).toBe(0o600);
+        const stagedImage = NodePath.join(userdataDir, "attachments", "t1", "image.png");
+        expect(NodeFS.lstatSync(NodePath.join(userdataDir, "attachments")).isDirectory()).toBe(
+          true,
+        );
+        expect(NodeFS.readFileSync(stagedImage, "utf8")).toBe("png");
+        expect(NodeFS.statSync(stagedImage).mtime.toISOString()).toBe(at);
+        const stagedCodex = NodePath.join(userdataDir, "providers", "codex");
         expect(
-          NodeFS.readFileSync(NodePath.join(userdataDir, "attachments", "t1", "image.png"), "utf8"),
-        ).toBe("png");
-        const copiedShadow = NodePath.join(userdataDir, "providers", "codex", "work", "shadow");
-        expect(NodeFS.readFileSync(NodePath.join(copiedShadow, "auth.json"), "utf8")).toBe("{}");
-        expect(NodeFS.realpathSync(NodePath.join(copiedShadow, "skills"))).toBe(
+          NodeFS.readFileSync(NodePath.join(stagedCodex, "work", "shadow", "auth.json"), "utf8"),
+        ).toBe("{}");
+        expect(NodeFS.realpathSync(NodePath.join(stagedCodex, "work", "shadow", "skills"))).toBe(
           NodeFS.realpathSync(shared),
         );
+        expect(NodeFS.readlinkSync(NodePath.join(stagedCodex, "current"))).toBe("work");
+        const complete = NodePath.join(stageDir(home), STAGE_COMPLETE_FILE);
+        expect(JSON.parse(NodeFS.readFileSync(complete, "utf8"))).toEqual({
+          counts: { projects: 1, threads: 1, messages: 0, turnItems: 0 },
+          protectedValues: 2,
+        });
         expect(NodeFS.existsSync(NodePath.join(stageDir(home), "move-report.txt"))).toBe(false);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
@@ -300,16 +388,19 @@ describe("stageMoveToT3", () => {
         { length: 12 },
         (_, i) => thread(`t${i}`, `Busy thread ${i}`) + run(`r${i}`, `t${i}`, "running"),
       ).join(""),
+      step: "convert",
       label: "orchestration_v2_projection_runs: 12 threads",
     },
     {
       name: "unanswered approval",
       seed: thread("t1", "Busy thread") + runtimeRequest("pending"),
+      step: "convert",
       label: "orchestration_v2_projection_runtime_requests: 1 threads",
     },
     {
       name: "queued message",
       seed: thread("t1", "Busy thread") + turnItem("q1", null, "user_message", "pending"),
+      step: "convert",
       label: "orchestration_v2_projection_turn_items: 1 threads",
     },
     {
@@ -318,44 +409,102 @@ describe("stageMoveToT3", () => {
         thread("t1", "Busy thread") +
         run("r1", "t1", "completed") +
         turnItem("c1", "r1", "command_execution", "running"),
+      step: "convert",
       label: "Background command on a finished run: 1 threads",
     },
     {
       name: "running scheduled task",
       seed: schedule("Busy thread", "running"),
+      step: "convert",
       label: "scheduled_tasks: 1 threads",
     },
     {
       name: "unfinished history import",
       seed: `INSERT INTO projection_threads(thread_id,project_id,title,created_at,updated_at)
         VALUES ('v1','p1','Busy thread','${at}','${at}');`,
+      step: "convert",
       label: "Unimported V1 thread: 1 threads",
     },
     {
-      name: "migration ledger other than 86 / 16",
-      seed: "DELETE FROM effect_sql_migrations WHERE migration_id=86;",
-      label: "Unexpected migration ledger effect_sql_migrations",
+      // Caught only by stock's recovery checks, after the conversion's own changes.
+      name: "queued run stock would resume",
+      seed: thread("t1", "Busy thread") + run("r1", "t1", "queued"),
+      step: "convert",
+      label: "queued-runs: 1 threads",
     },
-  ])("refuses a $name and writes a value-free report", ({ seed, label }) =>
+    {
+      name: "migration ledger missing an id",
+      seed: "DELETE FROM effect_sql_migrations WHERE migration_id=86;",
+      step: "history",
+      label: "Migration ledger effect_sql_migrations at ids 86",
+    },
+    {
+      name: "migration ledger naming another migration",
+      seed: "UPDATE effect_sql_migrations SET name='Other' WHERE migration_id=60;",
+      step: "history",
+      label: "Migration ledger effect_sql_migrations at ids 60",
+    },
+    {
+      name: "later old-history pass not finished",
+      seed: "DELETE FROM orchestration_v2_projection_metadata WHERE projection_name='legacy-tool-items-rederived';",
+      step: "history",
+      label: "Unfinished history pass: legacy-tool-items-rederived",
+    },
+    {
+      name: "old-history fence still pending",
+      seed: marker("legacy-plans-reasoning-fence-pending"),
+      step: "history",
+      label: "Unfinished history pass: legacy-plans-reasoning-fence-pending",
+    },
+    {
+      name: "settings file not yet folded",
+      settings: () => ({}),
+      step: "settings",
+      label: "styal has not yet moved project defaults into its settings",
+    },
+    {
+      name: "settings file of another shape",
+      settings: () => "[]",
+      step: "settings",
+      label: "does not have the shape styal writes",
+    },
+    {
+      name: "provider path inside styal's data",
+      settings: (home: Home) => ({
+        projectSettingsFolded: true,
+        providerInstances: {
+          work: {
+            driver: "codex",
+            config: { homePath: NodePath.join(home.userdata, "providers", "codex", "work") },
+          },
+        },
+      }),
+      step: "settings",
+      label: "Provider path inside styal's data at providerInstances[0].config.homePath",
+    },
+  ])("refuses a $name and writes a value-free report", ({ seed, settings, step, label }) =>
     Effect.gen(function* () {
       const root = yield* tempRoot;
       const home = yield* makeHome(root.path);
-      home.seed(project("p1", "Fixture project") + seed);
+      home.seed(project("p1", "Fixture project") + (seed ?? ""));
+      if (settings) home.writeSettings(settings(home));
       const before = treeDigest(home.styalHome);
 
       const error = yield* refusal(stage(home));
 
-      if (seed.includes("Busy thread")) {
+      if (seed?.includes("Busy thread")) {
         expect(error.detail).toContain("Busy thread");
         expect(error.detail.match(/Busy thread/g)?.length).toBeLessThanOrEqual(10);
       }
       const report = NodeFS.readFileSync(NodePath.join(stageDir(home), "move-report.txt"), "utf8");
-      expect(report).toContain("stopped at step: convert");
+      expect(report).toContain(`stopped at step: ${step}`);
       expect(report).toContain(label);
       expect(report).not.toContain("Busy thread");
+      expect(report).not.toContain(root.path);
       expect(NodeFS.existsSync(NodePath.join(stageDir(home), "schedules-before-stock.json"))).toBe(
         false,
       );
+      expect(NodeFS.existsSync(NodePath.join(stageDir(home), STAGE_COMPLETE_FILE))).toBe(false);
       expect(treeDigest(home.styalHome)).toEqual(before);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
@@ -364,22 +513,16 @@ describe("stageMoveToT3", () => {
     Effect.gen(function* () {
       const root = yield* tempRoot;
       const home = yield* makeHome(root.path);
-      // Like `taskkill /F` on Windows: the writer dies without checkpointing.
-      const writer = NodeChildProcess.spawnSync(process.execPath, [
-        "-e",
-        `const db = new (require("node:sqlite").DatabaseSync)(process.argv[1]);
-       db.exec("PRAGMA wal_autocheckpoint=0");
-       db.exec(${JSON.stringify(project("wal", "Only in the WAL"))});
-       process.kill(process.pid, "SIGKILL");`,
-        home.dbPath,
-      ]);
-      expect(writer.status).not.toBe(0);
+      killedWriter(home.dbPath, project("wal", "Only in the WAL"));
       expect(NodeFS.statSync(`${home.dbPath}-wal`).size).toBeGreaterThan(0);
+      // The copies must still be foldable when the source files are read-only.
+      for (const file of [home.dbPath, `${home.dbPath}-wal`]) NodeFS.chmodSync(file, 0o444);
       const before = treeDigest(home.styalHome);
 
       const { userdataDir } = yield* stage(home);
 
       expect(treeDigest(home.styalHome)).toEqual(before);
+      for (const file of [home.dbPath, `${home.dbPath}-wal`]) NodeFS.chmodSync(file, 0o644);
       const staged = NodePath.join(userdataDir, "statev2.sqlite");
       expect(query(staged, "SELECT title FROM projection_projects")).toEqual([
         { title: "Only in the WAL" },
@@ -389,19 +532,36 @@ describe("stageMoveToT3", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("finds the WAL of a database reached through a file link", () =>
+    Effect.gen(function* () {
+      const root = yield* tempRoot;
+      const home = yield* makeHome(root.path);
+      const target = NodePath.join(root.path, "elsewhere.sqlite");
+      NodeFS.renameSync(home.dbPath, target);
+      NodeFS.symlinkSync(target, home.dbPath, "file");
+      killedWriter(home.dbPath, project("wal", "Only in the WAL"));
+
+      const { userdataDir } = yield* stage(home);
+
+      expect(
+        query(
+          NodePath.join(userdataDir, "statev2.sqlite"),
+          "SELECT title FROM projection_projects",
+        ),
+      ).toEqual([{ title: "Only in the WAL" }]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("requires confirmation for scripts stock runs when it settles threads", () =>
     Effect.gen(function* () {
       const root = yield* tempRoot;
       const home = yield* makeHome(root.path);
       home.seed(project("p1", "Fixture project"));
       const clean = { id: "c", name: "Clean", command: "true", runOnSettle: true };
-      NodeFS.writeFileSync(
-        NodePath.join(home.userdata, "settings.json"),
-        JSON.stringify({
-          projectSettingsFolded: true,
-          projectSettingsOverrides: { p1: { defaultProjectScripts: [clean] } },
-        }),
-      );
+      home.writeSettings({
+        projectSettingsFolded: true,
+        projectSettingsOverrides: { p1: { defaultProjectScripts: [clean] } },
+      });
 
       const error = yield* refusal(stage(home));
       expect(error.detail).toContain("Fixture project: Clean");
@@ -420,30 +580,42 @@ describe("stageMoveToT3", () => {
       const root = yield* tempRoot;
       const home = yield* makeHome(root.path);
       const token = { name: "API_TOKEN", value: "", sensitive: true, valueRedacted: true };
-      NodeFS.writeFileSync(
-        NodePath.join(home.userdata, "settings.json"),
-        JSON.stringify({
-          providerInstances: { claude: { driver: "claudeAgent", environment: [token] } },
-        }),
-      );
+      home.writeSettings({
+        projectSettingsFolded: true,
+        providerInstances: { claude: { driver: "claudeAgent", environment: [token] } },
+      });
 
       const error = yield* refusal(stage(home));
+      expect(error.detail).toContain("providerInstances.claude.environment.API_TOKEN");
       expect(error.report).toEqual([
-        "Missing protected value at providerInstances.claude.environment.API_TOKEN",
+        "Missing protected value at providerInstances[0].environment[0]",
       ]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("refuses a T3 Code home inside a styal home, including through a link", () =>
+  it.effect("refuses before creating anything when the destination or database is unsafe", () =>
     Effect.gen(function* () {
       const root = yield* tempRoot;
       const home = yield* makeHome(root.path);
       const link = NodePath.join(root.path, "alias");
       NodeFS.symlinkSync(home.styalHome, link, "junction");
-      for (const t3Home of [NodePath.join(home.styalHome, "t3"), NodePath.join(link, "t3")]) {
-        yield* refusal(stage({ ...home, t3Home }));
+      // userdata relocated to another folder, with the T3 Code home inside its real location.
+      const relocated = NodePath.join(root.path, "relocated");
+      NodeFS.renameSync(home.userdata, relocated);
+      NodeFS.symlinkSync(relocated, home.userdata, "junction");
+      for (const t3Home of [
+        NodePath.join(home.styalHome, "t3"),
+        NodePath.join(link, "t3"),
+        NodePath.join(relocated, "t3"),
+      ]) {
+        yield* refusal(stage(home, { t3Home }));
         expect(NodeFS.existsSync(NodePath.join(home.styalHome, "t3"))).toBe(false);
+        expect(NodeFS.existsSync(NodePath.join(relocated, "t3"))).toBe(false);
       }
+      NodeFS.writeFileSync(`${home.dbPath}-journal`, "unfinished");
+      const journal = yield* refusal(stage(home));
+      expect(journal.detail).toContain("rollback journal");
+      expect(NodeFS.existsSync(home.t3Home)).toBe(false);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });
@@ -460,22 +632,50 @@ describe("runMoveToT3Stage", () => {
       Effect.provideService(HostProcess.Environment, {}),
       Effect.exit,
     );
+  const failure = (exit: Exit.Exit<unknown, unknown>) =>
+    Exit.isFailure(exit) ? String(exit.cause) : "";
 
-  it.effect("stages only while no styal server holds the home", () =>
+  it.effect("stages only while no styal server, old or current, can be using the home", () =>
     Effect.gen(function* () {
       const root = yield* tempRoot;
       using _log = vi.spyOn(console, "log").mockImplementation(() => {});
       const home = yield* makeHome(root.path);
+      const lockFile = NodePath.join(home.userdata, "server-owner.sqlite");
+      const runtimeState = NodePath.join(home.userdata, "server-runtime.json");
 
       const held = yield* Effect.scoped(
-        ServerOwnership.holdOwnershipLock(home.userdata).pipe(
+        ServerOwnership.holdStoppedHomeLock(runtimeState).pipe(
+          Effect.provide(ProcessRunner.layer),
           Effect.andThen(runCli(root.path, home.styalHome)),
         ),
       );
-      expect(Exit.isFailure(held) && String(held.cause)).toContain("styal is running");
+      expect(failure(held)).toContain("styal is running");
+
+      // A server from before the lock records itself only here.
+      NodeFS.writeFileSync(
+        runtimeState,
+        JSON.stringify({
+          version: 1,
+          pid: process.pid,
+          port: 1,
+          origin: "http://127.0.0.1:1",
+          startedAt: "unknown",
+        }),
+      );
+      expect(failure(yield* runCli(root.path, home.styalHome))).toContain("styal is running");
+      NodeFS.rmSync(runtimeState);
+
+      NodeFS.rmSync(lockFile);
+      expect(failure(yield* runCli(root.path, home.styalHome))).toContain(
+        "server-owner.sqlite is missing",
+      );
+      expect(NodeFS.existsSync(lockFile)).toBe(false);
       expect(NodeFS.existsSync(NodePath.join(root.path, "t3"))).toBe(false);
 
+      NodeFS.writeFileSync(lockFile, "");
+      const before = treeDigest(home.styalHome);
       expect(Exit.isSuccess(yield* runCli(root.path, home.styalHome))).toBe(true);
+      expect(treeDigest(home.styalHome)).toEqual(before);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

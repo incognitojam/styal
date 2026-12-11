@@ -8,20 +8,12 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { Command, Flag } from "effect/cli";
 
-import { MoveToT3Refusal } from "../moveToT3/refusal.ts";
+import { MoveToT3Failed, MoveToT3Refusal } from "../moveToT3/refusal.ts";
 import { stageMoveToT3 } from "../moveToT3/stage.ts";
 import { expandHomePath, resolveBaseDir } from "../os-jank.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import { baseDirFlag } from "./config.ts";
-
-export class MoveToT3Failed extends Schema.TaggedError<MoveToT3Failed>()("MoveToT3Failed", {
-  cause: Schema.Defect(),
-}) {
-  override get message(): string {
-    const reason = this.cause instanceof Error ? this.cause.message : String(this.cause);
-    return `Staging failed: ${reason}\nNothing outside the staging folder changed. Its move-report.txt lists the failed step without your data.`;
-  }
-}
 
 const isRefusal = Schema.is(MoveToT3Refusal);
 const refusal = (detail: string) => new MoveToT3Refusal({ detail, report: [detail] });
@@ -45,15 +37,19 @@ export const runMoveToT3Stage = Effect.fn("cli.moveToT3.stage")(function* (input
   const stateDir = path.join(styalHome, "userdata");
   if (!(yield* fs.exists(stateDir)))
     return yield* refusal(`No styal data at ${stateDir}. Pass --base-dir for another styal home.`);
-  // Holding styal's own lock proves no styal server uses the home, and keeps one from starting.
-  yield* ServerOwnership.holdOwnershipLock(stateDir).pipe(
+  const stopped = (detail: string) =>
+    Effect.fail(
+      refusal(
+        `${detail} Quit the styal app and stop its background service, then retry. Nothing changed.`,
+      ),
+    );
+  yield* ServerOwnership.holdStoppedHomeLock(path.join(stateDir, "server-runtime.json")).pipe(
+    Effect.provide(ProcessRunner.layer),
     Effect.catchTags({
-      ServerAlreadyRunningError: () =>
-        Effect.fail(
-          refusal(
-            `styal is running on ${styalHome}. Quit the styal app and stop its background service, then retry. Nothing changed.`,
-          ),
-        ),
+      ServerAlreadyRunningError: () => stopped(`styal is running on ${styalHome}.`),
+      OlderBootServiceError: (error) => Effect.fail(refusal(error.message)),
+      ServerOwnershipError: (error) =>
+        stopped(`Could not prove styal is stopped on ${styalHome} (${String(error.cause)}).`),
     }),
   );
   const attempt = DateTime.formatIso(yield* DateTime.now).replace(/[:.]/g, "-");
@@ -75,7 +71,8 @@ export const runMoveToT3Stage = Effect.fn("cli.moveToT3.stage")(function* (input
         log: (line) => console.log(line),
       }),
     catch: (cause) => (isRefusal(cause) ? cause : new MoveToT3Failed({ cause })),
-  });
+    // The lock must outlive every copy; an interrupt waits for staging to stop.
+  }).pipe(Effect.uninterruptible);
 }, Effect.scoped);
 
 export const moveToT3Command = Command.make("move-to-t3", {
@@ -106,7 +103,7 @@ export const moveToT3Command = Command.make("move-to-t3", {
         return yield* refusal("Only `styal move-to-t3 --stage-only` is available in this build.");
       const { stageDir } = yield* runMoveToT3Stage(flags);
       yield* Console.log(
-        `Staged in ${stageDir}. Nothing outside it changed; styal is untouched and can be started again.`,
+        `Staged in ${stageDir}. Nothing outside it changed; styal is untouched and can be started again.\nThe staged settings are not yet checked against T3 Code's own schema, so do not start T3 Code on this folder.`,
       );
     }).pipe(
       // A refusal is an answer, not a crash: print it without a stack trace.

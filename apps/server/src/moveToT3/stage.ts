@@ -2,12 +2,16 @@
 // @effect-diagnostics globalJsonInEffect:off
 // Synchronous node:sqlite and file work on a stopped home, like the reviewed kit it ports.
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
+import { isSecretReference } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 import { copyFileBytesPromise } from "../fileCopy.ts";
+import { forkMigrationManifest } from "../persistence/ForkMigrations.ts";
+import { migrationManifest } from "../persistence/Migrations.ts";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
 import { convertSnapshot, isInside, normalizeScriptIcons } from "./convert.ts";
 import { MoveToT3Refusal } from "./refusal.ts";
@@ -32,7 +36,11 @@ export interface StageResult {
   readonly userdataDir: string;
 }
 
+/** Written last; a staging folder without it is incomplete and must not be used. */
+export const STAGE_COMPLETE_FILE = "stage-complete.json";
+
 // Stock's sparse rewrite can drop these, so they are explicit: automatic behaviour stays off.
+// The preview tunnel is stock's alone; styal never exposed loopback ports to clients.
 const STOCK_SETTINGS_TEMPLATE = {
   enableProviderUpdateChecks: false,
   continueThreadsAfterServerUpdate: false,
@@ -54,7 +62,37 @@ const STOCK_SETTINGS_TEMPLATE = {
   sidebarAutoSettleOnMerge: false,
   agentFeedback: { mode: "off" },
   autoResumeLimitedThreads: false,
+  enablePreviewTunnel: false,
 };
+
+// What agents and other machines may do. Each key, its schema and its default are the same in
+// styal and stock v0.1.14, so carrying the person's value keeps every restriction they set.
+const CARRIED_SETTINGS = [
+  "defaultRuntimeMode",
+  "enableAgentBrowserAccess",
+  "enableAgentDeviceAccess",
+  "enableDeviceSupport",
+  "guestSharingEnabled",
+  "linkedEnvironmentsEnabled",
+  "secretProviders",
+];
+const CARRIED_PROJECT_SETTINGS = [
+  "defaultProjectScripts",
+  "defaultThreadEnvMode",
+  "defaultModelSelection",
+  "defaultRuntimeMode",
+  "enableAgentBrowserAccess",
+  "enableAgentDeviceAccess",
+  "providerInstances",
+];
+
+// Each later pass of styal's old-history import records its own completion.
+const HISTORY_PASSES = [
+  "legacy-activity-references",
+  "legacy-plans-reasoning-imported",
+  "legacy-tool-items-rederived",
+];
+const HISTORY_FENCES = ["legacy-plans-reasoning-fence-pending", "legacy-tool-items-fence-pending"];
 
 const HEADLINE_COUNTS = `SELECT (SELECT count(*) FROM projection_projects) AS projects,
   (SELECT count(*) FROM orchestration_v2_projection_threads) AS threads,
@@ -64,28 +102,35 @@ const HEADLINE_COUNTS = `SELECT (SELECT count(*) FROM projection_projects) AS pr
 const isRefusal = Schema.is(MoveToT3Refusal);
 
 type JsonRecord = Record<string, unknown>;
-const record = (value: unknown): JsonRecord =>
-  value !== null && typeof value === "object" && !Array.isArray(value) ? (value as JsonRecord) : {};
+const isRecord = (value: unknown): value is JsonRecord =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+const record = (value: unknown): JsonRecord => (isRecord(value) ? value : {});
 const encode = (value: string) => Buffer.from(value, "utf8").toString("base64url");
 
-/** The kit's settings installer: instances and current project defaults on a conservative base. */
+const refuse = (detail: string, report: ReadonlyArray<string> = [detail]) =>
+  new MoveToT3Refusal({ detail, report });
+
+/** The kit's settings installer plus every restriction: a conservative base and what was set. */
 function stagedSettings(original: JsonRecord) {
   const settings: JsonRecord = structuredClone(STOCK_SETTINGS_TEMPLATE);
   if ("providerInstances" in original) settings.providerInstances = original.providerInstances;
-  settings.projectSettingsFolded = true;
+  for (const key of CARRIED_SETTINGS) if (key in original) settings[key] = original[key];
+  const notes: string[] = [];
+  // Stock has no partial access for linked machines; off is the closest to a limited setting.
+  if (
+    settings.linkedEnvironmentsEnabled === true &&
+    (original.incomingMachineAccess === "view-only" || original.incomingMachineAccess === "nothing")
+  ) {
+    settings.linkedEnvironmentsEnabled = false;
+    notes.push("Linked machines are off: T3 Code cannot limit what they may do.");
+  }
   settings.defaultProjectScripts = original.defaultProjectScripts ?? [];
   const scoped: Record<string, JsonRecord> = Object.create(null);
-  // Folded files use the canonical per-project settings. Older files may have only the legacy map.
-  if (!original.projectSettingsFolded) {
-    for (const [id, scripts] of Object.entries(record(original.projectScriptOverrides)))
-      if (scripts !== null) scoped[id] = { defaultProjectScripts: scripts };
-  }
   for (const [id, entry] of Object.entries(record(original.projectSettingsOverrides))) {
-    if (!entry || typeof entry !== "object") continue;
-    for (const key of ["defaultProjectScripts", "defaultThreadEnvMode", "defaultModelSelection"]) {
-      if (!Object.hasOwn(entry, key)) continue;
+    for (const key of CARRIED_PROJECT_SETTINGS) {
+      if (!Object.hasOwn(record(entry), key)) continue;
       scoped[id] ??= {};
-      scoped[id][key] = (entry as JsonRecord)[key];
+      scoped[id][key] = record(entry)[key];
     }
   }
   settings.projectSettingsOverrides = scoped;
@@ -100,7 +145,7 @@ function stagedSettings(original: JsonRecord) {
         `projectSettingsOverrides.${id}.defaultProjectScripts`,
         overrides.defaultProjectScripts,
       );
-  return { settings, iconPaths };
+  return { settings, iconPaths, notes };
 }
 
 /** Scripts stock would run by itself, as `resolveProjectScripts` picks them for a folded file. */
@@ -131,35 +176,129 @@ function automaticScripts(
   return found;
 }
 
+/**
+ * Walks the carried provider instances. `named` is for the terminal; `indexed` is for the shared
+ * report, since instance ids, variable names and host keys are typed by the person.
+ */
+function eachInstance(
+  settings: JsonRecord,
+  visit: (id: string, instance: JsonRecord, index: number) => void,
+) {
+  Object.entries(record(settings.providerInstances)).forEach(([id, value], index) =>
+    visit(id, record(value), index),
+  );
+}
+
 /** Secret-store files the staged settings point at, named exactly as styal and stock name them. */
 function secretSlots(settings: JsonRecord) {
-  const slots: Array<{ file: string; path: string }> = [];
-  for (const [id, value] of Object.entries(record(settings.providerInstances))) {
-    const instance = record(value);
+  const slots = new Map<string, { named: string; indexed: string }>();
+  eachInstance(settings, (id, instance, i) => {
     const environment = Array.isArray(instance.environment) ? instance.environment : [];
-    for (const entry of environment.map(record)) {
-      if (entry.secret || !entry.sensitive || !entry.valueRedacted) continue;
-      slots.push({
-        file: `provider-env-${encode(id)}-${encode(String(entry.name))}.bin`,
-        path: `providerInstances.${id}.environment.${String(entry.name)}`,
+    environment.map(record).forEach((entry, j) => {
+      if (entry.secret || !entry.sensitive || !entry.valueRedacted) return;
+      slots.set(`provider-env-${encode(id)}-${encode(String(entry.name))}.bin`, {
+        named: `providerInstances.${id}.environment.${String(entry.name)}`,
+        indexed: `providerInstances[${i}].environment[${j}]`,
       });
-    }
+    });
     const prefix = `provider-config-${encode(id)}-${encode(String(instance.driver))}`;
     for (const [field, fieldValue] of Object.entries(record(instance.config))) {
       if (fieldValue === SECRET_REDACTED)
-        slots.push({
-          file: `${prefix}-${encode(field)}.bin`,
-          path: `providerInstances.${id}.config.${field}`,
+        slots.set(`${prefix}-${encode(field)}.bin`, {
+          named: `providerInstances.${id}.config.${field}`,
+          indexed: `providerInstances[${i}].config.${field}`,
         });
-      for (const [host, hostValue] of Object.entries(record(fieldValue)))
+      Object.entries(record(fieldValue)).forEach(([host, hostValue], k) => {
         if (hostValue === SECRET_REDACTED)
-          slots.push({
-            file: `${prefix}-${encode(field)}-${encode(host.trim().toLowerCase())}.bin`,
-            path: `providerInstances.${id}.config.${field}.${host}`,
+          slots.set(`${prefix}-${encode(field)}-${encode(host.trim().toLowerCase())}.bin`, {
+            named: `providerInstances.${id}.config.${field}.${host}`,
+            indexed: `providerInstances[${i}].config.${field}[${k}]`,
           });
+      });
     }
-  }
+  });
   return slots;
+}
+
+/** Provider settings that read a secret through a secret provider rather than the store. */
+function secretReferences(settings: JsonRecord) {
+  const found: Array<{ named: string; indexed: string }> = [];
+  eachInstance(settings, (id, instance, i) => {
+    const environment = Array.isArray(instance.environment) ? instance.environment : [];
+    environment.map(record).forEach((entry, j) => {
+      if (entry.secret !== undefined || typeof entry.value === "object")
+        found.push({
+          named: `providerInstances.${id}.environment.${String(entry.name)}`,
+          indexed: `providerInstances[${i}].environment[${j}]`,
+        });
+    });
+    for (const [field, value] of Object.entries(record(instance.config)))
+      if (isSecretReference(value) || Object.values(record(value)).some(isSecretReference))
+        found.push({
+          named: `providerInstances.${id}.config.${field}`,
+          indexed: `providerInstances[${i}].config.${field}`,
+        });
+  });
+  return found;
+}
+
+/** Provider settings holding a path into a styal home, which cleanup would later delete. */
+function pathsIntoStyal(settings: JsonRecord, homes: ReadonlyArray<string>) {
+  const found: Array<{ named: string; indexed: string }> = [];
+  const walk = (value: unknown, named: string, indexed: string) => {
+    if (typeof value === "string") {
+      const path = value.startsWith("~/") ? NodePath.join(NodeOS.homedir(), value.slice(2)) : value;
+      if (NodePath.isAbsolute(path) && homes.some((home) => isInside(home, path)))
+        found.push({ named, indexed });
+    } else if (Array.isArray(value)) {
+      value.forEach((item, k) => walk(item, `${named}[${k}]`, `${indexed}[${k}]`));
+    } else if (isRecord(value)) {
+      for (const [key, item] of Object.entries(value))
+        walk(item, `${named}.${key}`, `${indexed}.${key}`);
+    }
+  };
+  eachInstance(settings, (id, instance, i) => {
+    walk(instance.config, `providerInstances.${id}.config`, `providerInstances[${i}].config`);
+    walk(
+      instance.environment,
+      `providerInstances.${id}.environment`,
+      `providerInstances[${i}].environment`,
+    );
+  });
+  return found;
+}
+
+/** Old-history passes that have not finished, and ledger ids that differ from this build's. */
+function historyAndLedgerProblems(db: NodeSqlite.DatabaseSync) {
+  const markers = new Set(
+    db
+      .prepare("SELECT projection_name FROM orchestration_v2_projection_metadata")
+      .all()
+      .map((row) => String(row.projection_name)),
+  );
+  const unfinished = [
+    ...HISTORY_PASSES.filter((name) => !markers.has(name)),
+    ...HISTORY_FENCES.filter((name) => markers.has(name)),
+  ];
+  const ledgers = [
+    ["effect_sql_migrations", migrationManifest.filter(([id]) => id <= 86)],
+    ["yngatech_sql_migrations", forkMigrationManifest.filter(([id]) => id <= 16)],
+  ] as const;
+  const mismatched = ledgers.flatMap(([table, manifest]) => {
+    const recorded = new Map(
+      db
+        .prepare(`SELECT migration_id, name FROM ${table}`)
+        .all()
+        .map((row) => [Number(row.migration_id), String(row.name)]),
+    );
+    const ids = new Set([...recorded.keys(), ...manifest.map(([id]) => id)]);
+    const expected = new Map<number, string>(manifest);
+    const differing = [...ids]
+      .filter((id) => recorded.get(id) !== expected.get(id))
+      .toSorted((a, b) => a - b);
+    return differing.length > 0 ? [`${table} at ids ${differing.join(", ")}`] : [];
+  });
+  return { unfinished, mismatched };
 }
 
 const fileStamp = (path: string) => {
@@ -177,7 +316,10 @@ function treeBytes(path: string): number {
   );
 }
 
-/** Copies a directory by streaming each file, keeping symlinks verbatim and skipping sockets. */
+/**
+ * Copies a directory by streaming each file and keeping its times. Links keep their target text,
+ * so a relative link still resolves after the folder moves; sockets and the like are skipped.
+ */
 async function copyTree(
   from: string,
   to: string,
@@ -191,15 +333,23 @@ async function copyTree(
     const target = NodePath.join(to, entry.name);
     const name = relative ? `${relative}/${entry.name}` : entry.name;
     if (entry.isDirectory()) await copyTree(source, target, platform, skipped, name);
-    else if (entry.isFile()) await copyFileBytesPromise(source, target, { flags: "wx" });
-    else if (entry.isSymbolicLink()) {
-      // Windows needs the link kind; a junction needs no symlink privilege.
+    else if (entry.isFile()) {
+      await copyFileBytesPromise(source, target, { flags: "wx" });
+      const { atime, mtime } = NodeFS.statSync(source);
+      NodeFS.utimesSync(target, atime, mtime);
+    } else if (entry.isSymbolicLink()) {
+      const link = NodeFS.readlinkSync(source);
+      // Windows needs the link's kind. A junction needs no privilege but only holds absolute targets.
       const directory = NodeFS.statSync(source, { throwIfNoEntry: false })?.isDirectory();
-      NodeFS.symlinkSync(
-        NodeFS.readlinkSync(source),
-        target,
-        platform === "win32" ? (directory ? "junction" : "file") : undefined,
-      );
+      const kind =
+        platform !== "win32"
+          ? undefined
+          : !directory
+            ? "file"
+            : NodePath.isAbsolute(link)
+              ? "junction"
+              : "dir";
+      NodeFS.symlinkSync(link, target, kind);
     } else skipped.push(name);
   }
 }
@@ -207,8 +357,12 @@ async function copyTree(
 const describeError = (error: unknown) => {
   if (!(error instanceof Error)) return "unknown failure";
   const { code } = error as NodeJS.ErrnoException;
-  // SQLite messages name tables and columns only; filesystem messages carry paths.
-  if (code === "ERR_SQLITE_ERROR") return `SQLite: ${error.message}`;
+  if (code === "ERR_SQLITE_ERROR") {
+    // Only messages naming a schema object are known to hold no stored values.
+    return /^no such (table|index|column): [\w.]+$/.test(error.message)
+      ? `SQLite: ${error.message}`
+      : `SQLite error ${String((error as { errstr?: unknown }).errstr ?? "")}`;
+  }
   return code ? `${error.name} ${code}` : error.name;
 };
 
@@ -219,34 +373,61 @@ const describeError = (error: unknown) => {
 export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
   const { log } = input;
   const stateDir = NodePath.join(input.styalHome, "userdata");
-  const dbPath = NodePath.join(stateDir, "statev2.sqlite");
-  const styalHomes = [input.styalHome, ...input.otherStyalHomes];
+  const linkedDb = NodePath.join(stateDir, "statev2.sqlite");
+  const attachmentsDir = NodePath.join(stateDir, "attachments");
+  const providersDir = NodePath.join(stateDir, "providers");
+  const settingsPath = NodePath.join(stateDir, "settings.json");
+  const styalHomes = [input.styalHome, stateDir, ...input.otherStyalHomes];
   const moveRoot = NodePath.join(input.t3Home, ".styal-move");
   const stageDir = NodePath.join(moveRoot, input.attempt);
-  const refuse = (detail: string, report: ReadonlyArray<string> = [detail]) =>
-    new MoveToT3Refusal({ detail, report });
 
-  if (!NodeFS.statSync(dbPath, { throwIfNoEntry: false })?.isFile())
-    throw refuse(`No styal database at ${dbPath}.`, ["No styal database in the styal home."]);
-  if (NodeFS.existsSync(`${dbPath}-journal`))
+  if (!NodeFS.statSync(linkedDb, { throwIfNoEntry: false })?.isFile())
+    throw refuse(`No styal database at ${linkedDb}.`, ["No styal database in the styal home."]);
+  // SQLite on Unix keeps the WAL and journal beside the real file of a linked database; on
+  // Windows they stay beside the name it opened. Look beside both.
+  const dbPath = NodeFS.realpathSync.native(linkedDb);
+  const names = [...new Set([dbPath, linkedDb])];
+  const sidecars = names.flatMap((name) => [`${name}-wal`, `${name}-journal`]);
+  if (
+    sidecars.some((path) => NodeFS.lstatSync(path, { throwIfNoEntry: false })?.isFile() === false)
+  )
+    throw refuse("A file beside styal's database is not a regular file.");
+  if (names.some((name) => NodeFS.existsSync(`${name}-journal`)))
     throw refuse(
       "styal's database has an unfinished rollback journal. Start styal once and quit it, then retry.",
     );
-  if (styalHomes.some((home) => isInside(home, stageDir)))
+  const wals = names
+    .map((name) => `${name}-wal`)
+    .filter((path) => (NodeFS.statSync(path, { throwIfNoEntry: false })?.size ?? 0) > 0);
+  if (wals.length > 1)
+    throw refuse("styal's database has a write-ahead log beside both its link and its target.");
+  const walPath = wals[0];
+  if ([...styalHomes, attachmentsDir, providersDir].some((root) => isInside(root, stageDir)))
     throw refuse(
-      `The T3 Code home ${input.t3Home} is inside a styal home. Choose another with --t3-home.`,
-      ["The T3 Code home is inside a styal home."],
+      `The T3 Code home ${input.t3Home} is inside styal's data. Choose another with --t3-home.`,
+      ["The T3 Code home is inside styal's data."],
     );
 
-  const attachmentsDir = NodePath.join(stateDir, "attachments");
-  const providersDir = NodePath.join(stateDir, "providers");
-  const databaseBytes = treeBytes(dbPath) + treeBytes(`${dbPath}-wal`);
-  const needed = Math.ceil(
-    2.2 * databaseBytes + treeBytes(attachmentsDir) + treeBytes(providersDir),
+  const carried = [attachmentsDir, providersDir].map((path) =>
+    NodeFS.existsSync(path) ? NodeFS.realpathSync.native(path) : undefined,
   );
-  let volume = input.t3Home;
-  while (!NodeFS.existsSync(volume)) volume = NodePath.dirname(volume);
-  const free = NodeFS.statfsSync(volume);
+  const databaseBytes = treeBytes(dbPath) + (walPath ? treeBytes(walPath) : 0);
+  const needed = Math.ceil(
+    2 * databaseBytes +
+      // The conversion's own write-ahead log.
+      Math.max(1024 ** 3, 0.2 * databaseBytes) +
+      carried.reduce((sum, path) => sum + (path ? treeBytes(path) : 0), 0),
+  );
+  let volume = moveRoot;
+  while (!NodeFS.existsSync(volume)) {
+    const parent = NodePath.dirname(volume);
+    if (parent === volume)
+      throw refuse(`The drive for ${input.t3Home} is not available.`, [
+        "The T3 Code home's drive is not available.",
+      ]);
+    volume = parent;
+  }
+  const free = NodeFS.statfsSync(NodeFS.realpathSync.native(volume));
   const available = free.bavail * free.bsize;
   if (available < needed)
     throw refuse(
@@ -259,20 +440,24 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
   log(`Staging in ${stageDir}`);
   let step = "snapshot";
   try {
-    // 3. Snapshot: the main file and its WAL, unchanged throughout the copy.
+    // The main file and its WAL, unchanged throughout the copy and until staging ends.
     const snapshotDir = NodePath.join(stageDir, "snapshot");
     const snapshot = NodePath.join(snapshotDir, "statev2.sqlite");
     NodeFS.mkdirSync(snapshotDir, { mode: 0o700 });
-    const sources = [dbPath, `${dbPath}-wal`, `${dbPath}-journal`];
+    const sources = [dbPath, ...sidecars, settingsPath];
     const before = sources.map(fileStamp);
+    const unchanged = () => sources.map(fileStamp).every((stamp, index) => stamp === before[index]);
+    const changed =
+      "styal's data changed while it was copied. Quit styal, including its background service, then retry.";
     await copyFileBytesPromise(dbPath, snapshot, { flags: "wx" });
+    NodeFS.chmodSync(snapshot, 0o600);
     // A forced stop, the normal case on Windows, leaves committed rows only in the WAL.
-    const withWal = (NodeFS.statSync(`${dbPath}-wal`, { throwIfNoEntry: false })?.size ?? 0) > 0;
-    if (withWal) await copyFileBytesPromise(`${dbPath}-wal`, `${snapshot}-wal`, { flags: "wx" });
-    if (sources.map(fileStamp).some((stamp, index) => stamp !== before[index]))
-      throw refuse(
-        "styal's database changed while it was copied. Quit styal, including its background service, then retry.",
-      );
+    const withWal = walPath !== undefined;
+    if (withWal) {
+      await copyFileBytesPromise(walPath, `${snapshot}-wal`, { flags: "wx" });
+      NodeFS.chmodSync(`${snapshot}-wal`, 0o600);
+    }
+    if (!unchanged()) throw refuse(changed);
     step = "fold";
     {
       const db = new NodeSqlite.DatabaseSync(snapshot, { readOnly: !withWal });
@@ -294,29 +479,62 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
       throw refuse("The snapshot still has a write-ahead log after folding.");
     log(`Snapshot taken${withWal ? ", including its write-ahead log" : ""}.`);
 
-    // Decide what carries before converting, so a refusal here costs no second copy.
-    step = "settings";
-    const settingsPath = NodePath.join(stateDir, "settings.json");
-    let original: JsonRecord = {};
-    if (NodeFS.existsSync(settingsPath)) {
-      try {
-        original = record(JSON.parse(NodeFS.readFileSync(settingsPath, "utf8")));
-      } catch {
-        throw refuse("styal's settings.json is not valid JSON.");
-      }
-    }
-    const { settings, iconPaths } = stagedSettings(original);
-    const projects = (() => {
+    // Everything decided before converting, so a refusal here costs no second copy.
+    step = "history";
+    const { projects, unfinished, mismatched } = (() => {
       const db = new NodeSqlite.DatabaseSync(snapshot, { readOnly: true });
       try {
-        return db
-          .prepare("SELECT project_id, title FROM projection_projects WHERE deleted_at IS NULL")
-          .all()
-          .map((row) => ({ id: String(row.project_id), title: String(row.title) }));
+        return {
+          projects: db
+            .prepare("SELECT project_id, title FROM projection_projects WHERE deleted_at IS NULL")
+            .all()
+            .map((row) => ({ id: String(row.project_id), title: String(row.title) })),
+          ...historyAndLedgerProblems(db),
+        };
       } finally {
         db.close();
       }
     })();
+    if (mismatched.length > 0)
+      throw refuse(
+        `styal's migration history differs from this release (${mismatched.join("; ")}). Update styal, start it once, quit it, then retry.`,
+        mismatched.map((entry) => `Migration ledger ${entry}`),
+      );
+    if (unfinished.length > 0)
+      throw refuse(
+        "styal has not finished updating old history. Start styal, leave it running until old threads open normally, quit it, then retry.",
+        unfinished.map((name) => `Unfinished history pass: ${name}`),
+      );
+
+    step = "settings";
+    let original: JsonRecord = {};
+    if (NodeFS.existsSync(settingsPath)) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(NodeFS.readFileSync(settingsPath, "utf8"));
+      } catch {
+        throw refuse("styal's settings.json is not valid JSON.");
+      }
+      const shapes = ["providerInstances", "projectSettingsOverrides"];
+      if (!isRecord(parsed) || shapes.some((key) => key in parsed && !isRecord(parsed[key])))
+        throw refuse("styal's settings.json does not have the shape styal writes.");
+      original = parsed;
+    }
+    // styal folds per-project defaults out of project rows on its next start.
+    const legacyMaps = [
+      "projectScriptOverrides",
+      "projectAutoPullOverrides",
+      "projectAgentBrowserAccessOverrides",
+    ];
+    if (
+      !original.projectSettingsFolded &&
+      (projects.length > 0 ||
+        legacyMaps.some((key) => Object.keys(record(original[key])).length > 0))
+    )
+      throw refuse(
+        "styal has not yet moved project defaults into its settings. Start styal once and quit it, then retry.",
+      );
+    const { settings, iconPaths, notes } = stagedSettings(original);
     const automatic = automaticScripts(settings, projects);
     const settle = automatic.filter((entry) => entry.trigger === "runOnSettle");
     if (settle.length > 0 && !input.allowSettleScripts)
@@ -326,21 +544,28 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
           "\nReview them, then rerun with --allow-settle-scripts.",
         settle.map((entry) => `Unconfirmed settle script at ${entry.path}`),
       );
+    const intoStyal = pathsIntoStyal(settings, styalHomes);
+    if (intoStyal.length > 0)
+      throw refuse(
+        "These provider settings point inside styal's data, which is deleted when styal is cleaned up:\n" +
+          intoStyal.map((entry) => `  ${entry.named}`).join("\n") +
+          "\nPoint them somewhere outside styal's folder in styal settings, quit styal, then retry.",
+        intoStyal.map((entry) => `Provider path inside styal's data at ${entry.indexed}`),
+      );
     const secretsDir = NodePath.join(stateDir, "secrets");
     const slots = secretSlots(settings);
-    const missing = slots.filter(
-      (slot) =>
-        !NodeFS.statSync(NodePath.join(secretsDir, slot.file), { throwIfNoEntry: false })?.size,
-    );
+    const missing = [...slots].filter(([file]) => {
+      const info = NodeFS.lstatSync(NodePath.join(secretsDir, file), { throwIfNoEntry: false });
+      return !info?.isFile() || info.size === 0;
+    });
     if (missing.length > 0)
       throw refuse(
         "Missing protected values for:\n" +
-          missing.map((slot) => `  ${slot.path}`).join("\n") +
+          missing.map(([, slot]) => `  ${slot.named}`).join("\n") +
           "\nSet them again on the named provider instances in styal settings, quit styal, then retry.",
-        missing.map((slot) => `Missing protected value at ${slot.path}`),
+        missing.map(([, slot]) => `Missing protected value at ${slot.indexed}`),
       );
 
-    // 4. Convert.
     step = "convert";
     const userdataDir = NodePath.join(stageDir, "userdata");
     NodeFS.mkdirSync(userdataDir, { mode: 0o700 });
@@ -366,24 +591,15 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
       throw refuse("The staged database lost projects, threads, messages or turn items.");
     log(`Converted: ${counts[1]}`);
 
-    // 5. Carry.
-    step = "attachments";
     const skipped: string[] = [];
-    if (NodeFS.existsSync(attachmentsDir))
-      await copyTree(
-        attachmentsDir,
-        NodePath.join(userdataDir, "attachments"),
-        input.platform,
-        skipped,
-      );
-    step = "providers";
-    if (NodeFS.existsSync(providersDir))
-      await copyTree(
-        providersDir,
-        NodePath.join(userdataDir, "providers"),
-        input.platform,
-        skipped,
-      );
+    for (const [stepName, source] of [
+      ["attachments", carried[0]],
+      ["providers", carried[1]],
+    ] as const) {
+      step = stepName;
+      if (source)
+        await copyTree(source, NodePath.join(userdataDir, stepName), input.platform, skipped);
+    }
     for (const name of skipped) log(`  Skipped ${name}: not a file, folder or link.`);
     step = "settings";
     NodeFS.writeFileSync(
@@ -394,37 +610,48 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
     for (const path of iconPaths) log(`  Settings script icon → play: ${path}`);
     for (const entry of automatic)
       log(`  Automatic script ${entry.trigger}: ${entry.project}: ${entry.script}`);
-    for (const [id, value] of Object.entries(record(settings.providerInstances))) {
-      const instance = record(value);
+    for (const note of notes) log(`  ${note}`);
+    eachInstance(settings, (id, instance) => {
       log(
         `  Provider instance ${id} (${String(instance.driver)})${instance.enabled === false ? ", disabled" : ""}`,
       );
-      const environment = Array.isArray(instance.environment) ? instance.environment : [];
-      if (environment.some((entry) => typeof record(entry).value === "object"))
-        log(
-          `    ${id} uses an external secret reference. Configure its secret provider in T3 Code.`,
-        );
       if (instance.driver === "grok") log(`    ${id} uses the retired Grok driver.`);
-    }
+    });
+    for (const reference of secretReferences(settings))
+      log(`  ${reference.named} reads a secret provider; sign in to it on this machine.`);
     step = "secrets";
-    if (slots.length > 0) {
+    if (slots.size > 0) {
       const target = NodePath.join(userdataDir, "secrets");
       NodeFS.mkdirSync(target, { mode: 0o700 });
-      for (const slot of slots) {
-        const file = NodePath.join(target, slot.file);
-        await copyFileBytesPromise(NodePath.join(secretsDir, slot.file), file, { flags: "wx" });
-        NodeFS.chmodSync(file, 0o600);
+      for (const file of slots.keys()) {
+        await copyFileBytesPromise(NodePath.join(secretsDir, file), NodePath.join(target, file), {
+          flags: "wx",
+        });
+        NodeFS.chmodSync(NodePath.join(target, file), 0o600);
       }
     }
-    log(`Carried attachments, provider folders, settings and ${slots.length} protected values.`);
+    // A writer that ignores styal's lock would have changed these while they were carried.
+    if (!unchanged()) throw refuse(changed);
+    step = "complete";
+    NodeFS.writeFileSync(
+      NodePath.join(stageDir, STAGE_COMPLETE_FILE),
+      JSON.stringify({ counts: JSON.parse(counts[1]!), protectedValues: slots.size }, null, 2) +
+        "\n",
+      { flag: "wx", mode: 0o600 },
+    );
+    log(`Carried attachments, provider folders, settings and ${slots.size} protected values.`);
     return { stageDir, userdataDir };
   } catch (error) {
     const lines = isRefusal(error) ? error.report : [`Failed: ${describeError(error)}`];
-    NodeFS.writeFileSync(
-      NodePath.join(stageDir, "move-report.txt"),
-      [`styal move-to-t3 --stage-only stopped at step: ${step}`, ...lines].join("\n") + "\n",
-      { flag: "wx", mode: 0o600 },
-    );
+    try {
+      NodeFS.writeFileSync(
+        NodePath.join(stageDir, "move-report.txt"),
+        [`styal move-to-t3 --stage-only stopped at step: ${step}`, ...lines].join("\n") + "\n",
+        { flag: "wx", mode: 0o600 },
+      );
+    } catch {
+      // A full disk must not hide the error that stopped staging.
+    }
     throw error;
   }
 }
