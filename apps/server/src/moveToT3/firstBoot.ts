@@ -548,6 +548,8 @@ export const startGuardedEngine = Effect.fn("moveToT3.startGuardedEngine")(funct
   readonly env: Record<string, string>;
   readonly logPath: string;
   readonly stopInput: Parameters<typeof stopEngine>[1];
+  /** Stops the engine; tests replace it to see a stop that cannot be confirmed. */
+  readonly stop?: typeof stopEngine;
   readonly state: { confirmed: boolean };
   /** Lets tests see the guard. */
   readonly onGuard?: (guard: ParentGuard) => void;
@@ -588,7 +590,7 @@ export const startGuardedEngine = Effect.fn("moveToT3.startGuardedEngine")(funct
     // A failure or interrupt while it runs still stops it, gracefully where it can.
     (engine) =>
       (engine.stopped === undefined
-        ? stopEngine(engine.child, input.stopInput)
+        ? (input.stop ?? stopEngine)(engine.child, input.stopInput)
         : Effect.succeed(engine.stopped)
       ).pipe(
         Effect.match({
@@ -707,7 +709,7 @@ export function networkWarning(network: {
 }) {
   const reads =
     "While T3 Code checks your data it reads project folders, which for one on a network drive contacts that server as you. It changes nothing in them and runs no programs there.";
-  if (!network.complete)
+  if (!network.complete && network.titles.length === 0)
     return `The move could not tell which of your projects are on network drives. ${reads}`;
   if (network.titles.length === 0) return undefined;
   // One line per title, with anything that could break the line shown escaped.
@@ -718,6 +720,9 @@ export function networkWarning(network: {
   return [
     `${network.titles.length} ${network.titles.length === 1 ? "project is" : "projects are"} on a network drive, as far as the system says:`,
     ...shown,
+    ...(network.complete
+      ? []
+      : ["The move could not tell whether your other projects are on network drives."]),
     reads,
   ].join("\n");
 }
@@ -742,6 +747,8 @@ export const firstBootStock = Effect.fn("moveToT3.firstBootStock")(
     readonly forcedStop?: boolean;
     /** Which stored folders live on another machine; tests stand in for a real share. */
     readonly findNetworkPaths?: typeof findNetworkPaths;
+    /** Stops the engine; tests replace it to see a stop that cannot be confirmed. */
+    readonly stop?: typeof stopEngine;
     readonly log: (line: string) => void;
   }) {
     const fs = yield* FileSystem.FileSystem;
@@ -880,6 +887,7 @@ export const firstBootStock = Effect.fn("moveToT3.firstBootStock")(
               logPath,
               stopInput,
               state: engineState,
+              ...(input.stop ? { stop: input.stop } : {}),
             });
             const pid = engine.child.pid!;
             log(`Started T3 Code v${STOCK_ENGINE_VERSION} as process ${pid} on ${origin}.`);
@@ -898,7 +906,7 @@ export const firstBootStock = Effect.fn("moveToT3.firstBootStock")(
             log(
               `T3 Code started and settled ${settled.settled} threads in ${Math.round((ready - started) / 1000)} s.`,
             );
-            engine.stopped = yield* stopEngine(engine.child, stopInput);
+            engine.stopped = yield* (input.stop ?? stopEngine)(engine.child, stopInput);
             // Watched until the stop was confirmed: a guard that ended first left stock unguarded.
             if (guard.ended())
               return yield* refuse(
@@ -943,6 +951,7 @@ export const firstBootStock = Effect.fn("moveToT3.firstBootStock")(
       stop: boot.stop,
       threadsSettledAtFirstBoot: boot.settled,
       projectsOnNetworkDrives: onNetwork.length,
+      networkDetectionComplete: network.complete,
       counts,
       protectedValues: input.protectedValues,
     };

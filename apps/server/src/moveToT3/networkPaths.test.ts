@@ -96,16 +96,27 @@ describe("network path detection", () => {
     expect(isNetworkFolder("/home/person/repo", mounts)).toBe(true);
     expect(isNetworkFolder("/home/person/other", mounts)).toBe(false);
     expect(isNetworkFolder("/mnt/vault/app", mounts)).toBe(true);
-    expect(findNetworkPaths(["/volumes/team/app"], "darwin", () => mounts).paths).toEqual([
-      "/volumes/team/app",
-    ]);
+    expect(
+      findNetworkPaths(["/volumes/team/app"], "darwin", { readMounts: () => mounts }).paths,
+    ).toEqual(["/volumes/team/app"]);
   });
 
   it("reports an incomplete answer instead of failing when the system cannot be asked", () => {
     const unreadable = () => {
       throw new Error("mount table unavailable");
     };
-    expect(findNetworkPaths(["/home/person/repo"], "linux", unreadable)).toEqual({
+    expect(findNetworkPaths(["/home/person/repo"], "linux", { readMounts: unreadable })).toEqual({
+      paths: [],
+      complete: false,
+    });
+  });
+
+  it("reports an incomplete answer when the system answers that it does not know", () => {
+    // GetDriveTypeW returns 0 for a drive whose type it cannot determine.
+    expect(
+      findNetworkPaths(["\\\\files\\team\\app", "Q:\\app"], "win32", { driveType: () => 0 }),
+    ).toEqual({ paths: ["\\\\files\\team\\app"], complete: false });
+    expect(findNetworkPaths(["/home/person/repo"], "linux", { readMounts: () => [] })).toEqual({
       paths: [],
       complete: false,
     });

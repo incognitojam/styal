@@ -452,6 +452,9 @@ describe("networkWarning", () => {
     expect(networkWarning({ titles: [], complete: false })).toContain(
       "could not tell which of your projects are on network drives",
     );
+    expect(networkWarning({ titles: ["Team"], complete: false })).toContain(
+      "could not tell whether your other projects are on network drives",
+    );
     const warning = networkWarning({ titles: ["Team\nFake line\u001b[2J"], complete: true })!;
     expect(warning.split("\n")).toEqual([
       "1 project is on a network drive, as far as the system says:",

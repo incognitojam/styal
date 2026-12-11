@@ -35,7 +35,9 @@ import { startParentGuard } from ${JSON.stringify(guardModule)};
 const guard = await startParentGuard({ platform: process.platform, systemRoot: process.env.SystemRoot });
 const engine = guard.spawnEngine(
   process.execPath,
-  ["-e", 'require("node:child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], { stdio: ["ignore", "inherit", "ignore"] }).on("spawn", () => setTimeout(() => process.exit(0), 50))'],
+  // On Windows the child is detached, so Node's own job, which ends with the engine, cannot be
+  // what stops it; on POSIX it stays in the engine's process group.
+  ["-e", 'require("node:child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], { stdio: ["ignore", "inherit", "ignore"], detached: process.platform === "win32" }).on("spawn", () => setTimeout(() => process.exit(0), 50))'],
   { stdio: ["ignore", "inherit", "ignore"] },
 );
 ${
@@ -88,11 +90,7 @@ describe("startParentGuard", () => {
 
   it.live("fails before any engine starts when the guard cannot run", () =>
     Effect.promise(async () => {
-      const error = await startParentGuard({
-        platform,
-        systemRoot: "Z:\\missing",
-        shell: "/missing/sh",
-      }).then(
+      const error = await startParentGuard({ platform, systemRoot, unavailable: true }).then(
         () => undefined,
         (cause: unknown) => cause,
       );
@@ -109,6 +107,8 @@ describe("startParentGuard", () => {
       try {
         await new Promise((resolve) => engine.once("spawn", resolve));
         await guard.arm(engine.pid!);
+        // The answer has already arrived; asking again must not wait for another.
+        await guard.arm(engine.pid!);
         guard.disarm();
         await guard.closed;
         expect(alive(engine.pid!)).toBe(true);
@@ -119,5 +119,21 @@ describe("startParentGuard", () => {
       unused.abandon();
       await unused.closed;
     }),
+  );
+
+  it.live.runIf(platform === "win32")(
+    "refuses to start the engine, and stops it, when Windows cannot put it in the guard's job",
+    () =>
+      Effect.promise(async () => {
+        const guard = await startParentGuard({ platform, systemRoot });
+        guard.abandon();
+        let started: NodeChildProcess.ChildProcess | undefined;
+        expect(() => {
+          started = guard.spawnEngine(process.execPath, idle, {
+            stdio: ["ignore", "ignore", "ignore"],
+          });
+        }).toThrow("would not put T3 Code under the move's control");
+        expect(started).toBeUndefined();
+      }),
   );
 });

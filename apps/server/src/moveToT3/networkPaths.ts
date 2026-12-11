@@ -105,6 +105,8 @@ export function isNetworkFolder(
 export const isUncPath = (path: string) =>
   /^[\\/]{2}\?[\\/]UNC[\\/]/iu.test(path) || /^[\\/]{2}(?![?.][\\/])[^\\/]/u.test(path);
 
+const DRIVE_UNKNOWN = 0;
+const DRIVE_NO_ROOT_DIR = 1;
 const DRIVE_REMOTE = 4;
 // A single-executable server resolves packages on disk only through `require`.
 const requireForFfi = NodeModule.createRequire(import.meta.url);
@@ -142,36 +144,56 @@ function windowsDriveTypes() {
 export function findNetworkPaths(
   paths: ReadonlyArray<string>,
   platform: NodeJS.Platform,
-  readMounts: () => ReadonlyArray<Mount> = () =>
-    platform === "linux"
-      ? parseMountInfo(NodeFS.readFileSync("/proc/self/mountinfo", "utf8"))
-      : platform === "darwin"
-        ? parseMacMount(
-            NodeChildProcess.execFileSync("/sbin/mount", { encoding: "utf8", timeout: 5000 }),
-          )
-        : [],
+  probes: {
+    readonly readMounts?: () => ReadonlyArray<Mount>;
+    readonly driveType?: (drive: string) => number;
+  } = {},
 ): { readonly paths: ReadonlyArray<string>; readonly complete: boolean } {
-  try {
-    if (platform === "win32") {
-      const driveType = windowsDriveTypes();
-      return {
-        paths: paths.filter((path) => {
-          if (isUncPath(path)) return true;
-          // `\\?\T:\…` names drive T: as well.
-          const drive = /^(?:[\\/]{2}\?[\\/])?([a-z]):[\\/]/iu.exec(path)?.[1];
-          return drive !== undefined && driveType(drive) === DRIVE_REMOTE;
-        }),
-        complete: true,
-      };
+  const readMounts =
+    probes.readMounts ??
+    (() =>
+      platform === "linux"
+        ? parseMountInfo(NodeFS.readFileSync("/proc/self/mountinfo", "utf8"))
+        : parseMacMount(
+            NodeChildProcess.execFileSync("/sbin/mount", { encoding: "utf8", timeout: 5000 }),
+          ));
+  if (platform === "win32") {
+    let driveType: (drive: string) => number;
+    try {
+      driveType = probes.driveType ?? windowsDriveTypes();
+    } catch {
+      return { paths: paths.filter(isUncPath), complete: false };
     }
-    const mounts = readMounts();
-    return {
-      paths: paths.filter((path) =>
-        isNetworkFolder(NodePath.posix.normalize(path), mounts, platform === "darwin"),
-      ),
-      complete: true,
-    };
+    let complete = true;
+    const remote = paths.filter((path) => {
+      if (isUncPath(path)) return true;
+      // `\\?\T:\…` names drive T: as well.
+      const drive = /^(?:[\\/]{2}\?[\\/])?([a-z]):[\\/]/iu.exec(path)?.[1];
+      if (drive === undefined) return false;
+      let type: number;
+      try {
+        type = driveType(drive);
+      } catch {
+        type = DRIVE_UNKNOWN;
+      }
+      // Windows could not say what the drive is: neither local nor remote is known.
+      if (type === DRIVE_UNKNOWN || type === DRIVE_NO_ROOT_DIR) complete = false;
+      return type === DRIVE_REMOTE;
+    });
+    return { paths: remote, complete };
+  }
+  if (platform !== "linux" && platform !== "darwin") return { paths: [], complete: false };
+  let mounts: ReadonlyArray<Mount>;
+  try {
+    mounts = readMounts();
   } catch {
     return { paths: [], complete: false };
   }
+  return {
+    paths: paths.filter((path) =>
+      isNetworkFolder(NodePath.posix.normalize(path), mounts, platform === "darwin"),
+    ),
+    // A listing without the root file system was not read in full.
+    complete: mounts.some((mount) => mount.mountPoint === "/"),
+  };
 }

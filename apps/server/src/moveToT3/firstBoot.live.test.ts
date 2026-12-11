@@ -25,6 +25,7 @@ import * as NodeServices from "../nodeServices.ts";
 import { runAllMigrations } from "../persistence/ForkMigrations.ts";
 import { STOCK_ENGINE_ASSETS, STOCK_ENGINE_SOURCES, obtainStockEngine } from "./engine.ts";
 import { FIRST_BOOT_TIMING, STAGE_COMPLETE_FILE, firstBootStock } from "./firstBoot.ts";
+import { MoveToT3Refusal } from "./refusal.ts";
 import { stageMoveToT3 } from "./stage.ts";
 
 const at = "2026-01-01T00:00:00.000Z";
@@ -432,6 +433,66 @@ describe("first boot on the published stock engine", () => {
           // Nothing was run, written, deleted or settled outside the staging folder.
           expect(NodeFS.existsSync(home.calls)).toBe(false);
           expect(outside()).toEqual(before);
+        }
+
+        // A stop that cannot be confirmed: the staging copy keeps its boot-only settings and the
+        // private temporary folder, and no marker appears.
+        const unconfirmed = yield* Effect.promise(() =>
+          stageMoveToT3({
+            styalHome: home.styalHome,
+            otherStyalHomes: [],
+            t3Home,
+            allowSettleScripts: true,
+            rehearsal: false,
+            attempt: "unconfirmed",
+            platform,
+            log: () => {},
+          }),
+        );
+        const temps = () =>
+          new Set(
+            NodeFS.readdirSync(NodeOS.tmpdir()).filter((name) => name.startsWith("styal-move-")),
+          );
+        const tempsBefore = temps();
+        const lines: string[] = [];
+        const exit = yield* Effect.exit(
+          firstBootStock({
+            stageDir: unconfirmed.stageDir,
+            archive,
+            asset,
+            platform,
+            environment: moverEnvironment,
+            protectedValues: unconfirmed.protectedValues,
+            timing: {
+              ...FIRST_BOOT_TIMING,
+              poll: Duration.millis(500),
+              stableFor: Duration.seconds(3),
+              settleAtLeast: Duration.seconds(5),
+            },
+            stop: () =>
+              Effect.fail(new MoveToT3Refusal({ detail: "stop not confirmed", report: [] })),
+            log: (line) => lines.push(line),
+          }),
+        );
+        const enginePid = Number(/as process (\d+) /.exec(lines.join("\n"))?.[1]);
+        try {
+          expect(String(exit)).toContain("could not be confirmed stopped");
+          expect(NodeFS.existsSync(NodePath.join(unconfirmed.stageDir, STAGE_COMPLETE_FILE))).toBe(
+            false,
+          );
+          const left = JSON.parse(
+            NodeFS.readFileSync(NodePath.join(unconfirmed.userdataDir, "settings.json"), "utf8"),
+          );
+          expect(left.providerInstances["codex-work"]).toEqual({ driver: "codex", enabled: false });
+          expect([...temps()].filter((name) => !tempsBefore.has(name))).toHaveLength(1);
+        } finally {
+          // Stopped by the id it was started with, as the guard would once this process ends.
+          if (windows)
+            NodeChildProcess.spawnSync("taskkill", ["/pid", String(enginePid), "/T", "/F"]);
+          else process.kill(-enginePid, "SIGKILL");
+          for (const name of temps())
+            if (!tempsBefore.has(name))
+              NodeFS.rmSync(NodePath.join(NodeOS.tmpdir(), name), { recursive: true, force: true });
         }
       }).pipe(
         Effect.scoped,
