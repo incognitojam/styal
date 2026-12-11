@@ -22,7 +22,12 @@ import { HttpClient, HttpClientRequest } from "effect/http";
 import { STOCK_ENGINE_VERSION, type StockEngineAsset, unpackStockEngine } from "./engine.ts";
 import { checkStockHome, firstOutstandingRecovery } from "./gate.ts";
 import { findNetworkPaths } from "./networkPaths.ts";
-import { type GuardedEngine, type ParentGuard, startParentGuard } from "./parentGuard.ts";
+import {
+  type EngineExit,
+  type GuardedEngine,
+  type ParentGuard,
+  startParentGuard,
+} from "./parentGuard.ts";
 import { MoveToT3Failed, MoveToT3Refusal } from "./refusal.ts";
 
 /** Stock v0.1.14's last migration; first boot must reach exactly this ledger. */
@@ -456,8 +461,6 @@ const digestFiles = (dir: string) =>
     ]),
   );
 
-const hasExited = (child: NodeChildProcess.ChildProcess) =>
-  child.exitCode !== null || child.signalCode !== null;
 /**
  * How first boot ended: stock exited as it does when asked to stop, as stock's own service
  * launcher asks, or the move ended it. Either way nothing is left in what the guard holds:
@@ -491,7 +494,8 @@ export const stopEngine = Effect.fn("moveToT3.stopEngine")(function* (
   );
   if (!confirmed)
     return yield* refuse(
-      `T3 Code${engine ? ` (process ${engine.pid})` : ""} could not be confirmed stopped. It runs only on the staging copy; end it before retrying.`,
+      // No process id: once the engine may have exited, its id can belong to another process.
+      "T3 Code could not be confirmed stopped. It was started on the staging copy; before retrying, end any T3 Code process still using the staging folder.",
       ["First boot: engine did not stop"],
     );
   return (exitedWhenAsked ? "exited" : "ended") satisfies StopOutcome;
@@ -581,15 +585,7 @@ export const startGuardedEngine = Effect.fn("moveToT3.startGuardedEngine")(funct
     },
     catch: (cause) => new MoveToT3Failed({ cause }),
   });
-  const started = engine;
-  yield* Effect.tryPromise({
-    try: () => guard.arm(started.pid),
-    catch: () =>
-      refuse("The move's guard process did not take charge of T3 Code, so it was stopped.", [
-        "First boot: guard did not arm",
-      ]),
-  });
-  return { engine: started, guard, stop };
+  return { engine, guard, stop };
 });
 
 /**
@@ -877,14 +873,20 @@ export const firstBootStock = Effect.fn("moveToT3.firstBootStock")(
               ...(input.stop ? { stop: input.stop } : {}),
             });
             const { pid } = engine;
+            // The engine's own exit, as the guard saw it; its child may be a supervisor.
+            const exit: { done: boolean; seen?: EngineExit | undefined } = { done: false };
+            void engine.exited.then((seen) => {
+              exit.done = true;
+              exit.seen = seen;
+            });
             log(`Started T3 Code v${STOCK_ENGINE_VERSION} as process ${pid} on ${origin}.`);
             const settled = yield* superviseUntilReady({
               ready: waitForStock(probe, timing, log),
               guardLost: Effect.promise(() => guard.lost),
               engineExited: Effect.promise(() => engine.exited),
-              exitCode: () => engine.child.exitCode ?? engine.child.signalCode,
+              exitCode: () => exit.seen?.code ?? exit.seen?.signal ?? "unknown",
             });
-            if (hasExited(engine.child))
+            if (exit.done)
               return yield* refuse(
                 "T3 Code v0.1.14 exited on its own before it was asked to stop. The staging folder is kept for diagnosis.",
                 ["First boot: engine exited before it was stopped"],

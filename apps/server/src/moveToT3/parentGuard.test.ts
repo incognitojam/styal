@@ -61,12 +61,10 @@ const engine = await guard.spawnEngine(
 );
 ${
   when === "armed" || when === "armed-past-term"
-    ? `await guard.arm(engine.pid);
-await engine.exited;
+    ? `await engine.exited;
 process.stdout.write("started\\n");`
     : when === "after-boot" || when === "after-disarm"
-      ? `await guard.arm(engine.pid);
-await engine.exited;
+      ? `await engine.exited;
 ${when === "after-disarm" ? "guard.disarm();" : ""}
 // Detached, so Node's own job, which ends with this process, is not what decides its fate.
 require("node:child_process")
@@ -124,7 +122,7 @@ describe("startParentGuard", () => {
     () => Effect.map(runParent("at-spawn"), (output) => expect(output).toBe("started\n")),
   );
 
-  it.live("stops the engine's whole tree when the mover is killed once it is armed", () =>
+  it.live("stops the engine's whole tree when the mover is killed once it has started it", () =>
     Effect.map(runParent("armed"), (output) => expect(output).toBe("started\n")),
   );
 
@@ -150,19 +148,11 @@ describe("startParentGuard", () => {
     }),
   );
 
-  it.live("answers each arming, and ends when disarmed or abandoned", () =>
+  it.live("ends when disarmed or abandoned", () =>
     Effect.promise(async () => {
       const guard = await startParentGuard({ platform, systemRoot });
-      const engine = await guard.spawnEngine(process.execPath, idle, {
-        stdio: ["ignore", "ignore", "ignore"],
-      });
-      try {
-        await guard.arm(engine.pid);
-        // The answer has already arrived; asking again must not wait for another.
-        await guard.arm(engine.pid);
-      } finally {
-        expect(await guard.terminate(30_000)).toBe(true);
-      }
+      await guard.spawnEngine(process.execPath, idle, { stdio: ["ignore", "ignore", "ignore"] });
+      expect(await guard.terminate(30_000)).toBe(true);
       guard.disarm();
       await guard.closed;
       expect(guard.ended()).toBe(false);
@@ -172,7 +162,7 @@ describe("startParentGuard", () => {
     }),
   );
 
-  it.live("knows the engine's own id, and tells its exit from losing its launcher", () =>
+  it.live("knows the engine's own id, apart from the process that watches it", () =>
     Effect.promise(async () => {
       const guard = await startParentGuard({ platform, systemRoot });
       const engine = await guard.spawnEngine(
@@ -186,12 +176,27 @@ describe("startParentGuard", () => {
         output.once("data", (chunk) => resolve(String(chunk))),
       );
       expect(Number(said)).toBe(engine.pid);
-      // On Windows the child is the engine's launcher, which leaves the engine running.
-      engine.child.kill("SIGKILL");
-      // Its own exit is seen only where the child is the engine itself.
-      expect((await engine.exited) !== undefined).toBe(platform !== "win32");
+      expect(engine.pid).not.toBe(engine.child.pid);
       expect(await guard.terminate(30_000)).toBe(true);
       // Closes only once the engine, which holds the pipe too, has exited.
+      await closed;
+      guard.disarm();
+    }),
+  );
+
+  it.live.runIf(platform === "win32")("tells the engine's exit from losing its launcher", () =>
+    Effect.promise(async () => {
+      const guard = await startParentGuard({ platform, systemRoot });
+      const engine = await guard.spawnEngine(process.execPath, idle, {
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      const output = engine.child.stdout!;
+      const closed = new Promise((resolve) => output.on("end", resolve));
+      output.resume();
+      // The launcher goes, leaving the engine running in the job.
+      engine.child.kill("SIGKILL");
+      expect(await engine.exited).toBeUndefined();
+      expect(await guard.terminate(30_000)).toBe(true);
       await closed;
       guard.disarm();
     }),
@@ -286,10 +291,9 @@ describe("startParentGuard", () => {
         const engine = await guard.spawnEngine(process.execPath, ["-e", ""], {
           stdio: ["ignore", "ignore", "ignore"],
         });
-        await guard.arm(engine.pid);
         expect(await engine.exited).toEqual({ code: 0, signal: null });
         // The engine has exited, yet its group still has a member, so its id cannot pass on.
-        expect(() => process.kill(-engine.pid, 0)).not.toThrow();
+        expect(() => process.kill(-engine.child.pid!, 0)).not.toThrow();
         using kill = vi.spyOn(process, "kill");
         expect(await guard.terminate(30_000)).toBe(true);
         // The group was ended from inside it: this process only asked whether it was gone.
@@ -306,7 +310,6 @@ describe("startParentGuard", () => {
         const engine = await guard.spawnEngine(process.execPath, ["-e", ""], {
           stdio: ["ignore", "ignore", "ignore"],
         });
-        await guard.arm(engine.pid);
         await engine.exited;
         // The pipe to the supervisor breaks before the stop is asked for.
         ((engine.child.stdio as Array<unknown>)[4] as NodeStream.Writable).destroy();
@@ -356,12 +359,70 @@ describe("startParentGuard", () => {
           { stdio: ["pipe", "pipe", "inherit"], detached: true },
         );
         const exited = new Promise((resolve) => member.once("exit", resolve));
-        await new Promise((resolve) => member.stdout.once("data", resolve));
-        expect(groupGone(member.pid!)).toBe(false);
-        member.stdin.end();
-        await exited;
+        try {
+          await new Promise((resolve) => member.stdout.once("data", resolve));
+          expect(groupGone(member.pid!)).toBe(false);
+        } finally {
+          member.stdin.end();
+          await exited;
+        }
         expect(groupGone(member.pid!)).toBe(true);
       }),
+  );
+
+  it.live.runIf(platform === "linux")(
+    "confirms a clean stop where nothing outside the move reaps its processes",
+    () =>
+      Effect.promise(async () => {
+        const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "parent-guard-reaper-"));
+        try {
+          const script = NodePath.join(dir, "mover.mjs");
+          const guardModule = NodeURL.pathToFileURL(
+            NodePath.join(import.meta.dirname, "parentGuard.ts"),
+          ).href;
+          NodeFS.writeFileSync(
+            script,
+            `const { startParentGuard } = await import(${JSON.stringify(guardModule)});
+const guard = await startParentGuard({ platform: process.platform, systemRoot: undefined });
+const engine = await guard.spawnEngine(process.execPath, ["-e", "process.on('message', () => process.exit(130))"], { stdio: ["ignore", "ignore", "ignore", "ipc"] });
+engine.send({ type: "stop" });
+await engine.exited;
+process.stdout.write(String(await guard.terminate(5_000)));
+process.exit(0);
+`,
+          );
+          // The mover runs under a subreaper that never reaps what is orphaned to it, as some
+          // containers' first process does.
+          const reaper = NodeChildProcess.spawn(
+            "python3",
+            [
+              "-c",
+              "import ctypes, subprocess, sys; ctypes.CDLL(None).prctl(36, 1, 0, 0, 0); subprocess.run(sys.argv[1:])",
+              process.execPath,
+              script,
+            ],
+            { stdio: ["ignore", "pipe", "inherit"] },
+          );
+          let output = "";
+          reaper.stdout.on("data", (chunk) => {
+            output += String(chunk);
+          });
+          await new Promise((resolve) => reaper.once("exit", resolve));
+          expect(output).toBe("true");
+        } finally {
+          NodeFS.rmSync(dir, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.live("starts no check once the clock is past the deadline, though its timer has not run", () =>
+    Effect.promise(async () => {
+      const check = vi.fn(() => true);
+      // The event loop stalled: the deadline has passed, but its timer has not fired yet.
+      using _now = vi.spyOn(performance, "now").mockReturnValueOnce(0).mockReturnValue(60_001);
+      expect(await confirmWithin(60_000, Promise.resolve(true), check)).toBe(false);
+      expect(check).not.toHaveBeenCalled();
+    }),
   );
 
   it.live("starts no check once the deadline has passed, though it is told to after", () =>

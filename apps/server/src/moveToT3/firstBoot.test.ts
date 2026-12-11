@@ -631,12 +631,40 @@ describe("stopEngine", () => {
             { stdio: ["ignore", "ignore", "ignore", "ipc"] },
           ),
         );
-        yield* Effect.promise(() => guard.arm(engine.pid));
         expect(yield* stopEngine(engine, guard, { timing: FIRST_BOOT_TIMING, forced: false })).toBe(
           outcome,
         );
         guard.disarm();
       }
+    }),
+  );
+
+  it.live("names no process to end when the stop cannot be confirmed", () =>
+    Effect.gen(function* () {
+      const guard = yield* Effect.promise(() =>
+        startParentGuard({
+          platform,
+          systemRoot: HostProcess.Environment.defaultValue().SystemRoot,
+        }),
+      );
+      const engine = yield* Effect.promise(() =>
+        guard.spawnEngine(
+          process.execPath,
+          ["-e", "process.on('message', () => process.exit(130))"],
+          {
+            stdio: ["ignore", "ignore", "ignore", "ipc"],
+          },
+        ),
+      );
+      // The engine exits when asked, so its id may already belong to another process.
+      const unconfirmed: ParentGuard = { ...guard, terminate: () => Promise.resolve(false) };
+      const refused = yield* Effect.flip(
+        stopEngine(engine, unconfirmed, { timing: FIRST_BOOT_TIMING, forced: false }),
+      );
+      expect(refused.detail).toContain("could not be confirmed stopped");
+      expect(refused.detail).not.toContain(String(engine.pid));
+      expect(yield* Effect.promise(() => guard.terminate(30_000))).toBe(true);
+      guard.disarm();
     }),
   );
 });

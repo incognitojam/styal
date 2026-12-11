@@ -36,24 +36,35 @@ export const groupGone = (pgid: number) => {
 };
 
 /**
- * On macOS and Linux the wrapper starts a supervisor in the engine's process group, or nothing,
- * then `exec`s the engine. The group never empties, so its id stays the engine's, and the
- * supervisor signals it from inside: when the mover says `end`, or when the mover's pipe closes.
+ * On macOS and Linux the mover's child is this supervisor, leading a process group of its own.
+ * It starts the engine as its child in that group and reaps it, says when it started and how it
+ * exited, and ends the group from inside: at once when the mover says `end`, or with a moment's
+ * grace when the mover's pipe closes. Then it is the mover's to reap. Builtins only, and `sleep`.
  */
 const posixLauncher = (sleep: string | undefined) =>
   [
+    '"$0" "$@" 4<&- 5>&- &',
+    "stock=$!",
+    "exec 3>&-",
+    "ending=",
+    "trap 'ending=end' USR1",
+    "trap 'ending=gone' USR2",
+    "trap '' PIPE INT HUP TERM",
+    // Reads the mover's pipe and tells this shell, which waits on the engine meanwhile.
     "(",
-    // Its answer goes to the mover, which may be gone; only the final signal may end it.
-    "  trap '' PIPE TERM INT HUP",
-    "  echo ready >&5",
-    '  while read -r cmd <&4; do [ "$cmd" = end ] && kill -s KILL 0; done',
-    // The mover is gone: give the engine's shutdown a moment before forcing it.
-    "  kill -s TERM 0",
-    ...(sleep ? [`  '${sleep}' 5`] : []),
-    "  kill -s KILL 0",
-    ") </dev/null >/dev/null 2>&1 3>&- &",
-    '[ -n "$!" ] || exit 1',
-    'exec "$0" "$@" 4<&- 5>&-',
+    '  while read -r cmd <&4; do [ "$cmd" = end ] && { kill -s USR1 $$; exit 0; }; done',
+    "  kill -s USR2 $$",
+    ") </dev/null >/dev/null 2>&1 5>&- &",
+    "reader=$!",
+    '[ -n "$reader" ] || kill -s KILL 0',
+    "exec 4<&- </dev/null >/dev/null 2>&1",
+    'echo "started $stock" >&5',
+    'wait "$stock"',
+    "status=$?",
+    '[ -n "$ending" ] || { echo "exited $status" >&5; wait "$reader"; }',
+    'wait "$reader"',
+    `[ "$ending" = end ] || { kill -s TERM 0; ${sleep ? `'${sleep}' 5; ` : ""}}`,
+    "kill -s KILL 0",
   ].join("\n");
 
 /** The engine as the guard started it. */
@@ -83,8 +94,6 @@ export interface ParentGuard {
     args: ReadonlyArray<string>,
     options: NodeChildProcess.SpawnOptions & { readonly stdio: Array<unknown> },
   ) => Promise<GuardedEngine>;
-  /** Resolves once the guard has confirmed it watches `enginePid`. */
-  readonly arm: (enginePid: number) => Promise<void>;
   /** Ends the engine and everything it started; resolves whether that was confirmed in time. */
   readonly terminate: (withinMs: number) => Promise<boolean>;
   /** Releases the guard once the engine's exit is confirmed; on Windows it ends what is left of it. */
@@ -114,20 +123,27 @@ const goneOf = (child: NodeChildProcess.ChildProcess) =>
  * else `false`. One deadline covers it all, and no check starts after it.
  */
 export const confirmWithin = (withinMs: number, ready: Promise<boolean>, check: () => boolean) => {
+  // Checked against the clock too: a stalled event loop can run a check before its timer.
+  const end = performance.now() + withinMs;
   let expired = false;
   let next: ReturnType<typeof setTimeout> | undefined;
   return new Promise<boolean>((resolve) => {
-    const deadline = setTimeout(() => {
+    const expire = () => {
       expired = true;
       clearTimeout(next);
       resolve(false);
-    }, withinMs);
+    };
+    const deadline = setTimeout(expire, withinMs);
     const settle = (confirmed: boolean) => {
       clearTimeout(deadline);
       resolve(confirmed);
     };
     const poll = () => {
       if (expired) return;
+      if (performance.now() >= end) {
+        clearTimeout(deadline);
+        return expire();
+      }
       if (check()) return settle(true);
       next = setTimeout(poll, GROUP_CHECK_MS);
     };
@@ -183,13 +199,11 @@ function startPosixGuard(shell: string): Promise<ParentGuard> {
   }
   // A `sleep` at a fixed path, so the supervisor never looks one up; without one it does not wait.
   const launcher = posixLauncher(fixedProgram(["/bin/sleep", "/usr/bin/sleep"]));
-  let engine: NodeChildProcess.ChildProcess | undefined;
+  let supervisor: NodeChildProcess.ChildProcess | undefined;
   let lifeline: (NodeStream.Writable & { unref?: () => void }) | undefined;
-  let replies: (NodeStream.Readable & { unref?: () => void }) | undefined;
   let released = false;
   let supervising = false;
   let supervisorGone: Promise<void> = Promise.resolve();
-  let supervisorReady: Promise<void> = Promise.resolve();
   let resolveLost: () => void = () => {};
   const lost = new Promise<void>((resolve) => {
     resolveLost = resolve;
@@ -202,94 +216,79 @@ function startPosixGuard(shell: string): Promise<ParentGuard> {
     spawnEngine: (command, args, options) => {
       const child = NodeChildProcess.spawn(shell, ["-c", launcher, command, ...args], {
         ...options,
-        // Descriptor 4 carries the mover's words to the supervisor, 5 its answer back.
+        // Descriptor 4 carries the mover's words to the supervisor, 5 its reports back.
         stdio: [0, 1, 2, 3].map((fd) => options.stdio[fd] ?? "ignore").concat("pipe", "pipe"),
-        // Its own process group, which the supervisor joins.
+        // Its own process group, which the engine joins.
         detached: true,
       } as NodeChildProcess.SpawnOptions);
-      engine = child;
-      child.on("error", () => {});
+      supervisor = child;
+      let failure = "its supervisor did not report it started";
+      child.on("error", (error) => {
+        if (child.pid === undefined) failure = error.message;
+      });
       const pipes = child.stdio as Array<unknown>;
       lifeline = pipes[4] as NodeStream.Writable;
-      replies = pipes[5] as NodeStream.Readable;
+      const reports = pipes[5] as NodeStream.Readable;
       lifeline.on("error", () => {});
-      replies.on("error", () => {});
+      reports.on("error", () => {});
       supervising = true;
-      // Read from the start, so its answer is kept and its end is seen.
-      replies.setEncoding("utf8");
-      let said = "";
-      supervisorReady = new Promise<void>((resolve) =>
-        replies!.on("data", (chunk: string) => {
-          said += chunk;
-          if (said.includes("ready\n")) resolve();
-        }),
-      );
-      supervisorGone = new Promise<void>((resolve) => replies!.once("close", () => resolve()));
+      // Node reaps it, so once it has exited its group holds only what others left unreaped.
+      supervisorGone = goneOf(child);
+      let started: (pid: number | undefined) => void = () => {};
+      const startedPid = new Promise<number | undefined>((resolve) => {
+        started = resolve;
+      });
+      let reportExit: (exit: EngineExit | undefined) => void = () => {};
+      const exited = new Promise<EngineExit | undefined>((resolve) => {
+        reportExit = resolve;
+      });
       void supervisorGone.then(() => {
         supervising = false;
+        started(undefined);
+        reportExit(undefined);
         if (!released) resolveLost();
         resolveClosed();
       });
-      return new Promise<GuardedEngine>((resolve, reject) => {
-        // The wrapper `exec`s the engine, so its process is the engine's.
-        child.once("spawn", () =>
-          resolve({
-            pid: child.pid!,
-            child,
-            send: (message) => {
-              if (child.connected) child.send(message, () => {});
-            },
-            exited: goneOf(child).then(() => ({ code: child.exitCode, signal: child.signalCode })),
-          }),
-        );
-        child.once("error", (error) => {
-          if (child.pid === undefined) reject(error);
-        });
+      reports.setEncoding("utf8");
+      let partial = "";
+      reports.on("data", (chunk: string) => {
+        const lines = (partial + chunk).split("\n");
+        partial = lines.pop()!;
+        for (const line of lines) {
+          const [word, value] = line.split(" ");
+          if (word === "started") started(Number(value));
+          if (word === "exited") reportExit({ code: Number(value), signal: null });
+        }
+      });
+      // Its pipes may not keep this process alive; its own exit is what is waited on.
+      lifeline.unref?.();
+      (reports as NodeStream.Readable & { unref?: () => void }).unref?.();
+      return within(startedPid, SETUP_WITHIN_MS, undefined).then((pid) => {
+        if (pid === undefined) throw new Error(`T3 Code could not be started: ${failure}.`);
+        return {
+          pid,
+          child,
+          send: (message) => {
+            if (child.connected) child.send(message, () => {});
+          },
+          exited,
+        };
       });
     },
-    arm: async () => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await Promise.race([
-          supervisorReady,
-          supervisorGone.then(() => {
-            throw new Error("The move's guard process ended before it took charge.");
-          }),
-          new Promise<void>((_, reject) => {
-            timer = setTimeout(
-              () => reject(new Error("The move's guard process did not answer.")),
-              SETUP_WITHIN_MS,
-            );
-          }),
-        ]);
-      } finally {
-        clearTimeout(timer);
-      }
-      // Its pipes may not keep this process alive.
-      lifeline?.unref?.();
-      replies?.unref?.();
-    },
     terminate: (withinMs) => {
-      const child = engine;
+      const child = supervisor;
       if (child === undefined) return Promise.resolve(true);
       released = true;
-      if (!supervising) {
-        // No one is left in the group to end it from inside: the engine itself can still be
-        // ended by its id while Node holds it unreaped, but what it started cannot be confirmed.
-        child.kill("SIGKILL");
-        return Promise.resolve(false);
-      }
+      // With the supervisor gone, nothing can end the group from inside or tell it ended.
+      if (!supervising) return Promise.resolve(false);
       const pgid = child.pid!;
       return confirmWithin(
         withinMs,
         new Promise<boolean>((resolve) =>
           lifeline!.write("end\n", (error) => {
             // A supervisor that never heard `end` ended nothing that can be counted on.
-            if (error) {
-              child.kill("SIGKILL");
-              return resolve(false);
-            }
-            void Promise.all([goneOf(child), supervisorGone]).then(() => resolve(true));
+            if (error) return resolve(false);
+            void supervisorGone.then(() => resolve(true));
           }),
         ),
         () => groupGone(pgid),
@@ -297,14 +296,14 @@ function startPosixGuard(shell: string): Promise<ParentGuard> {
     },
     disarm: () => {
       released = true;
-      if (engine === undefined) resolveClosed();
+      if (supervisor === undefined) resolveClosed();
       lifeline?.end();
     },
     abandon: () => {
       released = true;
       resolveClosed();
     },
-    ended: () => engine !== undefined && !supervising && !released,
+    ended: () => supervisor !== undefined && !supervising && !released,
     lost,
     closed,
   });
@@ -562,7 +561,6 @@ function startWindowsGuard(input: {
           }
         });
       },
-      arm: async () => {},
       disarm: close,
       abandon: close,
       ended: () => false,
