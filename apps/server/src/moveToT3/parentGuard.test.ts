@@ -21,7 +21,15 @@ const idle = ["-e", "setInterval(() => {}, 1 << 30)"];
  * that outlives it. The mover dies inside the call that creates the engine, or once the guard
  * watches it and the engine has exited. The pipe closes once every process holding it has exited.
  */
-const parentScript = (guardModule: string, when: "at-spawn" | "armed") => `
+type Death = "at-spawn" | "armed" | "after-boot" | "after-disarm";
+
+/** Started detached by the mover after first boot; says so once the mover's pipe to it closes. */
+const laterProcess = [
+  "-e",
+  "process.stdin.resume(); process.stdin.on('end', () => process.stdout.write('survived ' + process.pid + '\\n'))",
+];
+
+const parentScript = (guardModule: string, when: Death) => `
 import { createRequire, syncBuiltinESMExports } from "node:module";
 const require = createRequire(import.meta.url);
 import { startParentGuard } from ${JSON.stringify(guardModule)};
@@ -41,22 +49,38 @@ syncBuiltinESMExports();`
 }
 const engine = guard.spawnEngine(
   process.execPath,
-  // On Windows the child is detached, so Node's own job, which ends with the engine, cannot be
-  // what stops it; on POSIX it stays in the engine's process group.
-  ["-e", 'require("node:child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], { stdio: ["ignore", "inherit", "ignore"], detached: process.platform === "win32" }).on("spawn", () => setTimeout(() => process.exit(0), 50))'],
+  ${
+    when === "after-boot" || when === "after-disarm"
+      ? '["-e", ""]'
+      : // On Windows the child is detached, so Node's own job, which ends with the engine, cannot
+        // be what stops it; on POSIX it stays in the engine's process group.
+        `["-e", 'require("node:child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], { stdio: ["ignore", "inherit", "ignore"], detached: process.platform === "win32" }).on("spawn", () => setTimeout(() => process.exit(0), 50))']`
+  },
   { stdio: ["ignore", "inherit", "ignore"] },
 );
 ${
   when === "armed"
     ? `engine.on("spawn", () => guard.arm(engine.pid));
 engine.on("exit", () => process.stdout.write("started\\n"));`
-    : ""
+    : when === "after-boot" || when === "after-disarm"
+      ? `engine.on("spawn", () => guard.arm(engine.pid));
+engine.on("exit", () => {
+  ${when === "after-disarm" ? "guard.disarm();" : ""}
+  // Detached, so Node's own job, which ends with this process, is not what decides its fate.
+  require("node:child_process")
+    .spawn(process.execPath, ${JSON.stringify(laterProcess)}, { stdio: ["pipe", "inherit", "ignore"], detached: true })
+    .on("spawn", () => process.stdout.write("started\\n"));
+});`
+      : ""
 }
 setInterval(() => {}, 1 << 30);
 `;
 
-/** Runs the stand-in mover, kills it outright once it reports, and waits for its pipe to close. */
-const runParent = (when: "at-spawn" | "armed") =>
+/**
+ * Runs the stand-in mover, kills it outright once it reports, and waits for its pipe to close.
+ * A process it started after first boot must say it outlived the mover, and is then ended here.
+ */
+const runParent = (when: Death) =>
   Effect.promise(async () => {
     const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "parent-guard-"));
     try {
@@ -70,14 +94,25 @@ const runParent = (when: "at-spawn" | "armed") =>
       });
       const closed = new Promise<void>((resolve) => parent.stdout.on("end", resolve));
       let output = "";
-      await new Promise<void>((resolve) =>
-        parent.stdout.on("data", (chunk) => {
-          output += String(chunk);
-          if (output.includes("started")) resolve();
-        }),
-      );
+      const said = (pattern: RegExp) =>
+        new Promise<RegExpExecArray>((resolve) => {
+          const check = () => {
+            const match = pattern.exec(output);
+            if (match) resolve(match);
+          };
+          check();
+          parent.stdout.on("data", check);
+        });
+      parent.stdout.on("data", (chunk) => {
+        output += String(chunk);
+      });
+      await said(/started/u);
       parent.kill("SIGKILL");
-      // Ends only when the engine and its surviving child, which hold the pipe too, have exited.
+      if (when === "after-boot" || when === "after-disarm") {
+        const [, later] = await said(/survived (\d+)/u);
+        process.kill(Number(later), "SIGKILL");
+      }
+      // Ends only when every process holding the pipe has exited.
       await closed;
       return output;
     } finally {
@@ -93,6 +128,18 @@ describe("startParentGuard", () => {
 
   it.live("stops the engine's whole tree when the mover is killed once it is armed", () =>
     Effect.map(runParent("armed"), (output) => expect(output).toBe("started\n")),
+  );
+
+  it.live("leaves what the mover starts after first boot running when it dies", () =>
+    Effect.map(runParent("after-boot"), (output) =>
+      expect(output).toMatch(/^started\nsurvived \d+\n$/u),
+    ),
+  );
+
+  it.live("leaves what the mover starts after a disarm running when it dies", () =>
+    Effect.map(runParent("after-disarm"), (output) =>
+      expect(output).toMatch(/^started\nsurvived \d+\n$/u),
+    ),
   );
 
   it.live("fails before any engine starts when the guard cannot run", () =>
