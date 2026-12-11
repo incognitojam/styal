@@ -65,6 +65,15 @@ export class OlderBootServiceError extends Schema.TaggedError<OlderBootServiceEr
   }
 }
 
+export class OwnershipLockMissingError extends Schema.TaggedError<OwnershipLockMissingError>()(
+  "OwnershipLockMissingError",
+  { stateDir: Schema.String },
+) {
+  override get message(): string {
+    return `server-owner.sqlite is missing from ${this.stateDir}, so nothing proves that no styal server uses it. Every styal release that can open this database creates that file when it starts. A home assembled from a database copy, such as a rehearsal, needs an empty server-owner.sqlite in that folder.`;
+  }
+}
+
 export class ServerOwnershipError extends Schema.TaggedError<ServerOwnershipError>()(
   "ServerOwnershipError",
   { stateDir: Schema.String, cause: Schema.Defect() },
@@ -251,6 +260,43 @@ const openOwnershipLock = (stateDir: string) =>
         : new ServerOwnershipError({ stateDir, cause }),
   });
 
+// Servers from before the lock hold none, so the lock alone cannot prove they are stopped.
+const refuseOwnersWithoutLock = Effect.fn("refuseOwnersWithoutLock")(function* (statePath: string) {
+  const stateDir = NodePath.dirname(statePath);
+  const previous = yield* readPersistedServerRuntimeState(statePath).pipe(
+    Effect.orElseSucceed(() => Option.none<PersistedServerRuntimeState>()),
+  );
+  if (
+    Option.isSome(previous) &&
+    previous.value.ownerId === undefined &&
+    (yield* legacyOwnerIsLive(previous.value))
+  ) {
+    return yield* new ServerAlreadyRunningError({ stateDir });
+  }
+  const olderServiceHome = yield* olderBootServiceHome(stateDir);
+  if (olderServiceHome !== undefined) {
+    return yield* new OlderBootServiceError({ baseDir: olderServiceHome });
+  }
+});
+
+/**
+ * Proves no styal server uses a home and keeps one from starting until the scope closes, without
+ * writing to the home: the lock file must already exist and must not be replaced while acquired.
+ */
+export const holdStoppedHomeLock = Effect.fn("holdStoppedHomeLock")(function* (statePath: string) {
+  const stateDir = NodePath.dirname(statePath);
+  if (!NodeFS.existsSync(ownershipLockPath(stateDir))) {
+    return yield* new OwnershipLockMissingError({ stateDir });
+  }
+  const lock = yield* Effect.acquireRelease(openOwnershipLock(stateDir), ({ db }) =>
+    Effect.sync(() => db.close()),
+  );
+  if (lock.replacedDuringAcquire) {
+    return yield* new ServerOwnershipError({ stateDir, cause: "server-owner.sqlite was replaced" });
+  }
+  yield* refuseOwnersWithoutLock(statePath);
+});
+
 /** Hold only the ownership lock until the scope closes, without claiming the runtime state. */
 export const holdServerOwnershipLock = Effect.fn("holdServerOwnershipLock")(function* (
   statePath: string,
@@ -292,20 +338,7 @@ export const acquireServerOwnership = Effect.fn("acquireServerOwnership")(functi
     ),
   );
 
-  const previous = yield* readPersistedServerRuntimeState(statePath).pipe(
-    Effect.orElseSucceed(() => Option.none<PersistedServerRuntimeState>()),
-  );
-  if (
-    Option.isSome(previous) &&
-    previous.value.ownerId === undefined &&
-    (yield* legacyOwnerIsLive(previous.value))
-  ) {
-    return yield* new ServerAlreadyRunningError({ stateDir });
-  }
-  const olderServiceHome = yield* olderBootServiceHome(stateDir);
-  if (olderServiceHome !== undefined) {
-    return yield* new OlderBootServiceError({ baseDir: olderServiceHome });
-  }
+  yield* refuseOwnersWithoutLock(statePath);
   yield* clearServiceBackupClaim(stateDir, trialUpdateId);
 
   yield* Effect.gen(function* () {

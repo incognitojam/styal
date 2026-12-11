@@ -55,6 +55,14 @@ const UPSTREAM_NAMING_EXCEPTIONS: ReadonlyArray<{
     reason: "Import messages name the upstream T3 Code install being imported.",
   },
   {
+    path: "apps/server/src/moveToT3/",
+    reason: "Moving to T3 Code names the upstream product that receives the data.",
+  },
+  {
+    path: "apps/server/src/cli/moveToT3.ts",
+    reason: "Moving to T3 Code names the upstream product that receives the data.",
+  },
+  {
     path: "apps/web/src/components/import/",
     reason: "Import screens name the upstream T3 Code install being imported.",
   },
