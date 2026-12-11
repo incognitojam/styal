@@ -759,7 +759,7 @@ jobs:
         working-directory: apps/server
         env:
           STYAL_MOVE_TO_T3_LIVE: "1"
-        run: vp test run src/moveToT3/firstBoot.live.test.ts --reporter=verbose
+        run: vp test run src/moveToT3/parentGuard.test.ts src/moveToT3/firstBoot.live.test.ts --reporter=verbose
 
   test_server_required:
     name: Fork Test (Server)

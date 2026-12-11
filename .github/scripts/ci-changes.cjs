@@ -215,11 +215,12 @@ function decide(files, packages, full) {
             file,
           ),
         ),
-      // Downloads and boots the published stock engine, so only the move's own changes run it.
+      // Downloads and boots the published stock engine: only for the move, the shared code its
+      // containment rests on, and this gate; an unclassified diff runs it.
       test_move_first_boot:
-        files !== null &&
+        files === null ||
         files.some((file) =>
-          /^(apps\/server\/src\/(moveToT3\/|cli\/moveToT3\.ts)|\.github\/workflows\/fork-ci\.yml)/.test(
+          /^(apps\/server\/src\/(moveToT3\/|cli\/moveToT3\.ts|policy\/ManagedPolicy\.ts|persistence\/)|packages\/shared\/src\/(cliRelease|managedPolicyFile|nodeSqliteClient|Net)\.ts|scripts\/move-to-t3\/|\.github\/(workflows\/fork-ci\.yml|scripts\/ci-changes\.cjs))/.test(
             file,
           ),
         ),

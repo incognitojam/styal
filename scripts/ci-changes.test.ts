@@ -91,10 +91,15 @@ describe("fork CI change gates", () => {
   });
 
   it("boots the real stock engine only for the move's own changes", () => {
-    for (const file of ["apps/server/src/moveToT3/firstBoot.ts", "apps/server/src/cli/moveToT3.ts"])
+    for (const file of [
+      "apps/server/src/moveToT3/firstBoot.ts",
+      "apps/server/src/cli/moveToT3.ts",
+      "packages/shared/src/cliRelease.ts",
+      ".github/scripts/ci-changes.cjs",
+    ])
       expect(gates([file]).test_move_first_boot).toBe(true);
     expect(gates(["apps/server/src/device/AgentDeviceTarget.ts"]).test_move_first_boot).toBe(false);
-    expect(gates(null).test_move_first_boot).toBe(false);
+    expect(gates(null).test_move_first_boot).toBe(true);
   });
 
   it("runs tests that load the server's source in forks, apart from threaded packages", () => {
