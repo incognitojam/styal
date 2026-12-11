@@ -17,16 +17,28 @@ const systemRoot = HostProcess.Environment.defaultValue().SystemRoot;
 const idle = ["-e", "setInterval(() => {}, 1 << 30)"];
 
 /**
- * A stand-in mover: starts the guard, then a stand-in engine through it that shares the test's
- * output pipe and whose own child outlives it. `when` says when the mover dies: right after
- * starting the engine, or once the guard watches it and the engine itself has exited. The pipe
- * closes only once every process holding it has exited.
+ * A stand-in mover whose stand-in engine shares the test's output pipe and first starts a child
+ * that outlives it. The mover dies inside the call that creates the engine, or once the guard
+ * watches it and the engine has exited. The pipe closes once every process holding it has exited.
  */
 const parentScript = (guardModule: string, when: "at-spawn" | "armed") => `
-import { createRequire } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 const require = createRequire(import.meta.url);
 import { startParentGuard } from ${JSON.stringify(guardModule)};
 const guard = await startParentGuard({ platform: process.platform, systemRoot: process.env.SystemRoot });
+${
+  when === "at-spawn"
+    ? // Before the guard can do anything more with the engine, or answer on POSIX.
+      `const childProcess = require("node:child_process");
+const spawn = childProcess.spawn;
+childProcess.spawn = (...args) => {
+  spawn(...args);
+  require("node:fs").writeSync(1, "started\\n");
+  process.kill(process.pid, "SIGKILL");
+};
+syncBuiltinESMExports();`
+    : ""
+}
 const engine = guard.spawnEngine(
   process.execPath,
   // On Windows the child is detached, so Node's own job, which ends with the engine, cannot be
@@ -35,11 +47,10 @@ const engine = guard.spawnEngine(
   { stdio: ["ignore", "inherit", "ignore"] },
 );
 ${
-  when === "at-spawn"
-    ? // Dies in the same turn, before the guard can answer: its answer then meets a closed pipe.
-      'require("node:fs").writeSync(1, "started\\n"); process.kill(process.pid, "SIGKILL");'
-    : `engine.on("spawn", () => guard.arm(engine.pid));
+  when === "armed"
+    ? `engine.on("spawn", () => guard.arm(engine.pid));
 engine.on("exit", () => process.stdout.write("started\\n"));`
+    : ""
 }
 setInterval(() => {}, 1 << 30);
 `;
@@ -75,8 +86,9 @@ const runParent = (when: "at-spawn" | "armed") =>
   });
 
 describe("startParentGuard", () => {
-  it.live("stops the engine when the mover dies the moment it has started it", () =>
-    Effect.map(runParent("at-spawn"), (output) => expect(output).toBe("started\n")),
+  it.live(
+    "stops the engine and what it starts when the mover dies as the engine comes to exist",
+    () => Effect.map(runParent("at-spawn"), (output) => expect(output).toBe("started\n")),
   );
 
   it.live("stops the engine's whole tree when the mover is killed once it is armed", () =>
