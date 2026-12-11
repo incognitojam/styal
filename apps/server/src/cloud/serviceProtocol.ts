@@ -19,6 +19,12 @@ export const SERVICE_RESTART_PENDING_FILE = ".restart-pending";
 export const SERVICE_ENV_FILE = "service.env";
 export const SERVICE_STATE_FILE = "service-state.json";
 export const SERVICE_RECOVERY_PAUSE_FILE = ".service-recovery-paused";
+/**
+ * In styal's `userdata` from just before `styal move-to-t3` first renames anything until Undo's
+ * last rename, so every styal home that links to that folder sees it. While it exists styal opens
+ * nothing in that database, which is the copy Undo returns to.
+ */
+export const MOVED_MARKER_FILE = "moved-to-t3.json";
 
 export const serviceRecoveryPause = (backupDir: string) => ({
   reason:

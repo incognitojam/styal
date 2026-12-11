@@ -1,3 +1,5 @@
+import * as NodeSqlite from "node:sqlite";
+
 import * as PruneSafety from "./preEventPruneSafety.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -12,6 +14,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { MOVE_FENCE_FILE } from "../moveToT3/marker.ts";
 import * as DatabaseMaintenance from "./DatabaseMaintenance.ts";
 import * as Sqlite from "./Sqlite.ts";
 
@@ -198,6 +201,24 @@ it.layer(DatabaseMaintenance.layer.pipe(Layer.provideMerge(NodeServices.layer)))
         assert.isAtLeast(shortfall?.neededBytes ?? 0, huge);
         assert.isBelow(shortfall?.freeBytes ?? Infinity, huge);
       }).pipe(Effect.scoped),
+    );
+
+    it.effect("does not compact while `styal move-to-t3` copies the database", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const maintenance = yield* DatabaseMaintenance.DatabaseMaintenance;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-compact-moving-" });
+        const dbPath = path.join(baseDir, "userdata", "statev2.sqlite");
+        yield* PruneSafety.prepare().pipe(Effect.provide(Sqlite.layerFromPath(dbPath)));
+        const before = yield* fs.readFile(dbPath);
+        const mover = new NodeSqlite.DatabaseSync(path.join(baseDir, "userdata", MOVE_FENCE_FILE));
+        mover.exec("PRAGMA journal_mode = MEMORY; BEGIN EXCLUSIVE;");
+        const refused = yield* maintenance.compact(dbPath).pipe(Effect.flip);
+        mover.close();
+        assert.equal(refused._tag, "DatabaseCompactError");
+        assert.deepStrictEqual(yield* fs.readFile(dbPath), before);
+      }),
     );
 
     it.effect("compacts an existing database offline only once its server has stopped", () =>

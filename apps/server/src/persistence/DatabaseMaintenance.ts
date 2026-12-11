@@ -17,6 +17,7 @@ import { isSqlError } from "effect/sql/SqlError";
 import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenance.ts";
 import * as PruneSafety from "./preEventPruneSafety.ts";
 import { rebuildMessageSearch } from "../orchestration-v2/messageSearchIndex.ts";
+import { holdMoveFence } from "../moveToT3/marker.ts";
 
 export class DatabaseMissingError extends Schema.TaggedError<DatabaseMissingError>()(
   "DatabaseMissingError",
@@ -199,6 +200,11 @@ const make = Effect.gen(function* () {
       onStep: (step: DatabaseCompactStep) => Effect.Effect<void> = () => Effect.void,
     ) {
       yield* locate(databasePath);
+      // Rewrites the database outside the persistence layer, so it takes the move's fence itself.
+      yield* holdMoveFence(path.dirname(databasePath)).pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(Path.Path, path),
+      );
       const beforeBytes = Number((yield* fs.stat(databasePath)).size);
       const result = yield* Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
@@ -232,6 +238,7 @@ const make = Effect.gen(function* () {
     },
     (effect, databasePath) =>
       effect.pipe(
+        Effect.scoped,
         Effect.mapError((cause) =>
           isDomainError(cause) ? cause : new DatabaseCompactError({ path: databasePath, cause }),
         ),

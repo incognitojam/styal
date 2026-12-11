@@ -42,6 +42,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("t3 uninstall com
               logPath: "/home/me/.t3/userdata/logs/boot-service.log",
             }),
             withStopped: (operation) => operation,
+            snapshot: Effect.die("unexpected service check"),
+            suspend: () => Effect.die("unexpected suspend"),
+            resume: () => Effect.die("unexpected resume"),
             restart: Effect.die("unexpected restart"),
             install: () => Effect.die("unexpected install"),
             uninstall: Effect.sync(() => {
