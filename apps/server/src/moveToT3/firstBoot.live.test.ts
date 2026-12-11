@@ -25,6 +25,7 @@ import * as NodeServices from "../nodeServices.ts";
 import { runAllMigrations } from "../persistence/ForkMigrations.ts";
 import { STOCK_ENGINE_ASSETS, STOCK_ENGINE_SOURCES, obtainStockEngine } from "./engine.ts";
 import { FIRST_BOOT_TIMING, STAGE_COMPLETE_FILE, firstBootStock } from "./firstBoot.ts";
+import type { GuardedEngine } from "./parentGuard.ts";
 import { MoveToT3Refusal } from "./refusal.ts";
 import { stageMoveToT3 } from "./stage.ts";
 
@@ -454,6 +455,7 @@ describe("first boot on the published stock engine", () => {
           NodePath.join(windows ? NodeOS.tmpdir() : "/tmp", "smv-"),
         );
         const lines: string[] = [];
+        let engine: GuardedEngine | undefined;
         const exit = yield* Effect.exit(
           firstBootStock({
             stageDir: unconfirmed.stageDir,
@@ -469,8 +471,10 @@ describe("first boot on the published stock engine", () => {
               stableFor: Duration.seconds(3),
               settleAtLeast: Duration.seconds(5),
             },
-            stop: () =>
-              Effect.fail(new MoveToT3Refusal({ detail: "stop not confirmed", report: [] })),
+            stop: (started) => {
+              engine = started;
+              return Effect.fail(new MoveToT3Refusal({ detail: "stop not confirmed", report: [] }));
+            },
             log: (line) => lines.push(line),
           }),
         );
@@ -479,6 +483,8 @@ describe("first boot on the published stock engine", () => {
           lines.join("\n"),
         )?.[1];
         try {
+          // Stock's own id, not its launcher's.
+          expect(enginePid).toBe(engine?.pid);
           expect(String(exit)).toContain("could not be confirmed stopped");
           expect(NodeFS.existsSync(NodePath.join(unconfirmed.stageDir, STAGE_COMPLETE_FILE))).toBe(
             false,
@@ -494,6 +500,8 @@ describe("first boot on the published stock engine", () => {
           if (windows)
             NodeChildProcess.spawnSync("taskkill", ["/pid", String(enginePid), "/T", "/F"]);
           else process.kill(-enginePid, "SIGKILL");
+          // Its launcher on Windows, which works in stock's folders, exits only after stock.
+          if (engine) yield* Effect.promise(() => engine!.exited);
           NodeFS.rmSync(ownTemp, { recursive: true, force: true });
         }
       }).pipe(
