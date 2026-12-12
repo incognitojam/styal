@@ -4,7 +4,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
-import { moveEnabled, moveLaunch } from "./DesktopMoveToT3.ts";
+import { moveMode, moveLaunch } from "./DesktopMoveToT3.ts";
 
 it.effect("offers only the opted-in local backend and waits for old homes to start once", () =>
   Effect.gen(function* () {
@@ -14,14 +14,15 @@ it.effect("offers only the opted-in local backend and waits for old homes to sta
     const stateDir = path.join(baseDir, "userdata");
     const home = { baseDir, stateDir };
     const settings = { localEnvironmentEnabled: true, wslOnly: false, wslBackendEnabled: true };
-    assert.isFalse(moveEnabled(undefined, home, settings));
-    assert.isFalse(moveEnabled("1", home, { ...settings, localEnvironmentEnabled: false }));
-    assert.isFalse(moveEnabled("1", home, { ...settings, wslOnly: true }));
-    assert.isFalse(moveEnabled("1", { baseDir, stateDir: path.join(baseDir, "dev") }, settings));
-    assert.isTrue(moveEnabled("1", home, settings));
+    assert.equal(moveMode(undefined, home, settings), "off");
+    assert.equal(moveMode("1", home, { ...settings, localEnvironmentEnabled: false }), "other");
+    assert.equal(moveMode("1", home, { ...settings, wslOnly: true }), "other");
+    assert.equal(moveMode("1", { baseDir, stateDir: path.join(baseDir, "dev") }, settings), "off");
+    assert.equal(moveMode("1", home, settings), "local");
+    assert.equal(moveLaunch(home).kind, "start");
     yield* fs.makeDirectory(stateDir);
     yield* fs.writeFileString(path.join(stateDir, "state.sqlite"), "");
-    assert.equal(moveLaunch(home).kind, "start");
+    assert.equal(moveLaunch(home).kind, "upgrade");
     yield* fs.writeFileString(path.join(stateDir, "statev2.sqlite"), "");
     assert.equal(moveLaunch(home).kind, "offer");
   }).pipe(Effect.provide(NodeServices.layer)),

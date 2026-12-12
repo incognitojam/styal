@@ -431,7 +431,10 @@ describe("runMoveToT3", () => {
             expect(NodeFS.readFileSync(work, "utf8")).toBe("new work");
           }
           if (recovery === "undo") {
+            const saved = NodePath.join(journalOf(homes).stageDir, "userdata");
             expect(failure(yield* move(homes, service, { undo: true }))).toBe("");
+            const output = (yield* TestConsole.logLines).join("\n");
+            expect(output.includes(saved)).toBe(killAfter === "moved-in");
             expectAsBefore(homes, before, service);
             continue;
           }
@@ -560,6 +563,9 @@ describe("runMoveToT3", () => {
       expectAsBefore(homes, before, service);
       expect(NodeFS.existsSync(NodePath.join(stageDir, "userdata", "statev2.sqlite"))).toBe(true);
       expect(NodeFS.existsSync(NodePath.join(stageDir, "returned-from-t3.json"))).toBe(true);
+      expect((yield* TestConsole.logLines).join("\n")).toContain(
+        NodePath.join(stageDir, "userdata"),
+      );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 

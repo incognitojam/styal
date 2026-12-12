@@ -25,7 +25,7 @@ export class MovedToT3Error extends Schema.TaggedError<MovedToT3Error>()("MovedT
   override readonly [Runtime.errorExitCode] = SERVER_EXIT_CODE_STATE_DIR_OWNED;
 
   override get message(): string {
-    return `The data in ${this.stateDir} was moved to T3 Code, so styal no longer opens it: it is kept unchanged for undoing the move. Use T3 Code, or run \`styal move-to-t3 --undo\` to go back to styal.`;
+    return `The data in ${this.stateDir} was moved to T3 Code, so styal no longer opens it: it is kept unchanged for undoing the move. Use T3 Code, or undo the move with the move-to-t3 subcommand and --undo. Set --base-dir to the styal home containing this userdata folder. The move record identifies the T3 Code home.`;
   }
 
   override get [CliError.userMessage]() {

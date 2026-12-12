@@ -10,10 +10,15 @@ import { isSecretReference } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 import { copyFileBytesPromise } from "../fileCopy.ts";
+import {
+  recordedMigrations,
+  BUILD_MIGRATION_HEAD,
+  BUILD_FORK_MIGRATION_HEAD,
+} from "../persistence/databaseMigrationHead.ts";
 import { forkMigrationManifest } from "../persistence/ForkMigrations.ts";
 import { migrationManifest } from "../persistence/Migrations.ts";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
-import { convertSnapshot, isInside, normalizeScriptIcons } from "./convert.ts";
+import { UNIMPORTED_THREADS, convertSnapshot, isInside, normalizeScriptIcons } from "./convert.ts";
 import { MoveToT3Refusal } from "./refusal.ts";
 
 export interface StageInput {
@@ -267,18 +272,71 @@ function pathsIntoStyal(settings: JsonRecord, homes: ReadonlyArray<string>) {
   return found;
 }
 
-/** Old-history passes that have not finished, and ledger ids that differ from this build's. */
-function historyAndLedgerProblems(db: NodeSqlite.DatabaseSync) {
+function needsSettingsFold(original: JsonRecord, hasProjects: boolean) {
+  const legacyMaps = [
+    "projectScriptOverrides",
+    "projectAutoPullOverrides",
+    "projectAgentBrowserAccessOverrides",
+  ];
+  return (
+    !original.projectSettingsFolded &&
+    (hasProjects || legacyMaps.some((key) => Object.keys(record(original[key])).length > 0))
+  );
+}
+
+// The desktop checks before downloading the engine or stopping a service. Staging still checks its snapshot.
+export function needsMoveStartup(stateDir: string) {
+  const file = NodePath.join(stateDir, "statev2.sqlite");
+  const recorded = recordedMigrations(file);
+  if (!recorded) return false;
+  if (
+    (recorded.upstream.at(-1)?.id ?? 0) < BUILD_MIGRATION_HEAD ||
+    (recorded.fork.at(-1)?.id ?? 0) < BUILD_FORK_MIGRATION_HEAD
+  )
+    return true;
+  const db = new NodeSqlite.DatabaseSync(file, { readOnly: true });
+  try {
+    if (
+      unfinishedHistory(db).length ||
+      db.prepare(UNIMPORTED_THREADS + " LIMIT 1").get() ||
+      db
+        .prepare(
+          "SELECT 1 FROM orchestration_v2_legacy_imports WHERE transcript_imported_at IS NULL LIMIT 1",
+        )
+        .get()
+    )
+      return true;
+    const settingsPath = NodePath.join(stateDir, "settings.json");
+    const settings: unknown = NodeFS.existsSync(settingsPath)
+      ? JSON.parse(NodeFS.readFileSync(settingsPath, "utf8"))
+      : {};
+    return (
+      isRecord(settings) &&
+      needsSettingsFold(
+        settings,
+        !!db.prepare("SELECT 1 FROM projection_projects WHERE deleted_at IS NULL LIMIT 1").get(),
+      )
+    );
+  } finally {
+    db.close();
+  }
+}
+
+function unfinishedHistory(db: NodeSqlite.DatabaseSync) {
   const markers = new Set(
     db
       .prepare("SELECT projection_name FROM orchestration_v2_projection_metadata")
       .all()
       .map((row) => String(row.projection_name)),
   );
-  const unfinished = [
+  return [
     ...HISTORY_PASSES.filter((name) => !markers.has(name)),
     ...HISTORY_FENCES.filter((name) => markers.has(name)),
   ];
+}
+
+function historyAndLedgerProblems(db: NodeSqlite.DatabaseSync) {
+  const unfinished = unfinishedHistory(db);
   // Every id must be recorded. Names are checked where styal's own runner checks them: upstream
   // ids from 55, where its V2 schema starts, and every fork id; older upstream names only warn.
   const ledgers = [
@@ -537,17 +595,7 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
         throw refuse("styal's settings.json does not have the shape styal writes.");
       original = parsed;
     }
-    // styal folds per-project defaults out of project rows on its next start.
-    const legacyMaps = [
-      "projectScriptOverrides",
-      "projectAutoPullOverrides",
-      "projectAgentBrowserAccessOverrides",
-    ];
-    if (
-      !original.projectSettingsFolded &&
-      (projects.length > 0 ||
-        legacyMaps.some((key) => Object.keys(record(original[key])).length > 0))
-    )
+    if (needsSettingsFold(original, projects.length > 0))
       throw refuse(
         "styal has not yet moved project defaults into its settings. Start styal once and quit it, then retry.",
       );
@@ -558,7 +606,7 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
       throw refuse(
         "T3 Code runs these scripts by itself when it settles finished threads on its first start:\n" +
           settle.map((entry) => `  ${entry.project}: ${entry.script}`).join("\n") +
-          "\nReview them, then rerun with --allow-settle-scripts.",
+          "\nIn styal, open Settings → Projects and select each listed project. Under Actions, edit the action and turn off “Run in the thread's worktree when the thread settles”. Save and reopen styal to move.",
         settle.map((entry) => `Unconfirmed settle script at ${entry.path}`),
       );
     const intoStyal = pathsIntoStyal(settings, styalHomes);

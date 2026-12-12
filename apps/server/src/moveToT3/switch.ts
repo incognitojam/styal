@@ -313,7 +313,7 @@ export const checkExistingT3Data = Effect.fn("moveToT3.checkExistingT3Data")(fun
           : undefined;
   if (holds !== undefined && !confirmed)
     return yield* refuse(
-      `T3 Code already has ${holds} in ${userdata}. The move does not merge: it renames that folder aside, keeps it, and Undo brings it back. To keep using those threads in T3 Code instead, first bring them into styal with Settings → Import data. Rerun with --set-aside-t3-data to set them aside. Nothing changed.`,
+      `T3 Code already has ${holds} in ${userdata}. T3 Code will show styal’s threads and settings instead. The entire previous folder is kept separately and Undo restores it. Rerun with --set-aside-t3-data to set them aside. Nothing changed.`,
       ["T3 Code already has threads; setting them aside was not confirmed"],
     );
   return holds ?? "no threads";
@@ -641,4 +641,8 @@ export const switchOut = Effect.fn("moveToT3.switchOut")(function* (input: {
     yield* input.step("service-resumed");
   }
   yield* removeFile("removing its journal", paths.journal);
+  return NodeFS.existsSync(NodePath.join(journal.stageDir, RETURNED_FILE)) &&
+    NodeFS.existsSync(paths.staged)
+    ? paths.staged
+    : undefined;
 });

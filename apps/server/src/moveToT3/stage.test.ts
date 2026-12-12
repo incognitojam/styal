@@ -30,7 +30,7 @@ import * as ServerOwnership from "../serverOwnership.ts";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
 import { MoveToT3Failed, MoveToT3Refusal } from "./refusal.ts";
 import { checkStockHome } from "./gate.ts";
-import { stageMoveToT3 } from "./stage.ts";
+import { needsMoveStartup, stageMoveToT3 } from "./stage.ts";
 
 const at = "2026-01-01T00:00:00.000Z";
 const isRefusal = Schema.is(MoveToT3Refusal);
@@ -541,7 +541,15 @@ describe("stageMoveToT3", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.effect.each([
+  it.effect.each<{
+    name: string;
+    seed?: string;
+    settings?: (home: Home) => unknown;
+    step: string;
+    label: string;
+    notAdvised?: string;
+    needsStartup?: boolean;
+  }>([
     {
       name: "invalid default runtime mode",
       settings: () => ({ projectSettingsFolded: true, defaultRuntimeMode: "not-a-mode" }),
@@ -684,6 +692,7 @@ describe("stageMoveToT3", () => {
     },
     {
       name: "unfinished history import",
+      needsStartup: true,
       seed: `INSERT INTO projection_threads(thread_id,project_id,title,created_at,updated_at)
         VALUES ('v1','p1','Busy thread','${at}','${at}');`,
       step: "convert",
@@ -698,6 +707,7 @@ describe("stageMoveToT3", () => {
     },
     {
       name: "migration ledger missing an id",
+      needsStartup: true,
       seed: "DELETE FROM effect_sql_migrations WHERE migration_id=86;",
       step: "history",
       label: "Migration ledger effect_sql_migrations at ids 86",
@@ -712,18 +722,21 @@ describe("stageMoveToT3", () => {
     },
     {
       name: "later old-history pass not finished",
+      needsStartup: true,
       seed: "DELETE FROM orchestration_v2_projection_metadata WHERE projection_name='legacy-tool-items-rederived';",
       step: "history",
       label: "Unfinished history pass: legacy-tool-items-rederived",
     },
     {
       name: "old-history fence still pending",
+      needsStartup: true,
       seed: marker("legacy-plans-reasoning-fence-pending"),
       step: "history",
       label: "Unfinished history pass: legacy-plans-reasoning-fence-pending",
     },
     {
       name: "settings file not yet folded",
+      needsStartup: true,
       settings: () => ({}),
       step: "settings",
       label: "styal has not yet moved project defaults into its settings",
@@ -750,12 +763,13 @@ describe("stageMoveToT3", () => {
     },
   ])(
     "refuses a $name and writes a value-free report",
-    ({ seed, settings, step, label, notAdvised }) =>
+    ({ seed, settings, step, label, notAdvised, needsStartup }) =>
       Effect.gen(function* () {
         const root = yield* tempRoot;
         const home = yield* makeHome(root.path);
         home.seed(project("p1", "Fixture project") + (seed ?? ""));
         if (settings) home.writeSettings(settings(home));
+        expect(needsMoveStartup(home.userdata)).toBe(needsStartup ?? false);
         const before = treeDigest(home.styalHome);
 
         const error = yield* refusal(stage(home));
@@ -1002,6 +1016,15 @@ describe("stageMoveToT3", () => {
 
       NodeFS.rmSync(stageDir(home), { recursive: true });
       yield* stage(home, { allowSettleScripts: true });
+      NodeFS.rmSync(stageDir(home), { recursive: true });
+      home.writeSettings({
+        projectSettingsFolded: true,
+        defaultProjectScripts: [clean],
+        projectSettingsOverrides: {
+          p1: { defaultProjectScripts: [{ ...clean, runOnSettle: false }] },
+        },
+      });
+      yield* stage(home);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 

@@ -3,11 +3,13 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeReadline from "node:readline";
+import * as NodeUtil from "node:util";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Electron from "electron";
 
 import { ElectronWindow } from "../electron/ElectronWindow.ts";
+import { DesktopState } from "./DesktopState.ts";
 import { DesktopShutdown } from "./DesktopShutdown.ts";
 import type { DesktopEnvironment } from "./DesktopEnvironment.ts";
 
@@ -16,18 +18,18 @@ type Home = Pick<
   "baseDir" | "stateDir" | "homeDirectory" | "backendEntryPath"
 >;
 
-export function moveEnabled(
+export function moveMode(
   flag: string | undefined,
   home: Pick<Home, "baseDir" | "stateDir">,
   settings: { localEnvironmentEnabled: boolean; wslOnly: boolean; wslBackendEnabled: boolean },
 ) {
-  return (
-    flag === "1" &&
-    settings.localEnvironmentEnabled &&
-    !(settings.wslOnly && settings.wslBackendEnabled) &&
-    NodePath.isAbsolute(home.baseDir) &&
+  if (flag !== "1") return "off";
+  if (!settings.localEnvironmentEnabled || (settings.wslOnly && settings.wslBackendEnabled))
+    return "other";
+  return NodePath.isAbsolute(home.baseDir) &&
     home.stateDir === NodePath.join(home.baseDir, "userdata")
-  );
+    ? "local"
+    : "off";
 }
 
 export function moveLaunch(home: Pick<Home, "baseDir" | "stateDir">) {
@@ -44,8 +46,11 @@ export function moveLaunch(home: Pick<Home, "baseDir" | "stateDir">) {
     return { kind: "recover" } as const;
   }
   if (marked) return { kind: "recover" } as const;
-  if (!NodeFS.existsSync(NodePath.join(home.stateDir, "statev2.sqlite")))
+  if (!NodeFS.existsSync(NodePath.join(home.stateDir, "statev2.sqlite"))) {
+    if (NodeFS.existsSync(NodePath.join(home.stateDir, "state.sqlite")))
+      return { kind: "upgrade" } as const;
     return { kind: "start" } as const;
+  }
   return { kind: "offer" } as const;
 }
 
@@ -63,28 +68,46 @@ const steps = [
   "Finishing checks and switching to T3 Code",
 ];
 
-function runMover(home: Home, undo: boolean, consent: boolean, progress: (step: number) => void) {
-  return new Promise<string>((resolve) => {
+function moverArgs(home: Home) {
+  return [home.backendEntryPath, "move-to-t3", "--base-dir", home.baseDir];
+}
+const moverOptions = () => ({
+  env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+  windowsHide: true,
+});
+
+async function checkMove(home: Home) {
+  const { stdout } = await NodeUtil.promisify(NodeChildProcess.execFile)(
+    process.execPath,
+    [...moverArgs(home), "--desktop-check"],
+    moverOptions(),
+  );
+  const check: { upgrade: boolean; existing?: string } = JSON.parse(stdout);
+  return check;
+}
+
+async function runMover(
+  home: Home,
+  undo: boolean,
+  consent: boolean,
+  progress: (step: number) => void,
+) {
+  const undoLines: string[] = [];
+  const error = await new Promise<string>((resolve) => {
     const child = NodeChildProcess.spawn(
       process.execPath,
-      [
-        home.backendEntryPath,
-        "move-to-t3",
-        "--base-dir",
-        home.baseDir,
-        ...(undo ? ["--undo"] : consent ? ["--set-aside-t3-data"] : []),
-      ],
+      [...moverArgs(home), ...(undo ? ["--undo"] : consent ? ["--set-aside-t3-data"] : [])],
       {
-        env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-        windowsHide: true,
+        ...moverOptions(),
         stdio: ["ignore", "pipe", "pipe"],
       },
     );
-    let error = "";
+    let stderr = "";
     child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
-      error += chunk;
+      stderr += chunk;
     });
     NodeReadline.createInterface({ input: child.stdout }).on("line", (line) => {
+      if (undo) undoLines.push(line);
       if (line.startsWith("Downloading the T3 Code")) progress(-1);
       if (line.startsWith("Staging in ")) progress(0);
       if (line.startsWith("Snapshot taken")) progress(1);
@@ -97,14 +120,29 @@ function runMover(home: Home, undo: boolean, consent: boolean, progress: (step: 
       resolve(
         code === 0
           ? ""
-          : error.trim() || "The mover stopped unexpectedly. Restart styal to recover.",
+          : stderr.trim() && !/^\s+at /m.test(stderr)
+            ? stderr.trim()
+            : "The mover stopped unexpectedly. Keep both data folders and restart styal to check the move.",
       ),
     );
   });
+  return { error, undoLines };
 }
 
-export const offerMove = Effect.fn("desktop.offerMove")(function* (home: Home) {
-  const state = moveLaunch(home);
+export const offerMove = Effect.fn("desktop.offerMove")(function* (
+  home: Home,
+  mode: "local" | "other",
+) {
+  let state: MoveState = mode === "other" ? { kind: "other" } : moveLaunch(home);
+  let existing: string | undefined;
+  if (state.kind === "offer") {
+    const check = yield* Effect.promise(() => checkMove(home).catch(() => null));
+    if (!check) state = { kind: "unavailable" };
+    else {
+      if (check.upgrade) state = { kind: "upgrade" };
+      existing = check.existing;
+    }
+  }
   if (state.kind === "start") return true;
   const windows = yield* ElectronWindow;
   const win = yield* windows.create(
@@ -121,15 +159,18 @@ export const offerMove = Effect.fn("desktop.offerMove")(function* (home: Home) {
     { auxiliary: true },
   );
   const shutdown = yield* DesktopShutdown;
-  return yield* presentMove(home, win, state).pipe(
+  return yield* presentMove(home, win, state, existing).pipe(
     Effect.raceFirst(shutdown.awaitRequest.pipe(Effect.as(false))),
   );
 });
 
+type MoveState = ReturnType<typeof moveLaunch> | { kind: "other" | "unavailable" };
+
 const presentMove = Effect.fn("desktop.presentMove")(function* (
   home: Home,
   win: Electron.BrowserWindow,
-  state: ReturnType<typeof moveLaunch>,
+  state: MoveState,
+  existing: string | undefined,
 ) {
   const display = (path: string) =>
     path.startsWith(NodePath.join(home.homeDirectory, "/"))
@@ -137,7 +178,15 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
       : path;
   const quit = () => Electron.app.quit();
   win.once("closed", quit);
-  win.setMenu(null);
+  const desktop = yield* DesktopState;
+  Electron.Menu.setApplicationMenu(
+    (yield* HostProcess.Platform) === "darwin"
+      ? Electron.Menu.buildFromTemplate([
+          { role: "appMenu" },
+          { label: "Edit", submenu: [{ role: "copy" }, { role: "selectAll" }] },
+        ])
+      : null,
+  );
   const html = `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
   <style>
   :root{color-scheme:light dark;font:15px/1.5 system-ui}
@@ -199,13 +248,46 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
   };
   const customHome = (yield* HostProcess.Environment).T3CODE_HOME?.trim();
   const dest = NodePath.join(home.homeDirectory, ".t3");
+  if (state.kind === "other") {
+    yield* show(
+      "Move on the computer that holds your data",
+      "This app uses a remote or WSL environment. Quit styal before moving. In each remote computer or WSL distribution, use its updated styal app or the move-to-t3 subcommand in a separate terminal. Set --base-dir and --t3-home to that environment’s styal and T3 Code homes. Pair it again in T3 Code.",
+      ["Open styal"],
+    );
+    return start();
+  }
+  if (state.kind === "upgrade") {
+    const alt =
+      (yield* HostProcess.Platform) === "darwin" ? "" : " Press Alt if the menu is hidden.";
+    yield* show(
+      "Open styal to finish updating",
+      "Before moving to T3 Code, let styal update your projects and import older threads. Leave it open until your old threads open normally.\n\nThen choose Help → " +
+        moveMenuLabel +
+        " or reopen styal." +
+        alt,
+      ["Open styal"],
+    );
+    return start();
+  }
+  if (state.kind === "unavailable") {
+    yield* show(
+      "Couldn’t check your data",
+      "Open styal to check your projects and settings. If the problem persists, keep both data folders and ask for help before moving.",
+      ["Open styal"],
+    );
+    return start();
+  }
   for (;;) {
     let undo = false;
     let consent = false;
     if (state.kind === "moved") {
+      const launch =
+        state.destination === dest
+          ? "Open T3 Code."
+          : `Open T3 Code with T3CODE_HOME set to ${display(state.destination)}.`;
       const answer = yield* show(
         "Your data is now in T3 Code",
-        `Open T3 Code with ${display(state.destination)}. Pair devices, reconnect other computers and review paused tasks and automation.\n\nstyal keeps its original copy for Undo.`,
+        `${launch} Pair devices, reconnect other computers and review paused tasks and automation.\n\nstyal keeps its original copy for Undo.`,
         ["Undo the move", "Quit", "Get T3 Code"],
       );
       if (answer === "Quit") return false;
@@ -241,7 +323,7 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
     } else {
       const answer = yield* show(
         "Move to T3 Code",
-        `styal is ending. Move your local projects and threads from ${display(home.baseDir)} to ${display(customHome || dest)}. Remote and WSL homes stay separate.\n\nSave drafts and finish active work first. Quit T3 Code. The move stops styal’s background service and keeps your original data for Undo.`,
+        `styal is ending. Move your local projects and threads from ${display(home.baseDir)} to ${display(customHome || dest)}. Save drafts, finish work and quit T3 Code. styal’s background service will stop.\n\nMove remote and WSL homes first, on those machines. This move leaves them untouched, but you’ll lose access through this app until you undo the move.`,
         ["What changes", "Later", "Move now"],
       );
       if (answer === "Later") return start();
@@ -250,35 +332,36 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
         continue;
       }
       if (customHome) {
-        yield* show(
+        const choice = yield* show(
           "Check your T3 Code home",
-          `T3CODE_HOME is set. Quit both apps and run styal move-to-t3 in a separate terminal with these options.\n\n--base-dir for the styal home (${display(home.baseDir)})\n--t3-home for the T3 Code home (${display(customHome)})`,
-          ["Open styal"],
+          `T3CODE_HOME is set. Quit both apps. Use the styal CLI’s move-to-t3 subcommand in a separate terminal. Pass each path as one argument.\n\n--base-dir for the styal home\n${display(home.baseDir)}\n\n--t3-home for the T3 Code home\n${display(customHome)}`,
+          ["Open styal", "Quit"],
         );
-        return start();
+        return choice === "Quit" ? false : start();
       }
-      if (NodeFS.existsSync(NodePath.join(dest, "userdata"))) {
+      if (existing) {
         if (
           (yield* show(
             "Set existing T3 Code data aside?",
-            `The folder ${display(NodePath.join(dest, "userdata"))} will be kept separately. Undo restores it. To combine histories, choose Cancel and use Settings → Import data in styal first.`,
-            ["Cancel", "Set aside and move"],
+            `T3 Code has ${existing} in ${display(NodePath.join(dest, "userdata"))}. After the move it will show styal’s threads and settings instead.\n\nWe’ll keep the entire previous folder separately. Undo restores it. Cancel opens styal without moving anything.`,
+            ["Cancel and open styal", "Set aside and move"],
           )) !== "Set aside and move"
         )
-          continue;
+          return start();
         consent = true;
       }
     }
     const preventClose = (event: Electron.Event) => event.preventDefault();
-    yield* show(
-      undo ? "Restoring your previous data" : "Preparing the move",
-      "Keep styal open. This can take several minutes.",
-      [],
-    );
+    desktop.startup = "moving";
     win.on("close", preventClose);
-    // Shutdown can dismiss a prompt, but it must wait for the CLI to release both homes.
-    const error = yield* Effect.promise(() =>
-      runMover(home, undo, consent, (index) => {
+    let quitAfterMove = false;
+    const { error, undoLines } = yield* Effect.promise(async () => {
+      await render(
+        undo ? "Restoring your previous data" : "Preparing the move",
+        "Keep styal open. This can take several minutes.",
+        [],
+      );
+      return runMover(home, undo, consent, (index) => {
         if (index === -1) {
           void render(
             "Downloading the T3 Code engine",
@@ -293,33 +376,30 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
           [],
           index + 1,
         );
-      }),
-    ).pipe(
+      });
+    }).pipe(
       Effect.uninterruptible,
       Effect.ensuring(
         Effect.sync(() => {
+          quitAfterMove = desktop.startup === "quitAfterMove";
+          desktop.startup = "starting";
           win.off("close", preventClose);
         }),
       ),
     );
+    if (quitAfterMove) return false;
     state = moveLaunch(home);
     if (error) {
       const canStart = state.kind === "offer" || state.kind === "start";
-      yield* show(
-        undo ? "Couldn’t undo the move" : "Couldn’t move yet",
-        error +
-          (canStart
-            ? "\n\nLet styal finish startup and any history import. Retry from Help → " +
-              moveMenuLabel
-            : ""),
-        [canStart ? "Open styal" : "Back"],
-      );
+      yield* show(undo ? "Couldn’t undo the move" : "Couldn’t move yet", error, [
+        canStart ? "Open styal" : "Back",
+      ]);
       if (canStart) return start();
-    } else if (state.kind !== "moved") {
+    } else if (state.kind === "offer" || state.kind === "start") {
       yield* show(
         "styal is ready again",
         undo
-          ? "Your previous data is restored."
+          ? undoLines.map(display).join("\n")
           : "The interrupted move was rolled back. Retry from Help.",
         ["Open styal"],
       );

@@ -17,7 +17,7 @@ import * as DesktopAppActivation from "./DesktopAppActivation.ts";
 import * as DesktopAppIdentity from "./DesktopAppIdentity.ts";
 import * as DesktopAppLinks from "./DesktopAppLinks.ts";
 import * as DesktopCliCommand from "./DesktopCliCommand.ts";
-import { moveEnabled, offerMove } from "./DesktopMoveToT3.ts";
+import { moveMode, offerMove } from "./DesktopMoveToT3.ts";
 import * as DesktopApplicationMenu from "../window/DesktopApplicationMenu.ts";
 import * as DesktopWindow from "../window/DesktopWindow.ts";
 import * as PreviewPasskeys from "../preview/Passkeys.ts";
@@ -209,6 +209,7 @@ const bootstrap = Effect.gen(function* () {
       : { assetDirectory: environment.clientAssetsDir }),
   });
   yield* installDesktopIpcHandlers();
+  state.startup = "ready";
   yield* logBootstrapInfo("bootstrap ipc handlers registered");
 
   yield* snapShot.initialize;
@@ -389,23 +390,24 @@ const startup = Effect.gen(function* () {
   yield* appIdentity.configure;
   yield* previewPasskeys.configure;
   let restartForMove: (() => void) | undefined;
-  if (
-    moveEnabled(
-      (yield* HostProcess.Environment).STYAL_MOVE_TO_T3,
-      environment,
-      yield* desktopSettings.get,
-    )
-  ) {
-    const start = yield* offerMove(environment).pipe(
+  const mode = moveMode(
+    (yield* HostProcess.Environment).STYAL_MOVE_TO_T3,
+    environment,
+    yield* desktopSettings.get,
+  );
+  if (mode !== "off") {
+    const start = yield* offerMove(environment, mode).pipe(
       Effect.catchCause((cause) => fatalStartupCause("move", cause)),
     );
     if (!start) return yield* electronApp.quit;
-    const run = Effect.runForkWith(
-      yield* Effect.context<DesktopLifecycle.DesktopLifecycleRuntimeServices>(),
-    );
-    restartForMove = () => {
-      run(lifecycle.relaunch("move-to-t3", { continueThreads: false }));
-    };
+    if (mode === "local") {
+      const run = Effect.runForkWith(
+        yield* Effect.context<DesktopLifecycle.DesktopLifecycleRuntimeServices>(),
+      );
+      restartForMove = () => {
+        run(lifecycle.relaunch("move-to-t3", { continueThreads: false }));
+      };
+    }
   }
   yield* applicationMenu.configure(restartForMove);
   yield* updates.configure;

@@ -12,9 +12,12 @@ export type PrimaryBackendStartup =
   | { readonly _tag: "Ready" }
   | ({ readonly _tag: "Failing" } & BackendStartupFailure);
 
+type StartupPhase = "starting" | "moving" | "quitAfterMove" | "ready";
+
 export class DesktopState extends Context.Service<
   DesktopState,
   {
+    startup: StartupPhase;
     readonly backendReady: Ref.Ref<boolean>;
     readonly quitting: Ref.Ref<boolean>;
     // Set by DesktopUpdates.configure, which runs before the first backend start.
@@ -24,6 +27,7 @@ export class DesktopState extends Context.Service<
 >()("@t3tools/desktop/app/DesktopState") {}
 
 const make = Effect.all({
+  startup: Effect.succeed<StartupPhase>("starting"),
   backendReady: Ref.make(false),
   quitting: Ref.make(false),
   canInstallUpdates: Ref.make(false),

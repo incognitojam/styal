@@ -343,6 +343,13 @@ export const make = DesktopLifecycle.of({
     const context = yield* Effect.context<DesktopLifecycleRegistrationServices>();
     const runEffect = Effect.runPromiseWith(context);
     const quit: QuitState = { phase: "running", waitingSinceNanos: 0n };
+    const state = yield* DesktopState.DesktopState;
+    // Start the shutdown clock only after the mover has released both homes.
+    const deferQuitForMove = () => {
+      if (state.startup !== "moving" && state.startup !== "quitAfterMove") return false;
+      state.startup = "quitAfterMove";
+      return true;
+    };
     let quitCheckPending = false;
     yield* electronTheme.onUpdated(() => {
       void runEffect(
@@ -374,11 +381,10 @@ export const make = DesktopLifecycle.of({
         return;
       }
       event.preventDefault();
-      if (quitCheckPending) return;
+      if (deferQuitForMove() || quitCheckPending) return;
       quitCheckPending = true;
       void runEffect(
         Effect.gen(function* () {
-          const state = yield* DesktopState.DesktopState;
           if (yield* Ref.get(state.quitting)) {
             quitCheckPending = false;
             return;
@@ -397,8 +403,7 @@ export const make = DesktopLifecycle.of({
     yield* electronApp.on("activate", () => {
       void runEffect(
         Effect.gen(function* () {
-          const state = yield* DesktopState.DesktopState;
-          if (yield* Ref.get(state.quitting)) return;
+          if (state.startup !== "ready" || (yield* Ref.get(state.quitting))) return;
           yield* desktopWindow.activate;
         }).pipe(Effect.withSpan("desktop.lifecycle.activate")),
       );
@@ -407,7 +412,6 @@ export const make = DesktopLifecycle.of({
       void runEffect(
         Effect.gen(function* () {
           const app = yield* ElectronApp.ElectronApp;
-          const state = yield* DesktopState.DesktopState;
           if (environment.platform !== "darwin" && !(yield* Ref.get(state.quitting))) {
             yield* app.quit;
           }
@@ -445,10 +449,10 @@ export const make = DesktopLifecycle.of({
 
     if (environment.platform !== "win32") {
       yield* addScopedListener(process, "SIGINT", () => {
-        quitFromSignal("SIGINT", runEffect, quit);
+        if (!deferQuitForMove()) quitFromSignal("SIGINT", runEffect, quit);
       });
       yield* addScopedListener(process, "SIGTERM", () => {
-        quitFromSignal("SIGTERM", runEffect, quit);
+        if (!deferQuitForMove()) quitFromSignal("SIGTERM", runEffect, quit);
       });
     }
   }).pipe(Effect.withSpan("desktop.lifecycle.register")),
