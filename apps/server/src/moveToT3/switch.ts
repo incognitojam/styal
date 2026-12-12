@@ -656,9 +656,10 @@ export const findOpeners = (
         if (errnoOf(cause) === "ENOENT") continue;
         throw new Error(`could not read process ${pid} (${errnoOf(cause)})`, { cause });
       }
-      // Another user's process cannot be inspected and is not this user's T3 Code.
-      const uids = /^Uid:\s+(.*)$/m.exec(status)?.[1]?.split(/\s+/).map(Number) ?? [];
-      if (uid !== undefined && !uids.includes(uid)) continue;
+      // Only a process running wholly as this user can be its T3 Code; another user's, or one
+      // acting as another, such as sudo, cannot be inspected and is not.
+      const uids = /^Uid:\s+(.*)$/m.exec(status)?.[1]?.trim().split(/\s+/).map(Number) ?? [];
+      if (uid !== undefined && !(uids.length > 0 && uids.every((each) => each === uid))) continue;
       const name = /^Name:\s*(.*)$/m.exec(status)?.[1]?.trim() ?? "";
       /** Only a process that has exited, or a known system process, may go unread. */
       const unread = (cause: unknown, what: string) => {
