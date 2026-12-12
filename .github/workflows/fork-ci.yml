@@ -762,6 +762,11 @@ jobs:
           STYAL_MOVE_TO_T3_EVIDENCE: ${{ runner.temp }}/move-first-boot-evidence
         run: vp test run src/moveToT3/parentGuard.test.ts src/moveToT3/networkPaths.test.ts src/moveToT3/firstBoot.test.ts src/moveToT3/firstBoot.live.test.ts --reporter=verbose
 
+      # The packaged executable takes the same path; release archives check that build.
+      - name: Run the move launcher through the server entry point
+        shell: bash
+        run: node scripts/verify-move-engine-launcher.mjs "$(node -p process.execPath)" apps/server/src/bin.ts
+
       - name: Keep stock's first-boot logs
         if: always()
         uses: actions/upload-artifact@v7

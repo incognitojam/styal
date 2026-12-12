@@ -12,15 +12,22 @@ import * as NetService from "@t3tools/shared/Net";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import { HttpClient, HttpClientRequest } from "effect/http";
 
 import { STOCK_ENGINE_VERSION, type StockEngineAsset, unpackStockEngine } from "./engine.ts";
 import { checkStockHome, firstOutstandingRecovery } from "./gate.ts";
 import { findNetworkPaths } from "./networkPaths.ts";
-import { type ParentGuard, startParentGuard } from "./parentGuard.ts";
+import {
+  type EngineExit,
+  type GuardedEngine,
+  type ParentGuard,
+  startParentGuard,
+} from "./parentGuard.ts";
 import { MoveToT3Failed, MoveToT3Refusal } from "./refusal.ts";
 
 /** Stock v0.1.14's last migration; first boot must reach exactly this ledger. */
@@ -193,7 +200,7 @@ export function historyDifferences(staged: string, snapshot: string) {
 }
 
 /**
- * Settles the booted home after stock stopped, gracefully or not: folds any WAL a forced stop
+ * Settles the booted home after stock stopped, by itself or ended by the move: folds any WAL it
  * left, removes any pairing first boot created, and checks it as strictly as before boot.
  */
 function verifyStoppedHome(input: {
@@ -263,9 +270,9 @@ printf '__T3CODE_ENV_PATH_START__\\n%s\\n__T3CODE_ENV_PATH_END__\\n' "$PATH"
  * An environment that holds nothing of the person's: a PATH whose one folder is empty, so stock
  * finds no git, gh, PowerShell or provider CLI; a home and app-data folders inside the staging
  * folder and a private temporary folder; analytics, tracing and the resource monitor off; and
- * stock's own service-launcher context, which skips pairing and allows a graceful stop.
+ * stock's own service-launcher context, which skips pairing and lets it be asked to stop.
  */
-function engineEnvironment(input: {
+export function engineEnvironment(input: {
   readonly platform: NodeJS.Platform;
   readonly stageDir: string;
   readonly tmpDir: string;
@@ -409,6 +416,8 @@ export const writeFileAtomically = Effect.fn("moveToT3.writeFileAtomically")(fun
 export const withBootSettings = Effect.fn("moveToT3.withBootSettings")(function* <A, E, R>(
   settingsPath: string,
   use: (staged: string) => Effect.Effect<A, E, R>,
+  /** False while stock may still be running: its settings then stay the boot-only ones. */
+  mayRestore: () => boolean = () => true,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const staged = yield* fs.readFileString(settingsPath);
@@ -419,7 +428,19 @@ export const withBootSettings = Effect.fn("moveToT3.withBootSettings")(function*
         JSON.stringify(bootSettings(JSON.parse(staged)).settings, null, 2) + "\n",
       ),
       () => use(staged),
-      () => writeFileAtomically(settingsPath, staged),
+      (): Effect.Effect<
+        void,
+        PlatformError.PlatformError | MoveToT3Refusal,
+        FileSystem.FileSystem
+      > =>
+        mayRestore()
+          ? writeFileAtomically(settingsPath, staged)
+          : Effect.fail(
+              refuse(
+                "T3 Code could not be confirmed stopped, so the staging copy keeps its boot-only settings. End any T3 Code process still using the staging folder before retrying.",
+                ["First boot: engine not confirmed stopped"],
+              ),
+            ),
     ),
   );
   const result = yield* restored;
@@ -440,83 +461,165 @@ const digestFiles = (dir: string) =>
     ]),
   );
 
-const hasExited = (child: NodeChildProcess.ChildProcess) =>
-  child.exitCode !== null || child.signalCode !== null;
-const exitOf = (child: NodeChildProcess.ChildProcess) =>
-  Effect.callback<void>((resume) => {
-    const done = () => resume(Effect.void);
-    if (hasExited(child)) return done();
-    child.once("exit", done);
-    return Effect.sync(() => child.off("exit", done));
-  });
+/**
+ * How first boot ended: stock exited as it does when asked to stop, as stock's own service
+ * launcher asks, or the move ended it. Either way nothing is left in what the guard holds:
+ * stock's job on Windows, its process group elsewhere.
+ */
+type StopOutcome = "exited" | "ended";
+// Stock v0.1.14 stops by interrupting its server, and Effect exits 130 when only an interrupt
+// ended the program: anything else, 0 included, is not that stop.
+const STOCK_STOP_EXIT_CODE = 130;
 
 /**
- * Ends the engine's process tree, found only from the id captured at spawn: its process group on
- * macOS and Linux, `taskkill /T` from that id on Windows.
+ * Asks the engine to stop, if there is one to ask, and waits `stopWithin` for its own exit. Then
+ * the guard ends whatever is left, the engine included unless it exited, and the stop fails
+ * unless the guard confirms nothing remains.
  */
-const killTree = (
-  child: NodeChildProcess.ChildProcess,
-  platform: NodeJS.Platform,
-  systemRoot: string | undefined,
-) =>
-  platform === "win32"
-    ? Effect.callback<void, MoveToT3Failed>((resume) => {
-        NodeChildProcess.execFile(
-          NodePath.win32.join(systemRoot ?? "C:\\Windows", "System32", "taskkill.exe"),
-          ["/pid", String(child.pid), "/T", "/F"],
-          { windowsHide: true },
-          // 128: no such process, which the exit wait below then confirms.
-          (error) =>
-            resume(
-              error === null || error.code === 128
-                ? Effect.void
-                : Effect.fail(new MoveToT3Failed({ cause: error })),
-            ),
-        );
-      })
-    : attempt(() => {
-        try {
-          process.kill(-child.pid!, "SIGKILL");
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-        }
-      });
-
-type StopOutcome = "graceful" | "forced";
-
-/**
- * Asks the engine to stop as stock's own service launcher does, the one graceful stop Windows
- * has, and forces its tree down after `within`. Fails unless the exit is confirmed.
- */
-const stopEngine = Effect.fn("moveToT3.stopEngine")(function* (
-  child: NodeChildProcess.ChildProcess,
-  input: {
-    readonly timing: FirstBootTiming;
-    readonly forced: boolean;
-    readonly platform: NodeJS.Platform;
-    readonly systemRoot: string | undefined;
-  },
+export const stopEngine = Effect.fn("moveToT3.stopEngine")(function* (
+  engine: GuardedEngine | undefined,
+  guard: ParentGuard,
+  input: { readonly timing: FirstBootTiming; readonly forced: boolean },
 ) {
-  if (!input.forced && child.connected) {
-    // A closed channel means the engine is already exiting.
-    yield* Effect.sync(() => child.send({ type: "stop" })).pipe(
-      Effect.catchDefect(() => Effect.void),
+  let exitedWhenAsked = false;
+  if (engine !== undefined && !input.forced) {
+    engine.send({ type: "stop" });
+    const exited = yield* Effect.promise(() => engine.exited).pipe(
+      Effect.timeoutOption(input.timing.stopWithin),
     );
-    if (Option.isSome(yield* exitOf(child).pipe(Effect.timeoutOption(input.timing.stopWithin))))
-      return "graceful" satisfies StopOutcome;
+    exitedWhenAsked = Option.getOrUndefined(exited)?.code === STOCK_STOP_EXIT_CODE;
   }
-  // One deadline for the kill and the exit it should cause, so a hung `taskkill` counts too.
-  const confirmed = yield* killTree(child, input.platform, input.systemRoot).pipe(
-    Effect.andThen(exitOf(child)),
-    Effect.timeoutOption(input.timing.exitWithin),
+  const confirmed = yield* Effect.promise(() =>
+    guard.terminate(Duration.toMillis(input.timing.exitWithin)),
   );
-  if (Option.isNone(confirmed))
+  if (!confirmed)
     return yield* refuse(
-      `T3 Code (process ${child.pid}) did not stop. It runs only on the staging copy; end that process before retrying.`,
+      // No process id: once the engine may have exited, its id can belong to another process.
+      "T3 Code could not be confirmed stopped. It was started on the staging copy; before retrying, end any T3 Code process still using the staging folder.",
       ["First boot: engine did not stop"],
     );
-  return "forced" satisfies StopOutcome;
+  return (exitedWhenAsked ? "exited" : "ended") satisfies StopOutcome;
 });
+
+type StopEngine = (...args: Parameters<typeof stopEngine>) => ReturnType<typeof stopEngine>;
+
+/**
+ * Starts the guard, then the engine under it, and waits until the guard watches the engine. The
+ * guard runs before the engine exists, so no moment leaves the engine unguarded. From the moment
+ * the engine is asked for, `state.confirmed` is false until one shared stop succeeds: the stop
+ * returned here, which closing the scope runs too if nothing has.
+ */
+export const startGuardedEngine = Effect.fn("moveToT3.startGuardedEngine")(function* (input: {
+  readonly platform: NodeJS.Platform;
+  readonly systemRoot: string | undefined;
+  readonly executable: string;
+  readonly args: ReadonlyArray<string>;
+  readonly cwd: string;
+  readonly env: Record<string, string>;
+  readonly logPath: string;
+  readonly stopInput: Parameters<typeof stopEngine>[2];
+  /** Stops the engine; tests replace it to see a stop that cannot be confirmed. */
+  readonly stop?: StopEngine;
+  readonly state: { confirmed: boolean };
+  /** Lets tests start the guard, and see it. */
+  readonly startGuard?: () => Promise<ParentGuard>;
+}) {
+  let spawned = false;
+  let engine: GuardedEngine | undefined;
+  let stopping:
+    | Fiber.Fiber<Effect.Success<ReturnType<StopEngine>>, Effect.Error<ReturnType<StopEngine>>>
+    | undefined;
+  const guard = yield* Effect.acquireRelease(
+    Effect.tryPromise({
+      try: () =>
+        input.startGuard?.() ??
+        startParentGuard({ platform: input.platform, systemRoot: input.systemRoot }),
+      catch: (cause) =>
+        refuse(
+          `The move could not start its guard process (${cause instanceof Error ? cause.message : String(cause)}), so T3 Code was not started.`,
+          ["First boot: guard did not start"],
+        ),
+    }),
+    // A failure or interrupt, even while the engine is starting, still stops it.
+    (guard) => (spawned ? Effect.asVoid(Effect.exit(stop)) : Effect.sync(() => guard.abandon())),
+  );
+  // Started once, in a fiber of its own that no caller's interruption ends; every caller, the
+  // scope's release included, waits for that one stop.
+  const stop: ReturnType<StopEngine> = Effect.suspend(() =>
+    stopping === undefined
+      ? Effect.uninterruptible(
+          Effect.tap(
+            Effect.forkDetach(
+              (input.stop ?? stopEngine)(engine, guard, input.stopInput).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    input.state.confirmed = true;
+                    guard.disarm();
+                  }),
+                ),
+              ),
+            ),
+            (fiber) =>
+              Effect.sync(() => {
+                stopping = fiber;
+              }),
+          ),
+        )
+      : Effect.succeed(stopping),
+  ).pipe(Effect.flatMap(Fiber.join));
+  engine = yield* Effect.tryPromise({
+    try: async () => {
+      const output = NodeFS.openSync(input.logPath, "wx", 0o600);
+      try {
+        spawned = true;
+        input.state.confirmed = false;
+        return await guard.spawnEngine(input.executable, input.args, {
+          cwd: input.cwd,
+          env: input.env,
+          stdio: ["ignore", output, output, "ipc"],
+          windowsHide: true,
+        });
+      } finally {
+        NodeFS.closeSync(output);
+      }
+    },
+    catch: (cause) => new MoveToT3Failed({ cause }),
+  });
+  return { engine, guard, stop };
+});
+
+/**
+ * Waits for stock to be ready while watching the guard and the engine. Whichever settles first
+ * decides, failures included: the guard ending or the engine exiting first fails the boot.
+ */
+export const superviseUntilReady = <A, E>(input: {
+  readonly ready: Effect.Effect<A, E>;
+  readonly guardLost: Effect.Effect<void>;
+  readonly engineExited: Effect.Effect<void>;
+  readonly exitCode: () => unknown;
+}) =>
+  Effect.raceAllFirst([
+    input.ready,
+    input.guardLost.pipe(
+      Effect.andThen(
+        Effect.fail(
+          refuse("The move's guard process ended while T3 Code ran, so it was stopped.", [
+            "First boot: guard ended early",
+          ]),
+        ),
+      ),
+    ),
+    input.engineExited.pipe(
+      Effect.andThen(
+        Effect.failSync(() =>
+          refuse(
+            `T3 Code v0.1.14 exited during first boot (code ${String(input.exitCode())}). The staging folder is kept for diagnosis.`,
+            ["First boot: engine exited before it was stopped"],
+          ),
+        ),
+      ),
+    ),
+  ]);
 
 /**
  * Where stock v0.1.14 reads an administrator's policy. It is read on every start, cannot be
@@ -573,6 +676,34 @@ function storedFolders(db: NodeSqlite.DatabaseSync) {
     );
 }
 
+/**
+ * What the person is told before the boot about projects on network drives, which only the
+ * terminal shows. Detection is best effort, and a failed probe is said too.
+ */
+export function networkWarning(network: {
+  readonly titles: ReadonlyArray<string>;
+  readonly complete: boolean;
+}) {
+  const reads =
+    "While T3 Code checks your data it reads project folders, which for one on a network drive contacts that server as you. It changes nothing in them and runs no programs there.";
+  if (!network.complete && network.titles.length === 0)
+    return `The move could not tell which of your projects are on network drives. ${reads}`;
+  if (network.titles.length === 0) return undefined;
+  // One line per title, with anything that could break the line shown escaped.
+  const shown = network.titles.map(
+    (title) =>
+      `  ${title.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/gu, (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`)}`,
+  );
+  return [
+    `${network.titles.length} ${network.titles.length === 1 ? "project is" : "projects are"} on a network drive, as far as the system says:`,
+    ...shown,
+    ...(network.complete
+      ? []
+      : ["The move could not tell whether your other projects are on network drives."]),
+    reads,
+  ].join("\n");
+}
+
 export const STAGE_COMPLETE_FILE = "stage-complete.json";
 
 /**
@@ -593,6 +724,10 @@ export const firstBootStock = Effect.fn("moveToT3.firstBootStock")(
     readonly forcedStop?: boolean;
     /** Which stored folders live on another machine; tests stand in for a real share. */
     readonly findNetworkPaths?: typeof findNetworkPaths;
+    /** Stops the engine; tests replace it to see a stop that cannot be confirmed. */
+    readonly stop?: StopEngine;
+    /** Where the private temporary folder goes; tests give one of their own. */
+    readonly temporaryParent?: string;
     readonly log: (line: string) => void;
   }) {
     const fs = yield* FileSystem.FileSystem;
@@ -619,15 +754,22 @@ export const firstBootStock = Effect.fn("moveToT3.firstBootStock")(
     // otherwise it falls back to the shared /tmp.
     const fits = (dir: string) =>
       Buffer.byteLength(dir) + "/styal-move-XXXXXX/effect-proxy-XXXXXX/socket".length <= 103;
-    const tmpParent = platform === "win32" || fits(NodeOS.tmpdir()) ? NodeOS.tmpdir() : "/tmp";
+    const tmpParent =
+      input.temporaryParent ??
+      (platform === "win32" || fits(NodeOS.tmpdir()) ? NodeOS.tmpdir() : "/tmp");
     if (!fits(tmpParent) && platform !== "win32")
       return yield* refuse("No temporary folder with a short enough path is available.", [
         "First boot: temporary folder path too long",
       ]);
-    const tmpDir = yield* fs.makeTempDirectoryScoped({
-      directory: tmpParent,
-      prefix: "styal-move-",
-    });
+    // Removed only once the engine is confirmed stopped; it may still be using it otherwise.
+    const engineState = { confirmed: true };
+    const tmpDir = yield* Effect.acquireRelease(
+      fs.makeTempDirectory({ directory: tmpParent, prefix: "styal-move-" }),
+      (dir) =>
+        engineState.confirmed
+          ? Effect.ignore(fs.remove(dir, { recursive: true }))
+          : Effect.sync(() => log(`Kept its temporary folder, which it may still use: ${dir}`)),
+    );
     const env = engineEnvironment({ platform, stageDir, tmpDir, systemRoot });
     for (const dir of [env.HOME, env.PATH, env.T3CODE_RESOURCE_MONITOR_PATH])
       yield* fs.makeDirectory(dir!, { recursive: true, mode: 0o700 });
@@ -643,30 +785,23 @@ export const firstBootStock = Effect.fn("moveToT3.firstBootStock")(
     );
     const secretsBefore = yield* attempt(() => digestFiles(secretsDir));
     // Moving such projects is the person's choice; they are told, and the move continues.
-    const onNetwork = yield* attempt(() => {
+    const network = yield* attempt(() => {
       const folders = openReadOnly(dbPath, storedFolders);
-      const remote = new Set(
-        (input.findNetworkPaths ?? findNetworkPaths)(
-          folders.map((folder) => folder.path),
-          platform,
-        ),
+      const found = (input.findNetworkPaths ?? findNetworkPaths)(
+        folders.map((folder) => folder.path),
+        platform,
       );
-      return [
-        ...new Map(
-          folders
-            .filter((folder) => remote.has(folder.path))
-            .map((folder) => [folder.project, folder.title]),
-        ).values(),
-      ];
+      const remote = new Set(found.paths);
+      const titles = new Map(
+        folders
+          .filter((folder) => remote.has(folder.path))
+          .map((folder) => [folder.project, folder.title]),
+      );
+      return { titles: [...titles.values()], complete: found.complete };
     });
-    if (onNetwork.length > 0)
-      log(
-        [
-          `${onNetwork.length} ${onNetwork.length === 1 ? "project is" : "projects are"} on a network drive:`,
-          ...onNetwork.map((title) => `  ${title}`),
-          "While T3 Code checks your data it will read their folders, which contacts that network server as you. It changes nothing in them and runs no programs there.",
-        ].join("\n"),
-      );
+    const warning = networkWarning(network);
+    if (warning !== undefined) log(warning);
+    const onNetwork = network.titles;
     const port = yield* net.reserveLoopbackPort("127.0.0.1");
     const origin = `http://127.0.0.1:${port}`;
     const probe: StockProbe = {
@@ -709,114 +844,86 @@ export const firstBootStock = Effect.fn("moveToT3.firstBootStock")(
       ),
       outstanding: attempt(() => openReadOnly(dbPath, firstOutstandingRecovery)),
     };
-    const stopInput = { timing, forced: input.forcedStop === true, platform, systemRoot };
+    const stopInput = { timing, forced: input.forcedStop === true };
 
-    const boot = yield* withBootSettings(settingsPath, () =>
-      Effect.scoped(
-        Effect.gen(function* () {
-          const started = yield* Clock.currentTimeMillis;
-          // The guard must run before the engine exists, so no moment leaves it unguarded.
-          const guard = yield* Effect.tryPromise({
-            try: () => startParentGuard({ platform, systemRoot }),
-            catch: (cause) =>
-              refuse(
-                `The move could not start its guard process (${cause instanceof Error ? cause.message : String(cause)}), so T3 Code was not started.`,
-                ["First boot: guard did not start"],
-              ),
-          });
-          const engine = yield* Effect.acquireRelease(
-            Effect.callback<NodeChildProcess.ChildProcess, MoveToT3Failed>((resume) => {
-              const output = NodeFS.openSync(logPath, "wx", 0o600);
-              const child = NodeChildProcess.spawn(
-                executable,
-                ["serve", "--base-dir", stageDir, "--host", "127.0.0.1", "--port", String(port)],
-                {
-                  cwd: env.HOME,
-                  env,
-                  stdio: ["ignore", output, output, "ipc"],
-                  // Its own process group, so the whole tree can be ended from the captured id.
-                  detached: platform !== "win32",
-                  windowsHide: true,
-                },
+    const boot = yield* withBootSettings(
+      settingsPath,
+      () =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const started = yield* Clock.currentTimeMillis;
+            const { engine, guard, stop } = yield* startGuardedEngine({
+              platform,
+              systemRoot,
+              executable,
+              args: [
+                "serve",
+                "--base-dir",
+                stageDir,
+                "--host",
+                "127.0.0.1",
+                "--port",
+                String(port),
+              ],
+              cwd: env.HOME!,
+              env,
+              logPath,
+              stopInput,
+              state: engineState,
+              ...(input.stop ? { stop: input.stop } : {}),
+            });
+            const { pid } = engine;
+            // The engine's own exit, as the guard saw it; its child may be a supervisor.
+            const exit: { done: boolean; seen?: EngineExit | undefined } = { done: false };
+            void engine.exited.then((seen) => {
+              exit.done = true;
+              exit.seen = seen;
+            });
+            log(`Started T3 Code v${STOCK_ENGINE_VERSION} as process ${pid} on ${origin}.`);
+            const settled = yield* superviseUntilReady({
+              ready: waitForStock(probe, timing, log),
+              guardLost: Effect.promise(() => guard.lost),
+              engineExited: Effect.promise(() => engine.exited),
+              exitCode: () => exit.seen?.code ?? exit.seen?.signal ?? "unknown",
+            });
+            if (exit.done)
+              return yield* refuse(
+                "T3 Code v0.1.14 exited on its own before it was asked to stop. The staging folder is kept for diagnosis.",
+                ["First boot: engine exited before it was stopped"],
               );
-              NodeFS.closeSync(output);
-              child.once("spawn", () => resume(Effect.succeed(child)));
-              child.once("error", (cause) => resume(Effect.fail(new MoveToT3Failed({ cause }))));
-            }).pipe(
-              Effect.map((child) => ({
-                child,
-                guard: guard as ParentGuard,
-                stopped: undefined as StopOutcome | undefined,
-              })),
-            ),
-            // A failure or interrupt while it runs still stops it, gracefully where it can. The
-            // guard is released only once the exit is confirmed, so it still acts if this fails.
-            (engine) =>
-              (engine.stopped === undefined
-                ? stopEngine(engine.child, stopInput)
-                : Effect.succeed(engine.stopped)
-              ).pipe(Effect.andThen(Effect.sync(() => engine.guard.disarm())), Effect.ignore),
-          );
-          yield* Effect.tryPromise({
-            try: () => guard.arm(engine.child.pid!),
-            catch: () =>
-              refuse(
-                "The move's guard process did not take charge of T3 Code, so it was stopped.",
-                ["First boot: guard did not arm"],
-              ),
-          });
-          const pid = engine.child.pid!;
-          log(`Started T3 Code v${STOCK_ENGINE_VERSION} as process ${pid} on ${origin}.`);
-          const settled = yield* Effect.raceAll([
-            waitForStock(probe, timing, log),
-            Effect.promise(() => guard.lost).pipe(
-              Effect.andThen(
-                Effect.fail(
-                  refuse("The move's guard process ended while T3 Code ran, so it was stopped.", [
-                    "First boot: guard ended early",
-                  ]),
-                ),
-              ),
-            ),
-            exitOf(engine.child).pipe(
-              Effect.andThen(
-                Effect.fail(
-                  refuse(
-                    `T3 Code v0.1.14 exited during first boot (code ${engine.child.exitCode ?? engine.child.signalCode}). The staging folder is kept for diagnosis.`,
-                    ["First boot: engine exited before it was stopped"],
-                  ),
-                ),
-              ),
-            ),
-          ]);
-          if (hasExited(engine.child))
-            return yield* refuse(
-              "T3 Code v0.1.14 exited on its own before it was asked to stop. The staging folder is kept for diagnosis.",
-              ["First boot: engine exited before it was stopped"],
+            const ready = yield* Clock.currentTimeMillis;
+            log(
+              `T3 Code started and settled ${settled.settled} threads in ${Math.round((ready - started) / 1000)} s.`,
             );
-          const ready = yield* Clock.currentTimeMillis;
-          log(
-            `T3 Code started and settled ${settled.settled} threads in ${Math.round((ready - started) / 1000)} s.`,
-          );
-          engine.stopped = yield* stopEngine(engine.child, stopInput);
-          engine.guard.disarm();
-          log(`Stopped process ${pid} (${engine.stopped}).`);
-          return { pid, stop: engine.stopped, settled: settled.settled };
-        }),
-      ),
+            const stopped = yield* stop;
+            // Watched until the stop was confirmed: a guard that ended first left stock unguarded.
+            if (guard.ended())
+              return yield* refuse(
+                "The move's guard process ended while T3 Code ran. The staging folder is kept for diagnosis.",
+                ["First boot: guard ended early"],
+              );
+            log(
+              stopped === "exited"
+                ? `Process ${pid} exited when asked to stop.`
+                : `The move ended process ${pid}.`,
+            );
+            return { pid, stop: stopped, settled: settled.settled };
+          }),
+        ),
+      () => engineState.confirmed,
     );
 
     const bootLog = yield* fs.readFileString(logPath);
     const problems = bootLogProblems(bootLog);
-    if (boot.stop === "graceful" && !bootLog.includes(SHUTDOWN_COMPLETE))
+    if (boot.stop === "exited" && !bootLog.includes(SHUTDOWN_COMPLETE))
       problems.push("engine exited without finishing its shutdown");
     if (problems.length > 0)
       return yield* refuse(
         `T3 Code v0.1.14 reported a problem during first boot (${problems.join("; ")}). The staging folder is kept for diagnosis; its first-boot.log is private, as it can name your projects.`,
         problems.map((problem) => `First boot: ${problem}`),
       );
-    if (boot.stop === "forced")
-      log("T3 Code was stopped without its own shutdown; checking its data as after a crash.");
+    if (boot.stop === "ended")
+      log("The move ended T3 Code without its own shutdown; checking its data as after a crash.");
     const secretsAfter = yield* attempt(() => digestFiles(secretsDir));
     if ([...secretsBefore].some(([name, digest]) => secretsAfter.get(name) !== digest))
       return yield* refuse("A protected value changed during first boot.", [
@@ -837,6 +944,7 @@ export const firstBootStock = Effect.fn("moveToT3.firstBootStock")(
       stop: boot.stop,
       threadsSettledAtFirstBoot: boot.settled,
       projectsOnNetworkDrives: onNetwork.length,
+      networkDetectionComplete: network.complete,
       counts,
       protectedValues: input.protectedValues,
     };
