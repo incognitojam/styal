@@ -748,35 +748,38 @@ describe("runMoveToT3", () => {
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.live.each(["move", "undo"] as const)(
-    "a %s killed between its renames leaves a T3 Code that opened its lock file before writing only into its own data",
-    (direction) =>
-      Effect.gen(function* () {
-        const homes = yield* makeHomes(1);
-        const service = fakeService();
-        if (direction === "undo")
-          expect(failure(yield* move(homes, service, { setAsideT3Data: true }))).toBe("");
-        const opened = tree(homes.dest);
-        const standIn = yield* startStandIn(homes.dest, true);
-        yield* Effect.addFinalizer(() => Effect.promise(async () => void standIn.send("exit")));
-        const killed = yield* move(homes, service, {
-          undo: direction === "undo",
-          setAsideT3Data: true,
-          killAfter: direction === "move" ? "set-aside" : "moved-out",
-        });
-        expect(Exit.isFailure(killed) && Cause.hasInterruptsOnly(killed.cause)).toBe(true);
-        // Recovery finds the folder it opened held, puts it back and refuses.
-        const recovered = yield* move(homes, service, {
-          undo: direction === "undo",
-          setAsideT3Data: true,
-        });
-        expect(failure(recovered)).toContain("has a file open");
-        expect(tree(homes.dest)).toEqual(opened);
-        expect(yield* Effect.promise(() => standIn.send("go"))).toBe("acquired");
-        expect(yield* Effect.promise(() => standIn.send("write"))).toBe("written");
-        expect(NodeFS.existsSync(NodePath.join(homes.dest, "written-by-t3.txt"))).toBe(true);
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  );
+  const killedBetweenRenames = (direction: "move" | "undo") =>
+    Effect.gen(function* () {
+      const homes = yield* makeHomes(1);
+      const service = fakeService();
+      if (direction === "undo")
+        expect(failure(yield* move(homes, service, { setAsideT3Data: true }))).toBe("");
+      const opened = tree(homes.dest);
+      const standIn = yield* startStandIn(homes.dest, true);
+      yield* Effect.addFinalizer(() => Effect.promise(async () => void standIn.send("exit")));
+      const killed = yield* move(homes, service, {
+        undo: direction === "undo",
+        setAsideT3Data: true,
+        killAfter: direction === "move" ? "set-aside" : "moved-out",
+      });
+      expect(Exit.isFailure(killed) && Cause.hasInterruptsOnly(killed.cause)).toBe(true);
+      // Recovery finds the folder it opened held, puts it back and refuses.
+      const recovered = yield* move(homes, service, {
+        undo: direction === "undo",
+        setAsideT3Data: true,
+      });
+      expect(failure(recovered)).toContain("has a file open");
+      expect(tree(homes.dest)).toEqual(opened);
+      expect(yield* Effect.promise(() => standIn.send("go"))).toBe("acquired");
+      expect(yield* Effect.promise(() => standIn.send("write"))).toBe("written");
+      expect(NodeFS.existsSync(NodePath.join(homes.dest, "written-by-t3.txt"))).toBe(true);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
+  // Windows has no window between the renames here: the open lock file stops the first rename.
+  for (const direction of ["move", "undo"] as const)
+    it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+      `a ${direction} killed between its renames leaves a T3 Code that opened its lock file before writing only into its own data`,
+      () => killedBetweenRenames(direction),
+    );
 
   it.effect("counts T3 Code's threads in the data it actually set aside, before switching in", () =>
     Effect.gen(function* () {
@@ -873,28 +876,31 @@ describe("runMoveToT3", () => {
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.live("an interrupted undo into a T3 home that had no data checks again before finishing", () =>
-    Effect.gen(function* () {
-      const homes = yield* makeHomes();
-      const service = fakeService();
-      const before = snapshot(homes);
-      expect(failure(yield* move(homes, service))).toBe("");
-      const opened = tree(homes.dest);
-      const standIn = yield* startStandIn(homes.dest, true);
-      yield* Effect.addFinalizer(() => Effect.promise(async () => void standIn.send("exit")));
-      yield* move(homes, service, { undo: true, killAfter: "moved-out" });
-      // The retry finds the moved data held, puts it back and refuses.
-      expect(failure(yield* move(homes, service, { undo: true }))).toContain("has a file open");
-      expect(journalOf(homes)?.phase).toBe("undoing");
-      expect(marked(homes)).toBe(true);
-      expect(tree(homes.dest)).toEqual(opened);
-      expect(yield* Effect.promise(() => standIn.send("go"))).toBe("acquired");
-      expect(yield* Effect.promise(() => standIn.send("write"))).toBe("written");
-      expect(NodeFS.existsSync(NodePath.join(homes.dest, "written-by-t3.txt"))).toBe(true);
-      yield* Effect.promise(() => standIn.send("exit"));
-      expect(failure(yield* move(homes, service, { undo: true }))).toBe("");
-      expect(tree(homes.styalHome, ...LOCKS)).toEqual(before.styal);
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  // Windows has no window between the renames here: the open lock file stops the first rename.
+  it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "an interrupted undo into a T3 home that had no data checks again before finishing",
+    () =>
+      Effect.gen(function* () {
+        const homes = yield* makeHomes();
+        const service = fakeService();
+        const before = snapshot(homes);
+        expect(failure(yield* move(homes, service))).toBe("");
+        const opened = tree(homes.dest);
+        const standIn = yield* startStandIn(homes.dest, true);
+        yield* Effect.addFinalizer(() => Effect.promise(async () => void standIn.send("exit")));
+        yield* move(homes, service, { undo: true, killAfter: "moved-out" });
+        // The retry finds the moved data held, puts it back and refuses.
+        expect(failure(yield* move(homes, service, { undo: true }))).toContain("has a file open");
+        expect(journalOf(homes)?.phase).toBe("undoing");
+        expect(marked(homes)).toBe(true);
+        expect(tree(homes.dest)).toEqual(opened);
+        expect(yield* Effect.promise(() => standIn.send("go"))).toBe("acquired");
+        expect(yield* Effect.promise(() => standIn.send("write"))).toBe("written");
+        expect(NodeFS.existsSync(NodePath.join(homes.dest, "written-by-t3.txt"))).toBe(true);
+        yield* Effect.promise(() => standIn.send("exit"));
+        expect(failure(yield* move(homes, service, { undo: true }))).toBe("");
+        expect(tree(homes.styalHome, ...LOCKS)).toEqual(before.styal);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.effect("never takes a file whose name looks like a kept folder for one", () =>
