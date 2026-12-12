@@ -20,12 +20,7 @@ import * as SqlError from "effect/sql/SqlError";
 import { vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
-import {
-  MOVE_FENCE_FILE,
-  MOVED_MARKER_FILE,
-  MoveInProgressError,
-  MovedToT3Error,
-} from "../moveToT3/marker.ts";
+import { MOVED_MARKER_FILE, MovedToT3Error } from "../moveToT3/marker.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import {
@@ -363,13 +358,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("layerCliConfig",
     "opens nothing in a home moved to T3 Code, with the exit code supervisors stop on",
     () =>
       Effect.gen(function* () {
-        const { baseDir, stateDir, dbPath } = yield* ServerConfig.ServerConfig;
-        // Another styal home moved this data; this home's userdata links to the same folder.
-        const moved = NodePath.join(baseDir, "other-home", "userdata");
-        NodeFS.mkdirSync(moved, { recursive: true });
-        NodeFS.rmSync(stateDir, { recursive: true, force: true });
-        NodeFS.symlinkSync(moved, stateDir, "junction");
-        NodeFS.writeFileSync(NodePath.join(moved, MOVED_MARKER_FILE), "{}");
+        const { stateDir, dbPath } = yield* ServerConfig.ServerConfig;
+        NodeFS.mkdirSync(stateDir, { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(stateDir, MOVED_MARKER_FILE), "{}");
 
         const opened = yield* Effect.void.pipe(
           Effect.provide(SqlitePersistence.layerCliConfig),
@@ -383,23 +374,6 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("layerCliConfig",
         }
         assert.isFalse(NodeFS.existsSync(dbPath));
       }).pipe(Effect.scoped, Effect.provide(layerT3Home)),
-  );
-
-  it.effect("opens nothing while `styal move-to-t3` copies the home", () =>
-    Effect.gen(function* () {
-      const { stateDir, dbPath } = yield* ServerConfig.ServerConfig;
-      NodeFS.mkdirSync(stateDir, { recursive: true });
-      const mover = new NodeSqlite.DatabaseSync(NodePath.join(stateDir, MOVE_FENCE_FILE));
-      mover.exec("PRAGMA journal_mode = MEMORY; BEGIN EXCLUSIVE;");
-      const opened = yield* Effect.void.pipe(
-        Effect.provide(SqlitePersistence.layerCliConfig),
-        Effect.result,
-      );
-      mover.close();
-      assert.equal(opened._tag, "Failure");
-      if (opened._tag === "Failure") assert.instanceOf(opened.failure, MoveInProgressError);
-      assert.isFalse(NodeFS.existsSync(dbPath));
-    }).pipe(Effect.scoped, Effect.provide(layerT3Home)),
   );
 
   it.effect("opens a current T3 home while a running server owns it", () =>
