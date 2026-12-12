@@ -51,6 +51,10 @@ export const Journal = Schema.Struct({
       setAside: Schema.String,
       /** Whether setting aside T3 Code's threads was confirmed when the switch began. */
       consented: Schema.Boolean,
+      /** Each `userdata` T3 Code created mid-switch, recorded before the move set it aside. */
+      appeared: Schema.optional(
+        Schema.Array(Schema.Struct({ path: Schema.String, id: Schema.String })),
+      ),
     }),
   ),
 });
@@ -439,6 +443,10 @@ const renameFolder = Effect.fn("moveToT3.renameFolder")(function* (
   platform: NodeJS.Platform,
 ) {
   const fs = yield* FileSystem.FileSystem;
+  if (NodeFS.lstatSync(from, { throwIfNoEntry: false })?.isDirectory() !== true)
+    return yield* refuse(`${from} is not a folder, so the move does not rename it.`, [
+      "Switch: not a folder",
+    ]);
   // Never replace: a rename onto an empty folder would succeed on Linux.
   if (identity(to) !== undefined)
     return yield* refuse(`${to} appeared during the move. Nothing more was renamed.`, [
@@ -594,19 +602,6 @@ const defaultOpenFileProbe: OpenFileProbe = { lsof: "/usr/sbin/lsof", proc: "/pr
 const errnoOf = (cause: unknown) => (cause as NodeJS.ErrnoException | undefined)?.code;
 
 /**
- * This user's processes the kernel hides from inspection, by name: the systemd user manager holds
- * a capability this process lacks, and its PAM helper and the agents are non-dumpable. None runs
- * T3 Code; any other process that cannot be inspected counts as possibly holding a file.
- */
-const UNINSPECTABLE_SYSTEM_PROCESSES = new Set([
-  "systemd",
-  "(sd-pam)",
-  "gpg-agent",
-  "ssh-agent",
-  "gnome-keyring-d",
-]);
-
-/**
  * Other processes with a file open in `folder`, or a throw when that cannot be told. Linux
  * matches each open file of this user's processes by identity through /proc; macOS asks lsof.
  * Windows needs neither: it refuses to rename a folder holding an open file.
@@ -631,6 +626,18 @@ export const findOpeners = (
       inside.add(
         key(NodeFS.lstatSync(NodePath.join(entry.parentPath, entry.name), { bigint: true })),
       );
+    const statusOf = (entry: string) => {
+      try {
+        return NodeFS.readFileSync(NodePath.join(entry, "status"), "utf8");
+      } catch (cause) {
+        if (errnoOf(cause) === "ENOENT") return undefined;
+        throw cause;
+      }
+    };
+    const capabilities = (status: string) =>
+      BigInt(`0x${/^CapPrm:\s*([0-9a-f]+)$/m.exec(status)?.[1] ?? "0"}`);
+    const own = capabilities(statusOf(NodePath.join(probe.proc, "self")) ?? "");
+    const privileged = (status: string) => (capabilities(status) & ~own) !== 0n;
     /** A process on its way out hides its files for a moment before it becomes a zombie. */
     const exited = (entry: string) => {
       for (let attempt = 0; attempt < 25; attempt++) {
@@ -646,43 +653,49 @@ export const findOpeners = (
       }
       return false;
     };
+    /**
+     * Whether a process whose open files the kernel keeps from this one cannot be this user's
+     * T3 Code: it has exited, runs or acts as another user, holds capabilities this process
+     * lacks (the systemd user manager), or is a unit that manager started directly (its PAM
+     * helper, socket-activated agents). Stock's own service, a unit, is refused before this.
+     */
+    const exempt = (entry: string) => {
+      const status = statusOf(entry);
+      if (status === undefined) return true;
+      const uids = /^Uid:\s+(.*)$/m.exec(status)?.[1]?.trim().split(/\s+/).map(Number) ?? [];
+      if (uid !== undefined && !(uids.length > 0 && uids.every((each) => each === uid)))
+        return true;
+      if (privileged(status)) return true;
+      const parent = /^PPid:\s*(\d+)$/m.exec(status)?.[1];
+      const parentStatus =
+        parent === undefined ? undefined : statusOf(NodePath.join(probe.proc, parent));
+      if (parentStatus !== undefined && privileged(parentStatus)) return true;
+      return exited(entry);
+    };
+    const cannotRead = (pid: string, what: string, cause: unknown) =>
+      new Error(`could not read ${what} of process ${pid} (${errnoOf(cause)})`, { cause });
     for (const pid of NodeFS.readdirSync(probe.proc)) {
       if (!/^\d+$/.test(pid) || Number(pid) === NodeProcess.pid) continue;
       const entry = NodePath.join(probe.proc, pid);
-      let status: string;
-      try {
-        status = NodeFS.readFileSync(NodePath.join(entry, "status"), "utf8");
-      } catch (cause) {
-        if (errnoOf(cause) === "ENOENT") continue;
-        throw new Error(`could not read process ${pid} (${errnoOf(cause)})`, { cause });
-      }
-      // Only a process running wholly as this user can be its T3 Code; another user's, or one
-      // acting as another, such as sudo, cannot be inspected and is not.
-      const uids = /^Uid:\s+(.*)$/m.exec(status)?.[1]?.trim().split(/\s+/).map(Number) ?? [];
-      if (uid !== undefined && !(uids.length > 0 && uids.every((each) => each === uid))) continue;
-      const name = /^Name:\s*(.*)$/m.exec(status)?.[1]?.trim() ?? "";
-      /** Only a process that has exited, or a known system process, may go unread. */
-      const unread = (cause: unknown, what: string) => {
-        const code = errnoOf(cause);
-        if (code === "ENOENT") return;
-        if (code === "EACCES" && (UNINSPECTABLE_SYSTEM_PROCESSES.has(name) || exited(entry)))
-          return;
-        throw new Error(`could not read ${what} of process ${pid} (${name}, ${code})`, { cause });
-      };
-      let fds: string[] = [];
+      // Every process whose open files can be read is checked, whoever it runs as.
+      let fds: string[];
       try {
         fds = NodeFS.readdirSync(NodePath.join(entry, "fd"));
       } catch (cause) {
-        unread(cause, "the open files");
+        if (errnoOf(cause) === "ENOENT") continue;
+        if (errnoOf(cause) === "EACCES" && exempt(entry)) continue;
+        throw cannotRead(pid, "the open files", cause);
       }
       for (const fd of fds) {
+        let stat: NodeFS.BigIntStats;
         try {
-          const stat = NodeFS.statSync(NodePath.join(entry, "fd", fd), { bigint: true });
-          if (inside.has(key(stat))) pids.add(Number(pid));
+          stat = NodeFS.statSync(NodePath.join(entry, "fd", fd), { bigint: true });
         } catch (cause) {
-          unread(cause, "an open file");
-          if (errnoOf(cause) === "EACCES") break;
+          if (errnoOf(cause) === "ENOENT") continue; // Closed meanwhile.
+          if (errnoOf(cause) === "EACCES" && exempt(entry)) break;
+          throw cannotRead(pid, "an open file", cause);
         }
+        if (inside.has(key(stat))) pids.add(Number(pid));
       }
     }
     return [...pids];
@@ -708,57 +721,60 @@ export const findOpeners = (
   return [...pids];
 };
 
-/** Why `folder` counts as open: what has it open, or why that cannot be told; undefined if free. */
+/** Whether a program has a file open in `folder`, or that cannot be told; undefined if free. */
 const heldBecause = (folder: string, platform: NodeJS.Platform, probe: OpenFileProbe) => {
   try {
     const pids = findOpeners(folder, platform, probe);
-    return pids.length === 0 ? undefined : `process ${pids.join(", ")} has a file open there`;
+    return pids.length === 0
+      ? undefined
+      : { why: `process ${pids.join(", ")} has a file open there` };
   } catch (cause) {
-    return `the move could not tell whether a program has a file open there (${cause instanceof Error ? cause.message : String(cause)})`;
+    return {
+      why: `the move could not tell whether a program has a file open there (${cause instanceof Error ? cause.message : String(cause)})`,
+    };
   }
-};
-
-/** Every folder an earlier gap left, kept under the attempt's `appeared` name. */
-const appearedFolders = (paths: HomePaths) => {
-  const base = NodePath.basename(paths.appeared);
-  return NodeFS.readdirSync(NodePath.dirname(paths.appeared))
-    .filter((name) => name === base || name.startsWith(`${base}-`))
-    .map((name) => NodePath.join(NodePath.dirname(paths.appeared), name));
 };
 
 /** Beside data that came back from T3 Code's home, which may hold work done in T3 Code. */
 const RETURNED_FILE = "returned-from-t3.json";
 
 /**
- * Refuses before anything enters T3 Code's `userdata`, or undo leaves it empty, while a process
- * has a file open in a folder of this attempt that is not there: it opened that folder while it
- * was `userdata`, and could lock it later while writing by name into whatever is there now. If
- * that is one folder and `userdata` is empty, the folder goes back first. Doubt counts as open.
+ * Refuses before anything enters `userdata`, or undo leaves it empty, while a process holds a
+ * file in a journaled folder that left it: it opened that while it was `userdata` and could lock
+ * it later while writing by name into what is there now. One such folder goes back while
+ * `userdata` is empty, whether held or unchecked.
  */
 const refuseHeldOutside = Effect.fn("moveToT3.refuseHeldOutside")(function* (
   paths: HomePaths,
-  stageDir: string,
+  journal: Journal,
   platform: NodeJS.Platform,
   probe: OpenFileProbe,
   next: string,
 ) {
-  if (platform === "win32") return;
+  const folders = journal.folders;
+  if (platform === "win32" || folders === undefined) return;
   // The folders that were at userdata in this attempt; the staged data only once it came back.
-  const returnedFromT3 = NodeFS.existsSync(NodePath.join(stageDir, RETURNED_FILE));
-  const outside = [
-    paths.setAside,
-    ...appearedFolders(paths),
-    ...(returnedFromT3 ? [paths.staged] : []),
-  ];
-  const held = outside.flatMap((folder) => {
-    const why = identity(folder) === undefined ? undefined : heldBecause(folder, platform, probe);
-    return why === undefined ? [] : [{ folder, why }];
+  const returnedFromT3 = NodeFS.existsSync(NodePath.join(journal.stageDir, RETURNED_FILE));
+  const recorded = [
+    { path: paths.setAside, id: folders.original },
+    ...(folders.appeared ?? []),
+    ...(returnedFromT3 ? [{ path: paths.staged, id: folders.staged }] : []),
+  ].filter(
+    ({ path, id }) =>
+      id !== null &&
+      identity(path) === id &&
+      NodeFS.lstatSync(path, { throwIfNoEntry: false })?.isDirectory() === true,
+  );
+  const held = recorded.flatMap(({ path }) => {
+    const found = heldBecause(path, platform, probe);
+    return found === undefined ? [] : [{ folder: path, ...found }];
   });
   if (held.length === 0) return;
+  // Putting a recorded folder back where it was is safe whether or not it could be checked.
   const only = held.length === 1 ? held[0]!.folder : undefined;
-  const returnable = only !== undefined && identity(paths.dest) === undefined;
   const returned =
-    returnable &&
+    only !== undefined &&
+    identity(paths.dest) === undefined &&
     (yield* renameFolder(only, paths.dest, platform).pipe(
       Effect.as(true),
       Effect.orElseSucceed(() => false),
@@ -950,7 +966,7 @@ export const switchIn = Effect.fn("moveToT3.switchIn")(function* (input: {
     } else {
       yield* refuseHeldOutside(
         paths,
-        journal.stageDir,
+        journal,
         input.platform,
         probe,
         "run `styal move-to-t3` again",
@@ -998,8 +1014,10 @@ export const switchOut = Effect.fn("moveToT3.switchOut")(function* (input: {
       if (found !== undefined && !locked.has(found))
         locked.add(yield* lockFolder(folder, input.platform));
     });
+    // Undo brought the moved data back, so the layout reading `before` is not "nothing renamed".
+    const cameBack = NodeFS.existsSync(NodePath.join(journal.stageDir, RETURNED_FILE));
     // Nothing was renamed yet, so nothing is, and a running T3 Code need not be quit.
-    if (layout !== "before") {
+    if (layout !== "before" || cameBack) {
       for (const folder of [paths.dest, paths.staged, paths.setAside]) yield* lock(folder);
       yield* input.checkT3;
     }
@@ -1023,7 +1041,13 @@ export const switchOut = Effect.fn("moveToT3.switchOut")(function* (input: {
             `${paths.dest} appeared while the move ran, and ${why}, so it is left as it is${folders.original === null ? "" : `; T3 Code's earlier data stays set aside, untouched, in ${paths.setAside}`}. This is usually T3 Code starting. Quit T3 Code, then ${next}.`,
             ["Switch: a program holds a folder that appeared"],
           );
-        yield* renameFolder(paths.dest, freeAppearedName(paths.appeared), input.platform);
+        const kept = { path: freeAppearedName(paths.appeared), id: identity(paths.dest)! };
+        journal = {
+          ...journal,
+          folders: { ...folders, appeared: [...(journal.folders?.appeared ?? []), kept] },
+        };
+        yield* writeJournal(input.styalHome, journal);
+        yield* renameFolder(paths.dest, kept.path, input.platform);
       } else if (current === "moved") {
         // Recorded first, so the staging folder never holds T3 Code's work unlabelled.
         yield* durably("labelling the data coming back", () =>
@@ -1043,23 +1067,38 @@ export const switchOut = Effect.fn("moveToT3.switchOut")(function* (input: {
         yield* renameFolder(paths.dest, paths.staged, input.platform);
         yield* input.step("moved-out");
       } else {
-        yield* refuseHeldOutside(paths, journal.stageDir, input.platform, probe, next);
+        yield* refuseHeldOutside(paths, journal, input.platform, probe, next);
         yield* renameFolder(paths.setAside, paths.dest, input.platform);
         yield* input.step("set-aside-returned");
       }
     }
     // Undo leaves userdata empty when T3 Code had none: nothing that left it may be held either.
-    if (layout !== "before" && folders.original === null)
-      yield* refuseHeldOutside(paths, journal.stageDir, input.platform, probe, next);
+    if ((layout !== "before" || cameBack) && folders.original === null)
+      yield* refuseHeldOutside(paths, journal, input.platform, probe, next);
   }
   yield* removeOwnMarker(paths, journal);
   yield* input.step("marker-removed");
-  if (journal.service !== null) {
+  // Another move, through another styal home linked to the same data, moved it meanwhile.
+  const movedByAnother = markedBy(paths.marker) !== undefined;
+  const serviceResumed = journal.service !== null && !movedByAnother;
+  if (serviceResumed) {
     yield* input.resumeService;
     yield* input.step("service-resumed");
   }
   yield* removeFile("removing its journal", paths.journal);
+  return { serviceResumed, movedByAnother };
 }, Effect.scoped);
+
+/** In styal's `userdata`: one move at a time of that data, from whichever styal home links to it. */
+const SOURCE_MOVER_LOCK_FILE = "move-to-t3.mover.lock";
+
+export const holdSourceMoverLock = (stateDir: string) =>
+  holdLockFile(NodePath.join(stateDir, SOURCE_MOVER_LOCK_FILE), () =>
+    refuse(
+      `Another \`styal move-to-t3\` is moving the data in ${stateDir}, from this or another styal home linked to it. Nothing changed.`,
+      ["Another move of this data is running"],
+    ),
+  );
 
 /** Proves no styal command has styal's database open, and keeps one from opening it, until the scope closes. */
 export const holdSourceFence = (stateDir: string) =>
