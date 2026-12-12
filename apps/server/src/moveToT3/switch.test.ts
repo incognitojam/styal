@@ -121,6 +121,8 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
   fs.writeFileSync(path.join(dir, "written-by-t3.txt"), "T3 Code wrote this");
   console.log("written");
 });`;
+/** The stand-ins running now: the only processes the moves in these tests look at. */
+const standIns = new Set<number>();
 interface StandIn {
   readonly send: (line: "go" | "write" | "exit") => Promise<string | undefined>;
 }
@@ -140,7 +142,11 @@ const startStandIn = (userdata: string, delayed = false) =>
         NodeReadline.createInterface({ input: child.stdout }).on("line", (line) =>
           waiting.shift()?.(line),
         );
-        child.once("exit", () => waiting.splice(0).forEach((wake) => wake(undefined)));
+        if (child.pid !== undefined) standIns.add(child.pid);
+        child.once("exit", () => {
+          if (child.pid !== undefined) standIns.delete(child.pid);
+          waiting.splice(0).forEach((wake) => wake(undefined));
+        });
         const next = () => new Promise<string | undefined>((wake) => waiting.push(wake));
         const send: StandIn["send"] = (line) => {
           if (child.exitCode !== null) return Promise.resolve(undefined);
@@ -269,7 +275,12 @@ const move = (
     undo: options.undo ?? false,
     setAsideT3Data: options.setAsideT3Data ?? false,
     prepare: () => Effect.succeed(options.stage ?? ((stageDir) => stageInto(stageDir))),
-    ...(options.openFiles === undefined ? {} : { openFiles: options.openFiles }),
+    // The real check, limited to the stand-ins: whatever else runs on this machine stays out.
+    openFiles: options.openFiles ?? {
+      lsof: "/usr/sbin/lsof",
+      proc: "/proc",
+      only: () => [...standIns],
+    },
     step: (step) =>
       step === options.killAfter
         ? Effect.interrupt
@@ -859,7 +870,7 @@ describe("runMoveToT3", () => {
   );
 
   it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
-    "keeps its service off when it rolls back after another linked home moved the same data",
+    "keeps its service off, and its journal, until another linked home's move of the same data is undone",
     () =>
       Effect.gen(function* () {
         const homes = yield* makeHomes(0);
@@ -867,16 +878,120 @@ describe("runMoveToT3", () => {
         yield* move(homes, service, { killAfter: "service-suspended" });
         const other = linkedHome(homes);
         expect(failure(yield* move(other, fakeService(), { t3Home: other.t3Home }))).toBe("");
-        // Rolling back this home's interrupted move must not start styal on data now moved.
-        expect(failure(yield* move(homes, service))).toBe("");
+        // Styal must not start on data now moved, and must not forget how its service was.
+        expect(failure(yield* move(homes, service))).toContain("stays off");
         expect(service.state).toEqual({ on: false, calls: ["suspend"] });
+        expect(journalOf(homes)?.phase).toBe("stopping");
+        expect(
+          failure(yield* move(other, fakeService(), { undo: true, t3Home: other.t3Home })),
+        ).toBe("");
+        expect(failure(yield* move(homes, service))).toBe("");
+        expect(service.state).toEqual({ on: true, calls: ["suspend", "resume"] });
         expect(journalOf(homes)).toBeUndefined();
-        expect(marked(homes)).toBe(true);
-        expect(journalOf(other)?.phase).toBe("moved");
+        expect(marked(homes)).toBe(false);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  // Windows has no window between the renames here: the open lock file stops the first rename.
+  /** Undo kills itself right after keeping a userdata T3 Code created in the gap. */
+  const keptThenKilled = (homes: Homes, service: Service) =>
+    move(homes, service, {
+      undo: true,
+      onStep: (step) => {
+        if (step === "moved-out") {
+          NodeFS.mkdirSync(homes.dest);
+          NodeFS.writeFileSync(NodePath.join(homes.dest, "fresh.txt"), "T3 Code started here");
+        }
+      },
+      killAfter: "intruder-kept",
+    });
+  const keptFolder = (homes: Homes) =>
+    NodePath.join(
+      homes.t3Home,
+      NodeFS.readdirSync(homes.t3Home).find((name) =>
+        name.startsWith("userdata.appeared-during-styal-move-"),
+      )!,
+    );
+
+  it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "refuses, keeping its journal, when a folder it kept aside is missing or replaced",
+    () =>
+      Effect.gen(function* () {
+        const homes = yield* makeHomes(1);
+        const service = fakeService();
+        expect(failure(yield* move(homes, service, { setAsideT3Data: true }))).toBe("");
+        yield* keptThenKilled(homes, service);
+        const kept = keptFolder(homes);
+        // A program holds the kept folder; while the move is stopped it is moved and replaced.
+        const standIn = yield* startStandIn(kept, true);
+        yield* Effect.addFinalizer(() => Effect.promise(async () => void standIn.send("exit")));
+        NodeFS.renameSync(kept, NodePath.join(homes.root, "moved-away"));
+        NodeFS.mkdirSync(kept);
+        const journal = journalOf(homes);
+        expect(failure(yield* move(homes, service, { undo: true }))).toContain(
+          "is missing or was replaced",
+        );
+        expect(journalOf(homes)).toEqual(journal);
+        expect(NodeFS.existsSync(homes.dest)).toBe(false);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "records a folder it keeps aside once, however often it is interrupted around renaming it",
+    () =>
+      Effect.gen(function* () {
+        const homes = yield* makeHomes(1);
+        const service = fakeService();
+        expect(failure(yield* move(homes, service, { setAsideT3Data: true }))).toBe("");
+        yield* move(homes, service, {
+          undo: true,
+          onStep: (step) => {
+            if (step === "moved-out") NodeFS.mkdirSync(homes.dest);
+          },
+          killAfter: "intruder-recorded",
+        });
+        expect(journalOf(homes)?.folders.appeared).toHaveLength(1);
+        // On the retry, a program opens the kept folder's lock just as it is set aside.
+        let standIn: StandIn | undefined;
+        yield* Effect.addFinalizer(() => Effect.promise(async () => void standIn?.send("exit")));
+        const retried = yield* move(homes, service, {
+          undo: true,
+          onStep: (step) =>
+            step === "intruder-kept"
+              ? Effect.map(startStandIn(keptFolder(homes), true), (started) => {
+                  standIn = started;
+                })
+              : undefined,
+        });
+        expect(failure(retried)).toContain("has a file open");
+        expect(journalOf(homes)?.folders.appeared).toHaveLength(1);
+        // Counted once, so it went back to userdata where the program opened it.
+        expect(NodeFS.existsSync(NodePath.join(homes.dest, "server-owner.sqlite"))).toBe(true);
+        expect(NodeFS.existsSync(NodePath.join(homes.dest, "statev2.sqlite"))).toBe(false);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "checks a kept folder before finishing a rollback into a T3 home that had no data",
+    () =>
+      Effect.gen(function* () {
+        const homes = yield* makeHomes();
+        const service = fakeService();
+        // T3 Code creates userdata before the switch fills it, so the move rolls back.
+        yield* move(homes, service, {
+          onStep: (step) => {
+            if (step === "switch-journaled") NodeFS.mkdirSync(homes.dest);
+          },
+          killAfter: "intruder-kept",
+        });
+        expect(journalOf(homes)?.folders.appeared).toHaveLength(1);
+        const standIn = yield* startStandIn(keptFolder(homes), true);
+        yield* Effect.addFinalizer(() => Effect.promise(async () => void standIn.send("exit")));
+        expect(failure(yield* move(homes, service))).toContain("has a file open");
+        expect(journalOf(homes)).toBeDefined();
+        expect(marked(homes)).toBe(true);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
     "an interrupted undo into a T3 home that had no data checks again before finishing",
     () =>
@@ -988,7 +1103,8 @@ describe("runMoveToT3", () => {
     () =>
       Effect.gen(function* () {
         const homes = yield* makeHomes(0);
-        const service = fakeService();
+        // No service to restore, so this rollback can finish while the other move holds the data.
+        const service = fakeService(false);
         yield* move(homes, service, { killAfter: "journal-written" });
         // A second styal home whose userdata is the same folder moves it to another T3 home.
         const other = {
@@ -1452,16 +1568,31 @@ describe("findOpeners", () => {
           fakeProcess(107, { fd: "unreadable", uids: [uid + 1, uid + 1, uid + 1, uid + 1] });
           // Started by this user but acting as root, as sudo does.
           fakeProcess(109, { fd: "unreadable", uids: [uid, 0, 0, 0] });
-          // The systemd user manager holds a capability this process lacks; its units, such as
-          // gpg-agent, are its children.
+          // The systemd user manager holds a capability this process lacks.
           fakeProcess(120, { fd: "unreadable", name: "systemd", caps: "0000000800000000" });
-          fakeProcess(121, { fd: "unreadable", name: "gpg-agent", parent: 120 });
           expect(scan()).toEqual([]);
 
+          // A denied open file does not hide the readable lock after it.
           reset();
-          // A name proves nothing: a non-dumpable node process named like an agent still counts.
-          fakeProcess(106, { fd: "unreadable", name: "gpg-agent" });
-          expect(scan()).toMatch(/^can't tell: .*process 106/);
+          const denied = NodePath.join(root, "denied");
+          NodeFS.mkdirSync(denied);
+          NodeFS.writeFileSync(NodePath.join(denied, "x"), "");
+          fakeProcess(111, { fd: "readable", uids: [uid, uid, uid + 1, uid] });
+          NodeFS.renameSync(
+            NodePath.join(proc, "111", "fd", "3"),
+            NodePath.join(proc, "111", "fd", "4"),
+          );
+          NodeFS.symlinkSync(NodePath.join(denied, "x"), NodePath.join(proc, "111", "fd", "3"));
+          NodeFS.chmodSync(denied, 0o000);
+          const found = scan();
+          NodeFS.chmodSync(denied, 0o700);
+          expect(found).toEqual([111]);
+
+          // Neither a name nor a parent's privileges prove anything about a process's own files.
+          reset();
+          fakeProcess(120, { fd: "unreadable", name: "systemd", caps: "0000000800000000" });
+          fakeProcess(121, { fd: "unreadable", name: "gpg-agent", parent: 120 });
+          expect(scan()).toMatch(/^can't tell: .*process 121/);
         }
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
