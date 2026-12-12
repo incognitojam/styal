@@ -87,6 +87,9 @@ const refused = expect.stringMatching(
 );
 
 const cannotCheck = expect.stringMatching(/^Could not check for T3 Code.s background service /);
+const noUserManager = expect.stringMatching(
+  /^Could not ask systemd.s user manager .* enable lingering with `loginctl enable-linger`/,
+);
 const show = "systemctl --user show t3code.service --property=LoadState,ActiveState";
 const query = "schtasks /Query /TN t3code-PC-theo /HRESULT";
 const taskNotFound = 0x80070002;
@@ -121,7 +124,7 @@ it.effect.each([
   [
     "a user manager that cannot be asked",
     { platform: "linux", commands: { [show]: { code: 1 } } },
-    cannotCheck,
+    noUserManager,
   ],
   ["an installed launch agent", { platform: "darwin", unit: true }, refused],
   [

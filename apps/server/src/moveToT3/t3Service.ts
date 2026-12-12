@@ -84,9 +84,11 @@ export const refuseT3Service = Effect.fn("moveToT3.refuseT3Service")(function* (
       "--property=LoadState,ActiveState",
     ]);
     if (Option.isSome(shown)) {
+      // Refused rather than assumed absent: a service the manager would start could run mid-move.
       if (shown.value.code !== 0) {
-        return yield* cannotCheck({
-          message: `systemctl exited with code ${shown.value.code}`,
+        return yield* new MoveToT3Refusal({
+          detail: `Could not ask systemd's user manager whether T3 Code's background service is installed (systemctl exited with code ${shown.value.code}). This usually means this terminal is not part of a login session, such as an SSH session without lingering. Run the move from a desktop or SSH login session, or enable lingering with \`loginctl enable-linger\`, then retry. Nothing changed.`,
+          report: ["systemd's user manager could not be asked"],
         });
       }
       const property = (name: string) =>
