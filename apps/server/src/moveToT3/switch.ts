@@ -606,10 +606,8 @@ export const switchOut = Effect.fn("moveToT3.switchOut")(function* (input: {
         // Recorded first, so the staging folder never holds T3 Code's work unlabelled. That folder
         // may have been cleaned up since the move.
         yield* durably("labelling the data coming back", async () => {
-          if (!NodeFS.existsSync(journal.stageDir)) {
-            NodeFS.mkdirSync(journal.stageDir, { recursive: true, mode: 0o700 });
-            await syncDirectory(NodePath.dirname(journal.stageDir));
-          }
+          NodeFS.mkdirSync(journal.stageDir, { recursive: true, mode: 0o700 });
+          await syncDirectory(NodePath.dirname(journal.stageDir));
           await replaceFileDurably(
             NodePath.join(journal.stageDir, RETURNED_FILE),
             JSON.stringify(
