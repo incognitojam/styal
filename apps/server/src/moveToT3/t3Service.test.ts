@@ -18,6 +18,8 @@ const check = Effect.fn("test.check_t3_service")(function* (input: {
   readonly commands?: Record<string, { readonly code: number; readonly stdout?: string }>;
   readonly unit?: boolean;
   readonly launcher?: boolean;
+  /** Whether systemd runs the machine. */
+  readonly systemd?: boolean;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -66,7 +68,10 @@ const check = Effect.fn("test.check_t3_service")(function* (input: {
           });
     },
   });
-  return yield* refuseT3Service(t3Home).pipe(
+  return yield* refuseT3Service(
+    t3Home,
+    input.systemd === true ? home : path.join(home, "no-systemd"),
+  ).pipe(
     Effect.provideService(ProcessRunner.ProcessRunner, runner),
     Effect.provideService(HostProcess.Platform, input.platform),
     Effect.provideService(HostProcess.HomeDirectory, home),
@@ -96,6 +101,7 @@ const taskNotFound = 0x80070002;
 
 it.effect.each([
   ["no service and no service manager", { platform: "linux" }, undefined],
+  ["systemd without systemctl on PATH", { platform: "linux", systemd: true }, cannotCheck],
   ["an installed systemd unit", { platform: "linux", unit: true }, refused],
   [
     "an unknown systemd unit",

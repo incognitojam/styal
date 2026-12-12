@@ -294,6 +294,8 @@ export const runRequestedReclaim = Effect.fn("DatabaseMaintenance.runRequestedRe
     const fs = yield* FileSystem.FileSystem;
     const files = reclaimFiles(yield* Path.Path, databasePath);
     if (!(yield* fs.exists(files.request))) return;
+    // A move copying or holding this data keeps the request for after it.
+    yield* holdMoveFence((yield* Path.Path).dirname(databasePath));
     // One attempt per request, so a repair killed midway (it rolls back) cannot delay later exits.
     yield* fs.remove(files.request, { force: true });
     yield* Effect.logInfo("Reclaiming database space before the restart. This can take minutes.");
@@ -324,6 +326,7 @@ export const runRequestedReclaim = Effect.fn("DatabaseMaintenance.runRequestedRe
       }),
     );
   },
+  Effect.scoped,
   Effect.catchCause((cause) => Effect.logWarning("Database space reclamation failed", { cause })),
 );
 

@@ -159,6 +159,15 @@ it.layer(DatabaseMaintenance.layer.pipe(Layer.provideMerge(NodeServices.layer)))
         yield* DatabaseMaintenance.runRequestedReclaim(dbPath);
         assert.equal(yield* autoVacuum, 0);
 
+        // A move holding this data keeps the request for after it.
+        yield* fs.writeFileString(files.request, "");
+        const mover = new NodeSqlite.DatabaseSync(path.join(baseDir, "userdata", MOVE_FENCE_FILE));
+        mover.exec("PRAGMA journal_mode = MEMORY; BEGIN EXCLUSIVE;");
+        yield* DatabaseMaintenance.runRequestedReclaim(dbPath);
+        mover.close();
+        assert.isTrue(yield* fs.exists(files.request));
+        assert.equal(yield* autoVacuum, 0);
+
         yield* fs.writeFileString(files.request, "");
         yield* fs.writeFileString(files.failure, "an earlier failure");
         yield* DatabaseMaintenance.runRequestedReclaim(dbPath);
