@@ -628,6 +628,8 @@ export const switchOut = Effect.fn("moveToT3.switchOut")(function* (input: {
         yield* input.step("set-aside-returned");
       }
     }
+    // Once the marker is gone, either app may create new data before service recovery finishes.
+    yield* writeJournal(input.styalHome, { ...journal, folders: undefined });
   }
   yield* removeFile("removing the moved mark", paths.marker);
   yield* input.step("marker-removed");

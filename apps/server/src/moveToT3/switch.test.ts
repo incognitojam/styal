@@ -448,6 +448,24 @@ describe("runMoveToT3", () => {
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("finishes restoring styal after undo even if T3 Code created fresh data", () =>
+    Effect.gen(function* () {
+      const homes = yield* makeHomes();
+      const service = fakeService();
+      expect(failure(yield* move(homes, service))).toBe("");
+      const killed = yield* move(homes, service, { undo: true, killAfter: "marker-removed" });
+      expect(Exit.isFailure(killed) && Cause.hasInterruptsOnly(killed.cause)).toBe(true);
+      expect(service.state.on).toBe(false);
+      NodeFS.mkdirSync(homes.dest);
+      const work = NodePath.join(homes.dest, "new-work.txt");
+      NodeFS.writeFileSync(work, "new work");
+      expect(failure(yield* move(homes, service, { undo: true }))).toBe("");
+      expect(NodeFS.readFileSync(work, "utf8")).toBe("new work");
+      expect(service.state.calls).toEqual(["suspend", "resume"]);
+      expect(journalOf(homes)).toBeUndefined();
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect.each([
     "undo-journaled",
     "moved-out",
