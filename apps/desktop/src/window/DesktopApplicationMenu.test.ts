@@ -120,7 +120,7 @@ const configureMenu = (
 ) =>
   Effect.gen(function* () {
     const menu = yield* DesktopApplicationMenu.DesktopApplicationMenu;
-    yield* menu.configure;
+    yield* menu.configure();
   }).pipe(
     Effect.provide(
       DesktopApplicationMenu.layer.pipe(

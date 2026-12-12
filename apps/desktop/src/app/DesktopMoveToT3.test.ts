@@ -1,0 +1,50 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+
+import { moveEnabled, moveLaunch } from "./DesktopMoveToT3.ts";
+
+it.effect("offers only the opted-in local backend and waits for old homes to start once", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const baseDir = yield* fs.makeTempDirectoryScoped();
+    const stateDir = path.join(baseDir, "userdata");
+    const home = { baseDir, stateDir };
+    const settings = { localEnvironmentEnabled: true, wslOnly: false, wslBackendEnabled: true };
+    assert.isFalse(moveEnabled(undefined, home, settings));
+    assert.isFalse(moveEnabled("1", home, { ...settings, localEnvironmentEnabled: false }));
+    assert.isFalse(moveEnabled("1", home, { ...settings, wslOnly: true }));
+    assert.isFalse(moveEnabled("1", { baseDir, stateDir: path.join(baseDir, "dev") }, settings));
+    assert.isTrue(moveEnabled("1", home, settings));
+    yield* fs.makeDirectory(stateDir);
+    yield* fs.writeFileString(path.join(stateDir, "state.sqlite"), "");
+    assert.equal(moveLaunch(home).kind, "start");
+    yield* fs.writeFileString(path.join(stateDir, "statev2.sqlite"), "");
+    assert.equal(moveLaunch(home).kind, "offer");
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "keeps interrupted switches out of startup and uses the recorded destination after a move",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped();
+      const stateDir = path.join(baseDir, "userdata");
+      const home = { baseDir, stateDir };
+      const journal = path.join(baseDir, "move-to-t3-journal.json");
+      yield* fs.makeDirectory(stateDir);
+      yield* fs.writeFileString(journal, '{"phase":"switching"}');
+      assert.equal(moveLaunch(home).kind, "recover");
+      yield* fs.writeFileString(path.join(stateDir, "moved-to-t3.json"), "{}");
+      assert.equal(moveLaunch(home).kind, "recover");
+      yield* fs.writeFileString(journal, '{"phase":"moved","t3Home":"custom"}');
+      assert.deepEqual(moveLaunch(home), { kind: "moved", destination: "custom" });
+      yield* fs.writeFileString(journal, "{");
+      assert.equal(moveLaunch(home).kind, "recover");
+    }).pipe(Effect.provide(NodeServices.layer)),
+);

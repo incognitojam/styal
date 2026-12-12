@@ -17,6 +17,7 @@ import * as DesktopAppActivation from "./DesktopAppActivation.ts";
 import * as DesktopAppIdentity from "./DesktopAppIdentity.ts";
 import * as DesktopAppLinks from "./DesktopAppLinks.ts";
 import * as DesktopCliCommand from "./DesktopCliCommand.ts";
+import { moveEnabled, offerMove } from "./DesktopMoveToT3.ts";
 import * as DesktopApplicationMenu from "../window/DesktopApplicationMenu.ts";
 import * as DesktopWindow from "../window/DesktopWindow.ts";
 import * as PreviewPasskeys from "../preview/Passkeys.ts";
@@ -387,7 +388,26 @@ const startup = Effect.gen(function* () {
   }
   yield* appIdentity.configure;
   yield* previewPasskeys.configure;
-  yield* applicationMenu.configure;
+  let restartForMove: (() => void) | undefined;
+  if (
+    moveEnabled(
+      (yield* HostProcess.Environment).STYAL_MOVE_TO_T3,
+      environment,
+      yield* desktopSettings.get,
+    )
+  ) {
+    const start = yield* offerMove(environment).pipe(
+      Effect.catchCause((cause) => fatalStartupCause("move", cause)),
+    );
+    if (!start) return yield* electronApp.quit;
+    const run = Effect.runForkWith(
+      yield* Effect.context<DesktopLifecycle.DesktopLifecycleRuntimeServices>(),
+    );
+    restartForMove = () => {
+      run(lifecycle.relaunch("move-to-t3", { continueThreads: false }));
+    };
+  }
+  yield* applicationMenu.configure(restartForMove);
   yield* updates.configure;
   yield* DesktopRemoteUpdates.listen;
   yield* DesktopStartupRecovery.listen;
