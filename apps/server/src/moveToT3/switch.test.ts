@@ -1310,6 +1310,8 @@ describe("findOpeners", () => {
           files: {
             readonly name?: string;
             readonly uid?: number;
+            /** The effective user, when it acts as another as sudo does. */
+            readonly euid?: number;
             readonly fd?: "readable" | "unreadable" | "a file" | "through a link";
             readonly state?: string;
           },
@@ -1318,7 +1320,7 @@ describe("findOpeners", () => {
           NodeFS.mkdirSync(entry, { recursive: true });
           NodeFS.writeFileSync(
             NodePath.join(entry, "status"),
-            `Name:\t${files.name ?? "node"}\nUid:\t${files.uid ?? uid}\t${files.uid ?? uid}\t${files.uid ?? uid}\t${files.uid ?? uid}\n`,
+            `Name:\t${files.name ?? "node"}\nUid:\t${files.uid ?? uid}\t${files.euid ?? files.uid ?? uid}\t${files.euid ?? files.uid ?? uid}\t${files.euid ?? files.uid ?? uid}\n`,
           );
           NodeFS.writeFileSync(
             NodePath.join(entry, "stat"),
@@ -1367,6 +1369,8 @@ describe("findOpeners", () => {
           fakeProcess(105, { fd: "unreadable", name: "gpg-agent" });
           // Another user's process is not this user's T3 Code.
           fakeProcess(107, { fd: "unreadable", uid: uid + 1 });
+          // Started by this user but acting as root.
+          fakeProcess(109, { fd: "unreadable", name: "sudo", euid: 0 });
           expect(scan()).toEqual([]);
 
           reset();
