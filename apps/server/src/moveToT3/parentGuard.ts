@@ -155,6 +155,11 @@ const spawnLauncher = (
 ) =>
   NodeChildProcess.spawn(process.execPath, launcher, {
     ...options,
+    // On desktop process.execPath is Electron. Its launcher and watcher both evaluate Node code.
+    env:
+      process.env.ELECTRON_RUN_AS_NODE === "1"
+        ? { ...options.env, ELECTRON_RUN_AS_NODE: "1" }
+        : options.env,
     stdio: [0, 1, 2].map((fd) => options.stdio[fd] ?? "ignore").concat("ipc"),
     // Its own process group, and on Windows outside Node's own job.
     detached: true,
@@ -390,6 +395,7 @@ export function engineLauncher(require: NodeJS.Require): void {
         }
         watcher = groupWatcher;
       }
+      delete process.env.ELECTRON_RUN_AS_NODE;
       const child = spawn(go.command, go.args, {
         stdio: ["inherit", "inherit", "inherit", "ipc"],
         detached: go.watch === undefined,

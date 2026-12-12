@@ -146,6 +146,34 @@ describe("startParentGuard", () => {
       }),
   );
 
+  it.live(
+    "runs the desktop launcher and watcher as Node without passing Electron mode to stock",
+    () =>
+      Effect.promise(async () => {
+        vi.stubEnv("ELECTRON_RUN_AS_NODE", "1");
+        try {
+          const guard = await startParentGuard({
+            platform,
+            systemRoot,
+            launcher: [
+              "-e",
+              `if (process.env.ELECTRON_RUN_AS_NODE !== "1") process.exit(2); (${engineLauncher.toString()})(require)`,
+            ],
+          });
+          const engine = await guard.spawnEngine(
+            process.execPath,
+            ["-e", "process.exit(process.env.ELECTRON_RUN_AS_NODE ? 3 : 0)"],
+            { env: { SystemRoot: systemRoot }, stdio: ["ignore", "ignore", "ignore"] },
+          );
+          expect((await engine.exited)?.code).toBe(0);
+          expect(await guard.terminate(30_000)).toBe(true);
+          guard.disarm();
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      }),
+  );
+
   it.live("ends when disarmed or abandoned", () =>
     Effect.promise(async () => {
       const guard = await startParentGuard({ platform, systemRoot });
