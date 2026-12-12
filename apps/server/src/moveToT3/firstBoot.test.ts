@@ -1,11 +1,14 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
 import { describe, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -14,6 +17,9 @@ import * as PlatformError from "effect/PlatformError";
 import * as TestClock from "effect/testing/TestClock";
 import { expect } from "vite-plus/test";
 
+import { type GuardedEngine, type ParentGuard, startParentGuard } from "./parentGuard.ts";
+import { MoveToT3Refusal } from "./refusal.ts";
+
 import * as NodeServices from "../nodeServices.ts";
 import {
   FIRST_BOOT_TIMING,
@@ -21,11 +27,18 @@ import {
   bootLogProblems,
   bootSettings,
   checkPrivatePath,
+  engineEnvironment,
   historyDifferences,
+  networkWarning,
+  startGuardedEngine,
+  stopEngine,
+  superviseUntilReady,
   waitForStock,
   withBootSettings,
   writeFileAtomically,
 } from "./firstBoot.ts";
+
+const platform = HostProcess.Platform.defaultValue();
 
 /** A stock engine whose state the test sets as its clock advances. */
 const fakeStock = () => {
@@ -328,4 +341,443 @@ describe("checkPrivatePath", () => {
         );
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
+});
+
+describe("superviseUntilReady", () => {
+  const ready = Effect.sleep("1 minute").pipe(Effect.as("ready"));
+  const settle = <A, E>(fiber: Fiber.Fiber<A, E>) =>
+    Effect.gen(function* () {
+      yield* TestClock.adjust("2 minutes");
+      return fiber.pollUnsafe();
+    });
+
+  it.effect("fails when the guard ends before stock is ready, even once stock is ready", () =>
+    Effect.gen(function* () {
+      const fiber = yield* superviseUntilReady({
+        ready,
+        guardLost: Effect.void,
+        engineExited: Effect.never,
+        exitCode: () => null,
+      }).pipe(Effect.forkChild);
+      const exit = yield* settle(fiber);
+      expect(exit !== undefined && Exit.isFailure(exit)).toBe(true);
+      expect(String(exit)).toContain("guard process ended while T3 Code ran");
+    }),
+  );
+
+  it.effect("fails when stock exits before it is ready", () =>
+    Effect.gen(function* () {
+      const fiber = yield* superviseUntilReady({
+        ready,
+        guardLost: Effect.never,
+        engineExited: Effect.void,
+        exitCode: () => 1,
+      }).pipe(Effect.forkChild);
+      const exit = yield* settle(fiber);
+      expect(String(exit)).toContain("exited during first boot (code 1)");
+    }),
+  );
+
+  it.effect("ends with the readiness failure while the guard and stock both still run", () =>
+    Effect.gen(function* () {
+      const fiber = yield* superviseUntilReady({
+        ready: Effect.sleep("1 minute").pipe(
+          Effect.andThen(Effect.fail("did not start in time" as const)),
+        ),
+        guardLost: Effect.never,
+        engineExited: Effect.never,
+        exitCode: () => null,
+      }).pipe(Effect.forkChild);
+      const exit = yield* settle(fiber);
+      expect(exit !== undefined && Exit.isFailure(exit)).toBe(true);
+      expect(String(exit)).toContain("did not start in time");
+    }),
+  );
+});
+
+describe("startGuardedEngine", () => {
+  it.live("ends the guard when the engine cannot be started", () =>
+    Effect.gen(function* () {
+      const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+      const logPath = NodePath.join(dir, "first-boot.log");
+      // The log is opened exclusively, so an existing one fails the start after the guard runs.
+      NodeFS.writeFileSync(logPath, "");
+      let guard: ParentGuard | undefined;
+      const exit = yield* Effect.exit(
+        Effect.scoped(
+          startGuardedEngine({
+            platform,
+            systemRoot: HostProcess.Environment.defaultValue().SystemRoot,
+            executable: process.execPath,
+            args: ["-e", "setInterval(() => {}, 1 << 30)"],
+            cwd: dir,
+            env: {},
+            logPath,
+            stopInput: { timing: FIRST_BOOT_TIMING, forced: true },
+            state: { confirmed: true },
+            startGuard: async () => {
+              guard = await startParentGuard({ platform, systemRoot: undefined });
+              return guard;
+            },
+          }),
+        ),
+      );
+      expect(Exit.isFailure(exit)).toBe(true);
+      yield* Effect.promise(() => guard!.closed);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});
+
+/**
+ * A folder an engine works in. Windows can hold a process's folders for a moment after its job
+ * reports it gone, so its removal retries while they are busy.
+ */
+const engineFolder = Effect.acquireRelease(
+  Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "first-boot-engine-"))),
+  (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true, maxRetries: 10 })),
+);
+
+/** Whether `pid` names a process that has not exited. */
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Stand-in Windows launchers that start the engine, write its id to the log, and then misbehave:
+ * die or stall before reporting it, or report it and then pass on nothing more.
+ */
+const misbehavingLaunchers = {
+  "dies before reporting": "",
+  "stalls before reporting": "setInterval(() => {}, 1 << 30);",
+  "never passes on the stop or reports the exit":
+    "process.send({ moveToT3Launcher: { started: this.pid } }); setInterval(() => {}, 1 << 30);",
+};
+const launcherScript = (then: string) => [
+  "-e",
+  `process.once("message", (go) => require("node:child_process").spawn(go.command, go.args, { stdio: "ignore", detached: true }).on("spawn", function () { require("node:fs").writeSync(1, String(this.pid)); ${then || "process.exit(0);"} }));`,
+];
+
+describe("first boot on Windows when the launcher misbehaves", () => {
+  for (const [behaviour, then] of Object.entries(misbehavingLaunchers))
+    it.live.runIf(platform === "win32")(
+      `ends the engine, and confirms it, when the launcher ${behaviour}`,
+      () =>
+        Effect.gen(function* () {
+          const dir = yield* engineFolder;
+          const logPath = NodePath.join(dir, "first-boot.log");
+          const state = { confirmed: true };
+          let stopped: string | undefined;
+          yield* Effect.exit(
+            Effect.scoped(
+              Effect.andThen(
+                startGuardedEngine({
+                  platform,
+                  systemRoot: HostProcess.Environment.defaultValue().SystemRoot,
+                  executable: process.execPath,
+                  args: ["-e", "setInterval(() => {}, 1 << 30)"],
+                  cwd: dir,
+                  env: {},
+                  logPath,
+                  stopInput: {
+                    timing: { ...FIRST_BOOT_TIMING, stopWithin: Duration.millis(500) },
+                    forced: false,
+                  },
+                  stop: (engine, guard, input) =>
+                    stopEngine(engine, guard, input).pipe(
+                      Effect.tap((outcome) =>
+                        Effect.sync(() => {
+                          stopped = outcome;
+                        }),
+                      ),
+                    ),
+                  state,
+                  startGuard: () =>
+                    startParentGuard({
+                      platform,
+                      systemRoot: HostProcess.Environment.defaultValue().SystemRoot,
+                      launcher: launcherScript(then),
+                      answerWithinMs: 500,
+                    }),
+                }),
+                // A launcher that reported the start is stopped as first boot stops it.
+                Effect.void,
+              ),
+            ),
+          );
+          // The guard ended the job and saw it empty before the scope closed.
+          expect(stopped).toBe("ended");
+          expect(state.confirmed).toBe(true);
+          expect(alive(Number(NodeFS.readFileSync(logPath, "utf8")))).toBe(false);
+        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    );
+});
+
+describe("startGuardedEngine's one stop", () => {
+  it.live.each([
+    {
+      how: "is refused",
+      failing: Effect.fail(new MoveToT3Refusal({ detail: "stop refused", report: [] })),
+    },
+    { how: "dies", failing: Effect.die(new Error("stop died")) },
+  ])("keeps the boot-only state when the stop $how, and stops only once", ({ failing }) =>
+    Effect.gen(function* () {
+      const dir = yield* engineFolder;
+      const state = { confirmed: true };
+      let stops = 0;
+      yield* Effect.exit(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const { stop } = yield* startGuardedEngine({
+              platform,
+              systemRoot: HostProcess.Environment.defaultValue().SystemRoot,
+              executable: process.execPath,
+              args: ["-e", "setInterval(() => {}, 1 << 30)"],
+              cwd: dir,
+              env: {},
+              logPath: NodePath.join(dir, "first-boot.log"),
+              stopInput: { timing: FIRST_BOOT_TIMING, forced: false },
+              // Ends the engine, so nothing outlives the test, and then fails anyway.
+              stop: (_engine, guard) =>
+                Effect.suspend(() => {
+                  stops += 1;
+                  return Effect.andThen(
+                    Effect.promise(() => guard.terminate(30_000)),
+                    failing,
+                  );
+                }),
+              state,
+            });
+            expect(state.confirmed).toBe(false);
+            // The normal path stops it; closing the scope must not stop it again.
+            yield* Effect.exit(stop);
+          }),
+        ),
+      );
+      expect(stops).toBe(1);
+      expect(state.confirmed).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("startGuardedEngine's stop when its caller is interrupted", () => {
+  it.live("goes on, and is the one the scope's release waits for", () =>
+    Effect.gen(function* () {
+      const dir = yield* engineFolder;
+      const state = { confirmed: true };
+      const requested = yield* Deferred.make<void>();
+      const gate = yield* Deferred.make<void>();
+      let stops = 0;
+      const run = yield* Effect.forkChild(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const { stop } = yield* startGuardedEngine({
+              platform,
+              systemRoot: HostProcess.Environment.defaultValue().SystemRoot,
+              executable: process.execPath,
+              args: ["-e", "setInterval(() => {}, 1 << 30)"],
+              cwd: dir,
+              env: {},
+              logPath: NodePath.join(dir, "first-boot.log"),
+              stopInput: { timing: FIRST_BOOT_TIMING, forced: false },
+              // Asked once, then held until the caller has been interrupted.
+              stop: (_engine, guard) =>
+                Effect.gen(function* () {
+                  stops += 1;
+                  yield* Deferred.succeed(requested, undefined);
+                  yield* Deferred.await(gate);
+                  if (!(yield* Effect.promise(() => guard.terminate(30_000))))
+                    return yield* new MoveToT3Refusal({ detail: "not stopped", report: [] });
+                  return "ended" as const;
+                }),
+              state,
+            });
+            yield* stop;
+          }),
+        ),
+      );
+      yield* Deferred.await(requested);
+      const interrupting = yield* Effect.forkChild(Fiber.interrupt(run));
+      yield* Deferred.succeed(gate, undefined);
+      yield* Fiber.join(interrupting);
+      expect(stops).toBe(1);
+      expect(state.confirmed).toBe(true);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("stopEngine", () => {
+  it.live("calls a stop an exit only when the engine itself exits as stock does when stopped", () =>
+    Effect.gen(function* () {
+      for (const [code, outcome] of [
+        [130, "exited"],
+        [0, "ended"],
+        [17, "ended"],
+      ] as const) {
+        const guard = yield* Effect.promise(() =>
+          startParentGuard({
+            platform,
+            systemRoot: HostProcess.Environment.defaultValue().SystemRoot,
+          }),
+        );
+        const engine = yield* Effect.promise(() =>
+          guard.spawnEngine(
+            process.execPath,
+            ["-e", `process.on("message", () => process.exit(${code}))`],
+            { stdio: ["ignore", "ignore", "ignore", "ipc"] },
+          ),
+        );
+        expect(yield* stopEngine(engine, guard, { timing: FIRST_BOOT_TIMING, forced: false })).toBe(
+          outcome,
+        );
+        guard.disarm();
+      }
+    }),
+  );
+
+  it.live.skipIf(platform === "win32")(
+    "takes an engine killed by a signal for ended, not for exiting as stock does",
+    () =>
+      Effect.gen(function* () {
+        const guard = yield* Effect.promise(() =>
+          startParentGuard({ platform, systemRoot: undefined }),
+        );
+        const engine = yield* Effect.promise(() =>
+          guard.spawnEngine(
+            process.execPath,
+            ["-e", "process.on('message', () => process.kill(process.pid, 'SIGINT'))"],
+            { stdio: ["ignore", "ignore", "ignore", "ipc"] },
+          ),
+        );
+        expect(yield* stopEngine(engine, guard, { timing: FIRST_BOOT_TIMING, forced: false })).toBe(
+          "ended",
+        );
+        expect(yield* Effect.promise(() => engine.exited)).toEqual({
+          code: null,
+          signal: "SIGINT",
+        });
+        guard.disarm();
+      }),
+  );
+
+  it.live.skipIf(platform === "win32")(
+    "counts the launcher lost during the stop as the guard lost",
+    () =>
+      Effect.gen(function* () {
+        const guard = yield* Effect.promise(() =>
+          startParentGuard({ platform, systemRoot: undefined }),
+        );
+        const engine = yield* Effect.promise(() =>
+          guard.spawnEngine(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], {
+            stdio: ["ignore", "ignore", "ignore", "ipc"],
+          }),
+        );
+        let asked: () => void = () => {};
+        const requested = new Promise<void>((resolve) => {
+          asked = resolve;
+        });
+        const watched: GuardedEngine = {
+          ...engine,
+          send: (message) => {
+            engine.send(message);
+            asked();
+          },
+        };
+        const stopping = yield* Effect.forkChild(
+          Effect.exit(stopEngine(watched, guard, { timing: FIRST_BOOT_TIMING, forced: false })),
+        );
+        yield* Effect.promise(() => requested);
+        // The launcher goes right after the stop is asked for, before it says it is ending.
+        engine.child.kill("SIGKILL");
+        yield* Fiber.join(stopping);
+        expect(guard.ended()).toBe(true);
+      }),
+  );
+
+  it.live("names no process to end when the stop cannot be confirmed", () =>
+    Effect.gen(function* () {
+      const guard = yield* Effect.promise(() =>
+        startParentGuard({
+          platform,
+          systemRoot: HostProcess.Environment.defaultValue().SystemRoot,
+        }),
+      );
+      const engine = yield* Effect.promise(() =>
+        guard.spawnEngine(
+          process.execPath,
+          ["-e", "process.on('message', () => process.exit(130))"],
+          {
+            stdio: ["ignore", "ignore", "ignore", "ipc"],
+          },
+        ),
+      );
+      // The engine exits when asked, so its id may already belong to another process.
+      const unconfirmed: ParentGuard = { ...guard, terminate: () => Promise.resolve(false) };
+      const refused = yield* Effect.flip(
+        stopEngine(engine, unconfirmed, { timing: FIRST_BOOT_TIMING, forced: false }),
+      );
+      expect(refused.detail).toContain("could not be confirmed stopped");
+      expect(refused.detail).not.toContain(String(engine.pid));
+      expect(yield* Effect.promise(() => guard.terminate(30_000))).toBe(true);
+      guard.disarm();
+    }),
+  );
+});
+
+describe("withBootSettings while stock may still run", () => {
+  it.effect("keeps the boot-only settings and fails", () =>
+    Effect.gen(function* () {
+      const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+      const settingsPath = NodePath.join(dir, "settings.json");
+      NodeFS.writeFileSync(
+        settingsPath,
+        JSON.stringify({ providerInstances: { a: { driver: "codex" } } }),
+      );
+      const exit = yield* Effect.exit(
+        withBootSettings(
+          settingsPath,
+          () => Effect.void,
+          () => false,
+        ),
+      );
+      expect(String(exit)).toContain("could not be confirmed stopped");
+      expect(
+        JSON.parse(NodeFS.readFileSync(settingsPath, "utf8")).providerInstances.a.enabled,
+      ).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("networkWarning", () => {
+  it("names each project on one line, says when it could not tell, and is quiet otherwise", () => {
+    expect(networkWarning({ titles: [], complete: true })).toBeUndefined();
+    expect(networkWarning({ titles: [], complete: false })).toContain(
+      "could not tell which of your projects are on network drives",
+    );
+    expect(networkWarning({ titles: ["Team"], complete: false })).toContain(
+      "could not tell whether your other projects are on network drives",
+    );
+    const warning = networkWarning({ titles: ["Team\nFake line\u001b[2J"], complete: true })!;
+    expect(warning.split("\n")).toEqual([
+      "1 project is on a network drive, as far as the system says:",
+      "  Team\\u000aFake line\\u001b[2J",
+      expect.stringContaining("It changes nothing in them"),
+    ]);
+  });
+});
+
+describe("engineEnvironment", () => {
+  it("keeps Windows from looking for programs in a repository from the engine's start", () => {
+    const env = engineEnvironment({
+      platform: "win32",
+      stageDir: "C:\\t3\\.styal-move\\attempt",
+      tmpDir: "C:\\Temp\\styal-move-x",
+      systemRoot: "C:\\Windows",
+    });
+    expect(env.NoDefaultCurrentDirectoryInExePath).toBe("1");
+  });
 });

@@ -220,7 +220,7 @@ function decide(files, packages, full) {
       test_move_first_boot:
         files === null ||
         files.some((file) =>
-          /^(apps\/server\/src\/(moveToT3\/|cli\/moveToT3\.ts|policy\/ManagedPolicy\.ts|persistence\/)|packages\/shared\/src\/(cliRelease|managedPolicyFile|nodeSqliteClient|Net)\.ts|scripts\/move-to-t3\/|\.github\/(workflows\/fork-ci\.yml|scripts\/ci-changes\.cjs))/.test(
+          /^(apps\/server\/src\/(moveToT3\/|cli\/moveToT3\.ts|policy\/ManagedPolicy\.ts|persistence\/|bin\.ts)|packages\/shared\/src\/(cliRelease|managedPolicyFile|nodeSqliteClient|Net)\.ts|scripts\/(move-to-t3\/|verify-move-engine-launcher\.mjs)|\.github\/(workflows\/fork-ci\.yml|scripts\/ci-changes\.cjs))/.test(
             file,
           ),
         ),

@@ -94,7 +94,9 @@ describe("fork CI change gates", () => {
     for (const file of [
       "apps/server/src/moveToT3/firstBoot.ts",
       "apps/server/src/cli/moveToT3.ts",
+      "apps/server/src/bin.ts",
       "packages/shared/src/cliRelease.ts",
+      "scripts/verify-move-engine-launcher.mjs",
       ".github/scripts/ci-changes.cjs",
     ])
       expect(gates([file]).test_move_first_boot).toBe(true);

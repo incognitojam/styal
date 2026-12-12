@@ -25,6 +25,8 @@ import * as NodeServices from "../nodeServices.ts";
 import { runAllMigrations } from "../persistence/ForkMigrations.ts";
 import { STOCK_ENGINE_ASSETS, STOCK_ENGINE_SOURCES, obtainStockEngine } from "./engine.ts";
 import { FIRST_BOOT_TIMING, STAGE_COMPLETE_FILE, firstBootStock } from "./firstBoot.ts";
+import type { GuardedEngine, ParentGuard } from "./parentGuard.ts";
+import { MoveToT3Refusal } from "./refusal.ts";
 import { stageMoveToT3 } from "./stage.ts";
 
 const at = "2026-01-01T00:00:00.000Z";
@@ -261,7 +263,7 @@ const live = process.env.STYAL_MOVE_TO_T3_LIVE === "1";
 
 describe("first boot on the published stock engine", () => {
   it.live.runIf(live)(
-    "boots a converted home, stops it gracefully and by force, and touches nothing outside staging",
+    "boots a converted home, stops it on request and by ending it, and touches nothing outside staging",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -330,7 +332,7 @@ describe("first boot on the published stock engine", () => {
               t3Home,
               allowSettleScripts: true,
               rehearsal: false,
-              attempt: forcedStop ? "forced" : "graceful",
+              attempt: forcedStop ? "ended" : "exited",
               platform,
               log: () => {},
             }),
@@ -354,16 +356,19 @@ describe("first boot on the published stock engine", () => {
             },
             // Stands in for a share: the fixture repository, its worktree and checkpoints count
             // as on a network drive, which the boot warns about and goes on with.
-            findNetworkPaths: (paths) => paths.filter((path) => path.startsWith(home.decoy)),
+            findNetworkPaths: (paths) => ({
+              paths: paths.filter((path) => path.startsWith(home.decoy)),
+              complete: true,
+            }),
             log: (line) => lines.push(line),
           });
 
           expect(lines.join("\n")).toContain(
-            "1 project is on a network drive:\n  Fixture project\nWhile T3 Code checks your data it will read their folders",
+            "1 project is on a network drive, as far as the system says:\n  Fixture project\nWhile T3 Code checks your data it reads project folders",
           );
           expect(result.projectsOnNetworkDrives).toBe(1);
           expect(NodeFS.existsSync(NodePath.join(stageDir, "move-report.txt"))).toBe(false);
-          expect(result.stop).toBe(forcedStop ? "forced" : "graceful");
+          expect(result.stop).toBe(forcedStop ? "ended" : "exited");
           expect(result.threadsSettledAtFirstBoot).toBe(1);
           expect(result.counts).toEqual({ projects: 1, threads: 3, messages: 0, turnItems: 0 });
           expect(
@@ -430,6 +435,79 @@ describe("first boot on the published stock engine", () => {
           expect(NodeFS.existsSync(home.calls)).toBe(false);
           expect(outside()).toEqual(before);
         }
+
+        // A stop that cannot be confirmed: the staging copy keeps its boot-only settings and the
+        // private temporary folder, and no marker appears.
+        const unconfirmed = yield* Effect.promise(() =>
+          stageMoveToT3({
+            styalHome: home.styalHome,
+            otherStyalHomes: [],
+            t3Home,
+            allowSettleScripts: true,
+            rehearsal: false,
+            attempt: "unconfirmed",
+            platform,
+            log: () => {},
+          }),
+        );
+        // Its own parent, short enough for stock's sockets, so cleanup touches no other move's.
+        const ownTemp = NodeFS.mkdtempSync(
+          NodePath.join(windows ? NodeOS.tmpdir() : "/tmp", "smv-"),
+        );
+        const lines: string[] = [];
+        let engine: GuardedEngine | undefined;
+        let guard: ParentGuard | undefined;
+        let ended = false;
+        const exit = yield* Effect.exit(
+          firstBootStock({
+            stageDir: unconfirmed.stageDir,
+            temporaryParent: ownTemp,
+            archive,
+            asset,
+            platform,
+            environment: moverEnvironment,
+            protectedValues: unconfirmed.protectedValues,
+            timing: {
+              ...FIRST_BOOT_TIMING,
+              poll: Duration.millis(500),
+              stableFor: Duration.seconds(3),
+              settleAtLeast: Duration.seconds(5),
+            },
+            stop: (started, startedGuard) => {
+              engine = started;
+              guard = startedGuard;
+              return Effect.fail(new MoveToT3Refusal({ detail: "stop not confirmed", report: [] }));
+            },
+            log: (line) => lines.push(line),
+          }),
+        );
+        const enginePid = Number(/as process (\d+) /.exec(lines.join("\n"))?.[1]);
+        const keptTemp = /temporary folder, which it may still use: (.+)$/mu.exec(
+          lines.join("\n"),
+        )?.[1];
+        try {
+          // Stock's own id, not its launcher's.
+          expect(enginePid).toBe(engine?.pid);
+          expect(String(exit)).toContain("could not be confirmed stopped");
+          expect(NodeFS.existsSync(NodePath.join(unconfirmed.stageDir, STAGE_COMPLETE_FILE))).toBe(
+            false,
+          );
+          const left = JSON.parse(
+            NodeFS.readFileSync(NodePath.join(unconfirmed.userdataDir, "settings.json"), "utf8"),
+          );
+          expect(left.providerInstances["codex-work"]).toEqual({ driver: "codex", enabled: false });
+          expect(NodePath.dirname(keptTemp ?? "")).toBe(ownTemp);
+          expect(NodeFS.existsSync(keptTemp!)).toBe(true);
+        } finally {
+          // Ended through the guard it ran under, which confirms nothing is left before the
+          // folders it used go.
+          ended = guard !== undefined && (yield* Effect.promise(() => guard!.terminate(30_000)));
+          if (ended) {
+            guard!.disarm();
+            NodeFS.rmSync(ownTemp, { recursive: true, force: true });
+          }
+        }
+        expect(ended).toBe(true);
       }).pipe(
         Effect.scoped,
         Effect.provide([NodeServices.layer, FetchHttpClient.layer, NetService.layer]),
