@@ -414,6 +414,21 @@ describe("runMoveToT3", () => {
             ["marker-written", "switch-journaled", "set-aside", "moved-in"].includes(killAfter),
           );
 
+          if (killAfter === "moved-in") {
+            const work = NodePath.join(homes.dest, "new-work.txt");
+            NodeFS.writeFileSync(work, "new work");
+            const lock = new NodeSqlite.DatabaseSync(
+              NodePath.join(homes.styalHome, "userdata", "server-owner.sqlite"),
+            );
+            lock.exec("BEGIN EXCLUSIVE");
+            const refused = yield* move(homes, service);
+            lock.close();
+            expect(failure(refused)).toContain("styal is running");
+            expect(service.state.calls).toEqual(["suspend"]);
+            expect(marked(homes)).toBe(true);
+            expect(journalOf(homes)?.phase).toBe("switching");
+            expect(NodeFS.readFileSync(work, "utf8")).toBe("new work");
+          }
           if (recovery === "undo") {
             expect(failure(yield* move(homes, service, { undo: true }))).toBe("");
             expectAsBefore(homes, before, service);

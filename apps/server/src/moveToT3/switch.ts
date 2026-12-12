@@ -458,13 +458,13 @@ const unknownLayout = (paths: HomePaths, folders: Folders) =>
 const RETURNED_FILE = "returned-from-t3.json";
 
 /**
- * Whether an interrupted switch is finished rather than rolled back: only once T3 Code's own
+ * An interrupted switch can be finished only once T3 Code's own
  * data has been set aside, or the staged data is already in place.
  */
-export const switchResumes = (styalHome: string, journal: Journal) => {
-  if (journal.folders === undefined) return false;
+export const resumableLayout = (styalHome: string, journal: Journal) => {
+  if (journal.folders === undefined) return undefined;
   const layout = layoutOf(homePaths(styalHome, journal), journal.folders);
-  return layout === "aside" || layout === "moved";
+  return layout === "aside" || layout === "moved" ? layout : undefined;
 };
 
 /** A step of the move or its undo has finished; tests stop the move here as a kill would. */
@@ -486,7 +486,7 @@ export type MoveStep =
 /**
  * Checks T3 Code is not running on either folder, counts its threads, records the folders, marks
  * styal's home, and renames until T3 Code's `userdata` is the staged one. A resumed switch (see
- * `switchResumes`) checks the staged data again first.
+ * `resumableLayout`) checks the staged data again first.
  */
 export const switchIn = Effect.fn("moveToT3.switchIn")(function* (input: {
   readonly styalHome: string;
@@ -544,7 +544,7 @@ export const switchIn = Effect.fn("moveToT3.switchIn")(function* (input: {
     yield* writeJournal(input.styalHome, journal);
     yield* input.step("switch-journaled");
   } else {
-    if (!switchResumes(input.styalHome, journal))
+    if (!resumableLayout(input.styalHome, journal))
       return yield* unknownLayout(paths, journal.folders);
     if (identity(paths.staged) !== undefined) yield* verifyStage(journal.stageDir);
     yield* writeMarker(paths, journal, journal.folders);

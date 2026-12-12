@@ -41,7 +41,7 @@ import {
   refuseUpdateTrial,
   switchIn,
   switchOut,
-  switchResumes,
+  resumableLayout,
   verifyStage,
   writeJournal,
 } from "../moveToT3/switch.ts";
@@ -330,23 +330,27 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
       return yield* refusal(
         `This styal home was already moved to T3 Code in ${existing.t3Home}. To go back to styal, run \`styal move-to-t3 --undo\`.`,
       );
-    if (existing.phase === "switching" && !input.undo && switchResumes(styalHome, existing)) {
-      yield* orRollBack(
-        Effect.scoped(
-          Effect.gen(function* () {
-            yield* lockStyalHome(homes);
-            yield* refuseUpdateTrial(styalHome, "styal");
-            yield* switchIn({
-              styalHome,
-              journal: existing,
-              platform,
-              setAsideT3Data: input.setAsideT3Data,
-              checkT3: checkT3(t3Home),
-              step,
-            });
-          }),
-        ),
+    const layout =
+      existing.phase === "switching" && !input.undo
+        ? resumableLayout(styalHome, existing)
+        : undefined;
+    if (layout !== undefined) {
+      const finish = Effect.scoped(
+        Effect.gen(function* () {
+          yield* lockStyalHome(homes);
+          yield* refuseUpdateTrial(styalHome, "styal");
+          yield* switchIn({
+            styalHome,
+            journal: existing,
+            platform,
+            setAsideT3Data: input.setAsideT3Data,
+            checkT3: checkT3(t3Home),
+            step,
+          });
+        }),
       );
+      // Once moved in, T3 Code may have saved new work. Only an explicit undo may move it out.
+      yield* layout === "moved" ? finish : orRollBack(finish);
       return yield* Console.log(
         `An interrupted move was finished. styal's data is now T3 Code's in ${existing.t3Home}; styal's own copy is unchanged. To go back, run \`styal move-to-t3 --undo\`.`,
       );
