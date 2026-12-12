@@ -32,23 +32,18 @@ import { MoveToT3Failed, MoveToT3Refusal } from "../moveToT3/refusal.ts";
 import { stageMoveToT3 } from "../moveToT3/stage.ts";
 import {
   type Journal,
-  type OpenFileProbe,
   type StepHook,
   checkExistingT3Data,
-  createJournal,
   holdMoverLock,
-  holdSourceFence,
-  holdSourceMoverLock,
-  homeIdentity,
   homePaths,
-  lockFolder,
-  markedBy,
   readJournal,
+  refuseT3Running,
   refuseUpdateTrial,
   switchIn,
   switchOut,
   switchResumes,
   verifyStage,
+  writeJournal,
 } from "../moveToT3/switch.ts";
 import { refuseT3Service } from "../moveToT3/t3Service.ts";
 import { expandHomePath, resolveBaseDir } from "../os-jank.ts";
@@ -114,8 +109,6 @@ const lockStyalHome = (homes: Homes) => {
       ),
     );
   return ServerOwnership.holdStoppedHomeLock(homes.runtimeStatePath).pipe(
-    // Then no styal command has the database open either, and none opens it until the scope ends.
-    Effect.andThen(holdSourceFence(homes.stateDir)),
     Effect.provide(ProcessRunner.layer),
     Effect.catchTags({
       ServerAlreadyRunningError: () => stopped(`styal is running on ${homes.styalHome}.`),
@@ -213,20 +206,16 @@ export const runMoveToT3Stage = Effect.fn("cli.moveToT3.stageOnly")(function* (i
   readonly obtainEngine: ObtainEngine;
 }) {
   const homes = yield* resolveHomes(input);
-  const refuseMoved = Effect.gen(function* () {
-    if (
-      (yield* readJournal(homes.styalHome)) !== undefined ||
-      NodeFS.existsSync(NodePath.join(homes.stateDir, MOVED_MARKER_FILE))
-    )
-      return yield* refusal(
-        `This styal home is being moved, or was moved, to T3 Code, so it is not staged again. To go back to styal first, run \`styal move-to-t3 --undo\`.`,
-      );
-  });
-  yield* refuseMoved;
+  if (
+    (yield* readJournal(homes.styalHome)) !== undefined ||
+    NodeFS.existsSync(NodePath.join(homes.stateDir, MOVED_MARKER_FILE))
+  )
+    return yield* refusal(
+      `This styal home is being moved, or was moved, to T3 Code, so it is not staged again. To go back to styal first, run \`styal move-to-t3 --undo\`.`,
+    );
   // Preflight: the engine is fetched and checked while styal may still be running.
   const stage = yield* prepareStage(homes, input);
   yield* lockStyalHome(homes);
-  yield* refuseMoved;
   const result = yield* stage(yield* newStageDir(homes));
   return { ...result, moveRoot: homes.moveRoot };
 }, Effect.scoped);
@@ -248,8 +237,6 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
     homes: Homes,
   ) => Effect.Effect<(stageDir: string) => Effect.Effect<unknown, SE, SR>, E, R>;
   readonly step?: StepHook;
-  /** Where the check for programs holding T3 Code's data looks; tests point it at fakes. */
-  readonly openFiles?: OpenFileProbe;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -279,8 +266,6 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
       Effect.provideService(FileSystem.FileSystem, fs),
       Effect.provideService(Path.Path, path),
     );
-  const refuseUpdateTrials = (t3Home: string) =>
-    Effect.all([refuseUpdateTrial(styalHome, "styal"), checkT3(t3Home)], { discard: true });
   const switchBack = (journal: Journal) =>
     switchOut({
       styalHome,
@@ -289,17 +274,9 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
       checkT3: checkT3(journal.t3Home),
       resumeService: resume(journal),
       step,
-      ...(input.openFiles === undefined ? {} : { openFiles: input.openFiles }),
     });
-  const afterRollBack = (result: {
-    readonly serviceResumed: boolean;
-    readonly movedByAnother: boolean;
-  }) =>
-    result.movedByAnother
-      ? ", except that another move, from another styal home linked to the same data, has moved it meanwhile; its background service stays off"
-      : result.serviceResumed
-        ? " and its background service is on again"
-        : "";
+  const afterRollBack = (result: { readonly serviceResumed: boolean }) =>
+    result.serviceResumed ? " and its background service is on again" : "";
   /** A kill leaves the journal for the next run; any other failure rolls back now. */
   const orRollBack = <A, E2, R2>(run: Effect.Effect<A, E2, R2>) =>
     run.pipe(
@@ -330,8 +307,8 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
       ),
     );
 
-  const found = yield* readJournal(styalHome);
-  const t3Home = found?.t3Home ?? homes.t3Home;
+  const existing = yield* readJournal(styalHome);
+  const t3Home = existing?.t3Home ?? homes.t3Home;
   if (Option.isSome(input.t3Home) && homes.t3Home !== t3Home)
     return yield* refusal(
       `This styal home's move went to ${t3Home}, not ${input.t3Home.value}. Rerun without --t3-home.`,
@@ -353,23 +330,7 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
 
   // Held until this run ends: one mover per T3 Code home, and none while another recovers.
   yield* holdMoverLock(t3Home);
-  // And one per styal data, whichever styal home linked to it the move runs from.
-  yield* holdSourceMoverLock(homes.stateDir);
-  const existing = yield* readJournal(styalHome);
-  // Started meanwhile by a mover for another T3 Code home, which holds its own lock.
-  if (existing !== undefined && existing.t3Home !== t3Home)
-    return yield* refusal(
-      `Another \`styal move-to-t3\` is moving this styal home to ${existing.t3Home}. Nothing changed.`,
-    );
   if (existing !== undefined) {
-    // A journal copied along with its styal home would otherwise rename the original's folders.
-    if (
-      existing.source !== homeIdentity(homes.stateDir) ||
-      existing.t3HomeId !== homeIdentity(t3Home)
-    )
-      return yield* refusal(
-        `The move's journal in ${styalHome} was written for other folders than ${homes.stateDir} and ${t3Home} are now: it was copied along with this styal home, or one of the homes was replaced since. The move changes nothing rather than guess; run it on the styal home the move started from.`,
-      );
     if (existing.phase === "moved" && !input.undo)
       return yield* refusal(
         `This styal home was already moved to T3 Code in ${existing.t3Home}. To go back to styal, run \`styal move-to-t3 --undo\`.`,
@@ -387,7 +348,6 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
               setAsideT3Data: input.setAsideT3Data,
               checkT3: checkT3(t3Home),
               step,
-              ...(input.openFiles === undefined ? {} : { openFiles: input.openFiles }),
             });
           }),
         ),
@@ -410,13 +370,12 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
   const markerPath = path.join(homes.stateDir, MOVED_MARKER_FILE);
   if (yield* fs.exists(markerPath))
     return yield* refusal(
-      `${markerPath} says this data was moved to T3 Code, but this styal home has no journal of that move: another styal home linked to the same data moved it, or the journal was lost. The move changes nothing rather than guess.`,
+      `${markerPath} says this data was moved to T3 Code, but this styal home has no journal of that move. The move changes nothing rather than guess.`,
     );
   // Preflight while styal still runs, without writing to T3 Code's home: the switch checks again.
-  const t3Userdata = path.join(t3Home, "userdata");
-  if (yield* fs.exists(path.join(t3Userdata, "server-owner.sqlite")))
-    yield* Effect.scoped(lockFolder(t3Userdata, platform));
-  yield* refuseUpdateTrials(t3Home);
+  yield* refuseT3Running(path.join(t3Home, "userdata"));
+  yield* refuseUpdateTrial(styalHome, "styal");
+  yield* checkT3(t3Home);
   yield* checkExistingT3Data(t3Home, input.setAsideT3Data);
   const stage = yield* input.prepare(homes);
   const serviceFound = yield* service.snapshot.pipe(Effect.mapError(serviceRefusal("check")));
@@ -424,11 +383,9 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
     phase: "stopping",
     t3Home,
     stageDir: yield* newStageDir(homes),
-    source: homeIdentity(homes.stateDir),
-    t3HomeId: homeIdentity(t3Home),
     service: serviceFound ?? null,
   };
-  yield* createJournal(styalHome, journal);
+  yield* writeJournal(styalHome, journal);
   yield* step("journal-written");
 
   const switched = yield* orRollBack(
@@ -438,12 +395,6 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
           yield* service.suspend(journal.service).pipe(Effect.mapError(serviceRefusal("stop")));
         yield* step("service-suspended");
         yield* lockStyalHome(homes);
-        // Under the CLI lock: another styal home linked to the same data may have moved it.
-        if (markedBy(homePaths(styalHome, journal).marker) !== undefined)
-          return yield* refusal(
-            "Another `styal move-to-t3`, run from another styal home linked to the same data, moved this data meanwhile. Nothing more was changed. Undo that move from the styal home it was run from first.",
-          );
-        yield* refuseUpdateTrials(t3Home);
         yield* stage(journal.stageDir);
         yield* step("staged");
         yield* verifyStage(journal.stageDir);
@@ -454,7 +405,6 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
           setAsideT3Data: input.setAsideT3Data,
           checkT3: checkT3(t3Home),
           step,
-          ...(input.openFiles === undefined ? {} : { openFiles: input.openFiles }),
         });
       }),
     ),

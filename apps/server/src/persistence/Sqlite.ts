@@ -11,7 +11,7 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { hasPendingAllMigrations, runAllMigrations } from "./ForkMigrations.ts";
 import { initializeV2Database } from "./initializeV2Database.ts";
 import * as ServerConfig from "../config.ts";
-import { holdMoveFence } from "../moveToT3/marker.ts";
+import { refuseMovedHome } from "../moveToT3/marker.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 
 const WAL_SIZE_LIMIT_BYTES = 128 * 1024 * 1024;
@@ -168,8 +168,8 @@ const makeLayerConfig = <E, R>(
   Layer.unwrap(
     Effect.gen(function* () {
       const { stateDir, dbPath } = yield* ServerConfig.ServerConfig;
-      // Every server and CLI command opens the database here; a server holds its lock by now.
-      yield* holdMoveFence(stateDir);
+      // Every server and CLI command opens the database here.
+      yield* refuseMovedHome(stateDir);
       yield* initializeV2Database(dbPath);
       return fromPath(dbPath);
     }),
