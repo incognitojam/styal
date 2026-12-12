@@ -339,14 +339,15 @@ describe("startParentGuard", () => {
           stdio: ["ignore", "ignore", "ignore"],
         });
         expect(await told.terminate(30_000)).toBe(true);
-        await Promise.allSettled([starting]);
+        // It never started the engine.
+        await expect(starting).rejects.toThrow("it was stopped first");
         // The mover's channel closing at the same moment.
         const lost = await startParentGuard({ platform, systemRoot });
         const losing = lost.spawnEngine(process.execPath, idle, {
           stdio: ["ignore", "ignore", "ignore"],
         });
         lost.disarm();
-        await Promise.allSettled([losing]);
+        await expect(losing).rejects.toThrow();
         await lost.closed;
         expect(await lost.terminate(30_000)).toBe(true);
       }),
@@ -374,6 +375,45 @@ describe("startParentGuard", () => {
         // Closes only once the engine and its child, which hold the pipe too, have exited.
         await closed;
         expect(await guard.terminate(30_000)).toBe(true);
+      }),
+  );
+
+  it.live.skipIf(platform === "win32")(
+    "ends the group when its children's exits are never heard, once the deadline passes",
+    () =>
+      Effect.promise(async () => {
+        // The launcher never hears its children exit, as if each were slow to go.
+        const guard = await startParentGuard({
+          platform,
+          systemRoot,
+          launcher: [
+            "-e",
+            `const childProcess = require("node:child_process");
+const spawn = childProcess.spawn;
+childProcess.spawn = (...args) => {
+  const child = spawn(...args);
+  const emit = child.emit.bind(child);
+  child.emit = (event, ...rest) => (event === "exit" ? false : emit(event, ...rest));
+  return child;
+};
+(${engineLauncher.toString()})(require)`,
+          ],
+        });
+        // The engine's child, in its group, runs until the group is signalled.
+        const engine = await guard.spawnEngine(
+          process.execPath,
+          [
+            "-e",
+            'require("node:child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], { stdio: ["ignore", "inherit", "ignore"] }).on("spawn", () => process.stdout.write("child\\n")); setInterval(() => {}, 1 << 30)',
+          ],
+          { stdio: ["ignore", "pipe", "ignore"] },
+        );
+        const output = engine.child.stdout!;
+        const closed = new Promise((resolve) => output.on("end", resolve));
+        await new Promise((resolve) => output.once("data", resolve));
+        output.resume();
+        expect(await guard.terminate(30_000)).toBe(true);
+        await closed;
       }),
   );
 

@@ -17,7 +17,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as TestClock from "effect/testing/TestClock";
 import { expect } from "vite-plus/test";
 
-import { type ParentGuard, startParentGuard } from "./parentGuard.ts";
+import { type GuardedEngine, type ParentGuard, startParentGuard } from "./parentGuard.ts";
 import { MoveToT3Refusal } from "./refusal.ts";
 
 import * as NodeServices from "../nodeServices.ts";
@@ -661,6 +661,40 @@ describe("stopEngine", () => {
           signal: "SIGINT",
         });
         guard.disarm();
+      }),
+  );
+
+  it.live.skipIf(platform === "win32")(
+    "counts the launcher lost during the stop as the guard lost",
+    () =>
+      Effect.gen(function* () {
+        const guard = yield* Effect.promise(() =>
+          startParentGuard({ platform, systemRoot: undefined }),
+        );
+        const engine = yield* Effect.promise(() =>
+          guard.spawnEngine(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], {
+            stdio: ["ignore", "ignore", "ignore", "ipc"],
+          }),
+        );
+        let asked: () => void = () => {};
+        const requested = new Promise<void>((resolve) => {
+          asked = resolve;
+        });
+        const watched: GuardedEngine = {
+          ...engine,
+          send: (message) => {
+            engine.send(message);
+            asked();
+          },
+        };
+        const stopping = yield* Effect.forkChild(
+          Effect.exit(stopEngine(watched, guard, { timing: FIRST_BOOT_TIMING, forced: false })),
+        );
+        yield* Effect.promise(() => requested);
+        // The launcher goes right after the stop is asked for, before it says it is ending.
+        engine.child.kill("SIGKILL");
+        yield* Fiber.join(stopping);
+        expect(guard.ended()).toBe(true);
       }),
   );
 

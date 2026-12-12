@@ -169,6 +169,7 @@ const launch = (
     readonly watch?: ReadonlyArray<string>;
   },
   answerWithinMs: number,
+  onEnding: () => void = () => {},
 ): Promise<GuardedEngine> => {
   let failure = "its launcher did not report it started";
   child.on("error", (error) => {
@@ -188,6 +189,7 @@ const launch = (
     if (report?.started !== undefined) started(report.started);
     if (report?.failed !== undefined) failure = report.failed;
     if (report?.exited !== undefined) reportExit(report.exited);
+    if (report?.ending === true) onEnding();
   });
   void gone.then(() => {
     started(undefined);
@@ -217,6 +219,9 @@ const launch = (
 function startPosixGuard(launcher: ReadonlyArray<string>, answerWithinMs: number): ParentGuard {
   let supervisor: NodeChildProcess.ChildProcess | undefined;
   let released = false;
+  // The launcher said it was ending the group: its exit after that is not a loss.
+  let ending = false;
+  let lostIt = false;
   let supervising = false;
   let supervisorGone: Promise<void> = Promise.resolve();
   let resolveLost: () => void = () => {};
@@ -236,15 +241,19 @@ function startPosixGuard(launcher: ReadonlyArray<string>, answerWithinMs: number
       supervisorGone = goneOf(child);
       void supervisorGone.then(() => {
         supervising = false;
-        if (!released) resolveLost();
+        if (!ending && !released) {
+          lostIt = true;
+          resolveLost();
+        }
         resolveClosed();
       });
-      return launch(child, { command, args, watch: launcher }, answerWithinMs);
+      return launch(child, { command, args, watch: launcher }, answerWithinMs, () => {
+        ending = true;
+      });
     },
     terminate: (withinMs) => {
       const child = supervisor;
       if (child === undefined) return Promise.resolve(true);
-      released = true;
       const pgid = child.pid!;
       // With the supervisor gone, the group can only be found to be empty, never ended.
       if (!supervising)
@@ -271,7 +280,7 @@ function startPosixGuard(launcher: ReadonlyArray<string>, answerWithinMs: number
       released = true;
       resolveClosed();
     },
-    ended: () => supervisor !== undefined && !supervising && !released,
+    ended: () => lostIt,
     lost,
     closed,
   };
@@ -313,7 +322,10 @@ export function engineLauncher(require: NodeJS.Require): void {
       child.once("exit", () => resolve());
     });
   const within = (promise: Promise<unknown>, ms: number) =>
-    Promise.race([promise, new Promise((resolve) => setTimeout(resolve, ms))]);
+    Promise.race([
+      promise.then(() => true),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), ms)),
+    ]);
   // A watcher in the group: if the launcher that started it goes, it ends the group.
   if (process.env.T3_MOVE_LAUNCHER_WATCH === "1") {
     ignoreEndings();
@@ -340,6 +352,8 @@ export function engineLauncher(require: NodeJS.Require): void {
       process.on("message", (message: NodeChildProcess.Serializable) => {
         const control = (message as { moveToT3Launcher?: unknown } | null)?.moveToT3Launcher;
         if (control === "end") {
+          // Said before anything is ended, so a launcher lost after it was told reads as such.
+          report({ ending: true });
           if (endGroup) endGroup(0);
           else stopping = true;
           return;
@@ -388,7 +402,7 @@ export function engineLauncher(require: NodeJS.Require): void {
         // Reaps the engine and then the watcher, so the group is left with no one else's zombies,
         // then signals what is left of it, this launcher included, from inside. The watcher stays
         // until the engine is reaped, so until then another member would end the group; each wait
-        // has a deadline, and the group is signalled when it passes regardless.
+        // has a deadline, and the group is signalled when it passes.
         endGroup = (graceMs) => {
           if (ending) return;
           ending = true;
@@ -398,7 +412,8 @@ export function engineLauncher(require: NodeJS.Require): void {
               await within(exitOf(child), graceMs);
             }
             child.kill("SIGKILL");
-            await within(exitOf(child), 5_000);
+            // Unreaped in time: ended with the group while the watcher still stands by.
+            if (!(await within(exitOf(child), 5_000))) return process.kill(0, "SIGKILL");
             groupWatcher.kill("SIGKILL");
             await within(exitOf(groupWatcher), 5_000);
             process.kill(0, "SIGKILL");
@@ -427,6 +442,7 @@ interface LauncherReport {
   readonly started?: number;
   readonly failed?: string;
   readonly exited?: EngineExit;
+  readonly ending?: boolean;
 }
 
 /**
