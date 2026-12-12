@@ -181,11 +181,11 @@ const tree = (dir: string, ...skip: ReadonlyArray<string>): Record<string, strin
       )
       .toSorted(([a], [b]) => a.localeCompare(b)),
   );
-/** The mover's lock against styal commands: empty, and left in place like stock's own lock. */
-const FENCE = `userdata/${MOVE_FENCE_FILE}`;
+/** The mover's locks in styal's data: empty, and left in place like stock's own lock. */
+const LOCKS = [`userdata/${MOVE_FENCE_FILE}`, "userdata/move-to-t3.mover.lock"];
 const MARKER = `userdata/${MOVED_MARKER_FILE}`;
 const snapshot = (homes: Homes) => ({
-  styal: tree(homes.styalHome, FENCE),
+  styal: tree(homes.styalHome, ...LOCKS),
   t3: tree(homes.t3Home, ".styal-move"),
 });
 
@@ -311,7 +311,7 @@ const expectMoved = (homes: Homes, before: ReturnType<typeof snapshot>) => {
   const stageDir = stageDirOf(homes);
   expect(NodeFS.existsSync(NodePath.join(stageDir, "userdata"))).toBe(false);
   expect(NodeFS.existsSync(NodePath.join(homes.dest, "statev2.sqlite"))).toBe(true);
-  expect(tree(homes.styalHome, MARKER, JOURNAL_FILE, FENCE)).toEqual(before.styal);
+  expect(tree(homes.styalHome, MARKER, JOURNAL_FILE, ...LOCKS)).toEqual(before.styal);
   expect(marked(homes)).toBe(true);
   expect(journalOf(homes)?.phase).toBe("moved");
   // Everything else under the T3 Code home is untouched.
@@ -577,7 +577,7 @@ describe("runMoveToT3", () => {
         expect(
           NodeFS.readFileSync(NodePath.join(homes.t3Home, appeared, "fresh.txt"), "utf8"),
         ).toBe("T3 Code started here");
-        expect(tree(homes.styalHome, FENCE)).toEqual(before.styal);
+        expect(tree(homes.styalHome, ...LOCKS)).toEqual(before.styal);
         expect(tree(homes.t3Home, ".styal-move", appeared)).toEqual(before.t3);
         expect(journalOf(homes)).toBeUndefined();
       }
@@ -656,7 +656,7 @@ describe("runMoveToT3", () => {
         expect(
           NodeFS.readFileSync(NodePath.join(homes.t3Home, appeared, "written-by-t3.txt"), "utf8"),
         ).toBe("T3 Code wrote this");
-        expect(tree(homes.styalHome, FENCE)).toEqual(before.styal);
+        expect(tree(homes.styalHome, ...LOCKS)).toEqual(before.styal);
         expect(tree(homes.t3Home, ".styal-move", appeared)).toEqual(before.t3);
         expect(service.state.on).toBe(true);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
@@ -743,17 +743,14 @@ describe("runMoveToT3", () => {
         expect(NodeFS.existsSync(NodePath.join(homes.t3Home, appeared, "written-by-t3.txt"))).toBe(
           true,
         );
-        expect(tree(homes.styalHome, FENCE)).toEqual(before.styal);
+        expect(tree(homes.styalHome, ...LOCKS)).toEqual(before.styal);
         expect(tree(homes.t3Home, ".styal-move", appeared)).toEqual(before.t3);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.live.each([
-    ["move", "moved-in"],
-    ["undo", "set-aside-returned"],
-  ] as const)(
-    "a %s killed after %s cannot leave a T3 Code that opened its lock file before it writing into other data",
-    ([direction, killAfter]) =>
+  it.live.each(["move", "undo"] as const)(
+    "a %s killed between its renames leaves a T3 Code that opened its lock file before writing only into its own data",
+    (direction) =>
       Effect.gen(function* () {
         const homes = yield* makeHomes(1);
         const service = fakeService();
@@ -762,12 +759,18 @@ describe("runMoveToT3", () => {
         const opened = tree(homes.dest);
         const standIn = yield* startStandIn(homes.dest, true);
         yield* Effect.addFinalizer(() => Effect.promise(async () => void standIn.send("exit")));
-        yield* move(homes, service, {
+        const killed = yield* move(homes, service, {
           undo: direction === "undo",
           setAsideT3Data: true,
-          killAfter,
+          killAfter: direction === "move" ? "set-aside" : "moved-out",
         });
-        // Before any recovery runs, it takes its lock and writes by name.
+        expect(Exit.isFailure(killed) && Cause.hasInterruptsOnly(killed.cause)).toBe(true);
+        // Recovery finds the folder it opened held, puts it back and refuses.
+        const recovered = yield* move(homes, service, {
+          undo: direction === "undo",
+          setAsideT3Data: true,
+        });
+        expect(failure(recovered)).toContain("has a file open");
         expect(tree(homes.dest)).toEqual(opened);
         expect(yield* Effect.promise(() => standIn.send("go"))).toBe("acquired");
         expect(yield* Effect.promise(() => standIn.send("write"))).toBe("written");
@@ -800,35 +803,42 @@ describe("runMoveToT3", () => {
       // Put back where it was, with that thread.
       expect(NodeFS.existsSync(NodePath.join(homes.dest, "statev2.sqlite"))).toBe(true);
       expect(NodeFS.existsSync(setAside())).toBe(false);
-      expect(tree(homes.styalHome, FENCE)).toEqual(before.styal);
+      expect(tree(homes.styalHome, ...LOCKS)).toEqual(before.styal);
       expect(journalOf(homes)).toBeUndefined();
       expect(service.state.on).toBe(true);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  /** A second styal home whose userdata links to the first one's, moving to its own T3 home. */
+  const linkedHome = (homes: Homes) => {
+    const other = {
+      ...homes,
+      styalHome: NodePath.join(homes.root, ".styal-other"),
+      t3Home: NodePath.join(homes.root, ".t3-other"),
+      dest: NodePath.join(homes.root, ".t3-other", "userdata"),
+    };
+    NodeFS.mkdirSync(other.styalHome);
+    NodeFS.symlinkSync(
+      NodePath.join(homes.styalHome, "userdata"),
+      NodePath.join(other.styalHome, "userdata"),
+    );
+    return other;
+  };
+
   it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
-    "refuses to move data another styal home linked to it moved meanwhile",
+    "lets only one move of the same data run, from whichever styal home linked to it",
     () =>
       Effect.gen(function* () {
         const homes = yield* makeHomes(0);
         const service = fakeService();
-        const other = {
-          ...homes,
-          styalHome: NodePath.join(homes.root, ".styal-other"),
-          t3Home: NodePath.join(homes.root, ".t3-other"),
-          dest: NodePath.join(homes.root, ".t3-other", "userdata"),
-        };
-        NodeFS.mkdirSync(other.styalHome);
-        NodeFS.symlinkSync(
-          NodePath.join(homes.styalHome, "userdata"),
-          NodePath.join(other.styalHome, "userdata"),
-        );
+        const other = linkedHome(homes);
+        const otherService = fakeService();
         let otherMoved = "not run";
-        // This move pauses after its journal while the other home moves the same data.
+        // This move pauses with its service off while the other home tries to move the same data.
         const exit = yield* move(homes, service, {
           onStep: (step) =>
-            step === "journal-written"
-              ? move(other, fakeService(), { t3Home: other.t3Home }).pipe(
+            step === "service-suspended"
+              ? move(other, otherService, { t3Home: other.t3Home }).pipe(
                   Effect.map((done) => {
                     otherMoved = failure(done);
                   }),
@@ -837,15 +847,72 @@ describe("runMoveToT3", () => {
                 )
               : undefined,
         });
-        expect(otherMoved).toBe("");
-        expect(failure(exit)).toContain("moved this data meanwhile");
-        expect(journalOf(homes)).toBeUndefined();
-        expect(journalOf(other)?.phase).toBe("moved");
-        expect(marked(homes)).toBe(true);
-        expect(NodeFS.existsSync(NodePath.join(homes.t3Home, "userdata", "statev2.sqlite"))).toBe(
-          true,
-        );
+        expect(otherMoved).toContain("Another `styal move-to-t3` is moving the data");
+        expect(otherService.state).toEqual({ on: true, calls: [] });
+        expect(failure(exit)).toBe("");
+        expect(journalOf(homes)?.phase).toBe("moved");
+        expect(journalOf(other)).toBeUndefined();
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "keeps its service off when it rolls back after another linked home moved the same data",
+    () =>
+      Effect.gen(function* () {
+        const homes = yield* makeHomes(0);
+        const service = fakeService();
+        yield* move(homes, service, { killAfter: "service-suspended" });
+        const other = linkedHome(homes);
+        expect(failure(yield* move(other, fakeService(), { t3Home: other.t3Home }))).toBe("");
+        // Rolling back this home's interrupted move must not start styal on data now moved.
+        expect(failure(yield* move(homes, service))).toBe("");
+        expect(service.state).toEqual({ on: false, calls: ["suspend"] });
+        expect(journalOf(homes)).toBeUndefined();
+        expect(marked(homes)).toBe(true);
+        expect(journalOf(other)?.phase).toBe("moved");
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("an interrupted undo into a T3 home that had no data checks again before finishing", () =>
+    Effect.gen(function* () {
+      const homes = yield* makeHomes();
+      const service = fakeService();
+      const before = snapshot(homes);
+      expect(failure(yield* move(homes, service))).toBe("");
+      const opened = tree(homes.dest);
+      const standIn = yield* startStandIn(homes.dest, true);
+      yield* Effect.addFinalizer(() => Effect.promise(async () => void standIn.send("exit")));
+      yield* move(homes, service, { undo: true, killAfter: "moved-out" });
+      // The retry finds the moved data held, puts it back and refuses.
+      expect(failure(yield* move(homes, service, { undo: true }))).toContain("has a file open");
+      expect(journalOf(homes)?.phase).toBe("undoing");
+      expect(marked(homes)).toBe(true);
+      expect(tree(homes.dest)).toEqual(opened);
+      expect(yield* Effect.promise(() => standIn.send("go"))).toBe("acquired");
+      expect(yield* Effect.promise(() => standIn.send("write"))).toBe("written");
+      expect(NodeFS.existsSync(NodePath.join(homes.dest, "written-by-t3.txt"))).toBe(true);
+      yield* Effect.promise(() => standIn.send("exit"));
+      expect(failure(yield* move(homes, service, { undo: true }))).toBe("");
+      expect(tree(homes.styalHome, ...LOCKS)).toEqual(before.styal);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("never takes a file whose name looks like a kept folder for one", () =>
+    Effect.gen(function* () {
+      const homes = yield* makeHomes(1);
+      const service = fakeService();
+      const before = snapshot(homes);
+      yield* move(homes, service, { setAsideT3Data: true, killAfter: "set-aside" });
+      const notes = NodePath.join(
+        homes.t3Home,
+        `userdata.appeared-during-styal-move-${NodePath.basename(stageDirOf(homes))}-notes`,
+      );
+      NodeFS.writeFileSync(notes, "my notes");
+      expect(failure(yield* move(homes, service, { setAsideT3Data: true }))).toBe("");
+      expect(NodeFS.readFileSync(notes, "utf8")).toBe("my notes");
+      expect(NodeFS.statSync(homes.dest).isDirectory()).toBe(true);
+      expectMoved(homes, before);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
@@ -957,7 +1024,7 @@ describe("runMoveToT3", () => {
         },
       });
       expect(failure(exit)).toContain("already has 1 thread");
-      expect(tree(homes.styalHome, FENCE)).toEqual(before.styal);
+      expect(tree(homes.styalHome, ...LOCKS)).toEqual(before.styal);
       expect(NodeFS.existsSync(NodePath.join(homes.dest, "statev2.sqlite"))).toBe(true);
       expect(journalOf(homes)).toBeUndefined();
       expect(service.state.on).toBe(true);
@@ -1296,7 +1363,7 @@ describe("findOpeners", () => {
   );
 
   posixOnly(
-    "counts a process of this user whose open files cannot be read as holding one, unless it has exited or is a named system process",
+    "checks every process whose open files can be read, and excuses one that cannot be read only by its credentials",
     () =>
       Effect.gen(function* () {
         const { root, folder } = yield* scratch();
@@ -1306,12 +1373,13 @@ describe("findOpeners", () => {
         const alias = NodePath.join(root, "alias");
         NodeFS.symlinkSync(folder, alias);
         const fakeProcess = (
-          pid: number,
+          pid: number | "self",
           files: {
             readonly name?: string;
-            readonly uid?: number;
-            /** The effective user, when it acts as another as sudo does. */
-            readonly euid?: number;
+            /** Real, effective, saved and filesystem user. */
+            readonly uids?: readonly [number, number, number, number];
+            readonly caps?: string;
+            readonly parent?: number;
             readonly fd?: "readable" | "unreadable" | "a file" | "through a link";
             readonly state?: string;
           },
@@ -1320,7 +1388,13 @@ describe("findOpeners", () => {
           NodeFS.mkdirSync(entry, { recursive: true });
           NodeFS.writeFileSync(
             NodePath.join(entry, "status"),
-            `Name:\t${files.name ?? "node"}\nUid:\t${files.uid ?? uid}\t${files.euid ?? files.uid ?? uid}\t${files.euid ?? files.uid ?? uid}\t${files.euid ?? files.uid ?? uid}\n`,
+            [
+              `Name:\t${files.name ?? "node"}`,
+              `PPid:\t${files.parent ?? 1}`,
+              `Uid:\t${(files.uids ?? [uid, uid, uid, uid]).join("\t")}`,
+              `CapPrm:\t${files.caps ?? "0000000000000000"}`,
+              "",
+            ].join("\n"),
           );
           NodeFS.writeFileSync(
             NodePath.join(entry, "stat"),
@@ -1346,6 +1420,7 @@ describe("findOpeners", () => {
             }
           NodeFS.rmSync(proc, { recursive: true, force: true });
           NodeFS.mkdirSync(proc);
+          fakeProcess("self", {});
         };
         yield* Effect.addFinalizer(() => Effect.sync(reset));
         const scan = () => outcome(folder, "linux", { lsof: "", proc });
@@ -1353,9 +1428,11 @@ describe("findOpeners", () => {
         reset();
         fakeProcess(101, { fd: "readable" });
         fakeProcess(108, { fd: "through a link" });
+        // Readable, so checked whatever its credentials: here a different saved user.
+        fakeProcess(110, { fd: "readable", uids: [uid, uid, uid + 1, uid] });
         // Exited between listing and reading.
         NodeFS.mkdirSync(NodePath.join(proc, "103"));
-        expect(scan()).toEqual([101, 108]);
+        expect(scan()).toEqual([101, 108, 110]);
 
         reset();
         fakeProcess(102, { fd: "a file" });
@@ -1366,17 +1443,19 @@ describe("findOpeners", () => {
           reset();
           // On its way out: unreadable, then a zombie.
           fakeProcess(104, { fd: "unreadable", state: "Z" });
-          fakeProcess(105, { fd: "unreadable", name: "gpg-agent" });
-          // Another user's process is not this user's T3 Code.
-          fakeProcess(107, { fd: "unreadable", uid: uid + 1 });
-          // Started by this user but acting as root.
-          fakeProcess(109, { fd: "unreadable", name: "sudo", euid: 0 });
+          fakeProcess(107, { fd: "unreadable", uids: [uid + 1, uid + 1, uid + 1, uid + 1] });
+          // Started by this user but acting as root, as sudo does.
+          fakeProcess(109, { fd: "unreadable", uids: [uid, 0, 0, 0] });
+          // The systemd user manager holds a capability this process lacks; its units, such as
+          // gpg-agent, are its children.
+          fakeProcess(120, { fd: "unreadable", name: "systemd", caps: "0000000800000000" });
+          fakeProcess(121, { fd: "unreadable", name: "gpg-agent", parent: 120 });
           expect(scan()).toEqual([]);
 
           reset();
-          // A node process that made itself non-dumpable, or holds a capability this one lacks.
-          fakeProcess(106, { fd: "unreadable" });
-          expect(scan()).toMatch(/^can't tell: .*process 106 \(node, EACCES\)/);
+          // A name proves nothing: a non-dumpable node process named like an agent still counts.
+          fakeProcess(106, { fd: "unreadable", name: "gpg-agent" });
+          expect(scan()).toMatch(/^can't tell: .*process 106/);
         }
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );

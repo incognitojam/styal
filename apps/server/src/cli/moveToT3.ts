@@ -38,6 +38,7 @@ import {
   createJournal,
   holdMoverLock,
   holdSourceFence,
+  holdSourceMoverLock,
   homeIdentity,
   homePaths,
   lockFolder,
@@ -290,8 +291,15 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
       step,
       ...(input.openFiles === undefined ? {} : { openFiles: input.openFiles }),
     });
-  const serviceOnAgain = (journal: Journal) =>
-    journal.service?.running ? " and its background service is on again" : "";
+  const afterRollBack = (result: {
+    readonly serviceResumed: boolean;
+    readonly movedByAnother: boolean;
+  }) =>
+    result.movedByAnother
+      ? ", except that another move, from another styal home linked to the same data, has moved it meanwhile; its background service stays off"
+      : result.serviceResumed
+        ? " and its background service is on again"
+        : "";
   /** A kill leaves the journal for the next run; any other failure rolls back now. */
   const orRollBack = <A, E2, R2>(run: Effect.Effect<A, E2, R2>) =>
     run.pipe(
@@ -305,9 +313,9 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
                 current === undefined
                   ? Effect.void
                   : switchBack(current).pipe(
-                      Effect.andThen(
+                      Effect.flatMap((result) =>
                         Console.error(
-                          `Nothing was switched: styal is as it was${serviceOnAgain(current)}.`,
+                          `Nothing was switched: styal is as it was${afterRollBack(result)}.`,
                         ),
                       ),
                     ),
@@ -345,6 +353,8 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
 
   // Held until this run ends: one mover per T3 Code home, and none while another recovers.
   yield* holdMoverLock(t3Home);
+  // And one per styal data, whichever styal home linked to it the move runs from.
+  yield* holdSourceMoverLock(homes.stateDir);
   const existing = yield* readJournal(styalHome);
   // Started meanwhile by a mover for another T3 Code home, which holds its own lock.
   if (existing !== undefined && existing.t3Home !== t3Home)
@@ -386,12 +396,12 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
         `An interrupted move was finished. styal's data is now T3 Code's in ${existing.t3Home}; styal's own copy is unchanged. To go back, run \`styal move-to-t3 --undo\`.`,
       );
     }
-    yield* switchBack(existing);
+    const result = yield* switchBack(existing);
     return yield* Console.log(
       existing.phase === "stopping" || (existing.phase === "switching" && !input.undo)
-        ? `An interrupted move was rolled back. styal is as it was${serviceOnAgain(existing)}. Run \`styal move-to-t3\` again to move.`
+        ? `An interrupted move was rolled back. styal is as it was${afterRollBack(result)}. Run \`styal move-to-t3\` again to move.`
         : [
-            `Undone. T3 Code's data in ${existing.t3Home} is as it was before the move, and styal is as it was${existing.service?.running ? " with its background service on again" : ""}.`,
+            `Undone. T3 Code's data in ${existing.t3Home} is as it was before the move, and styal is as it was${afterRollBack(result)}.`,
             `What was moved, including anything done in T3 Code since, is kept in ${keptAt(existing)}.`,
           ].join("\n"),
     );
@@ -400,7 +410,7 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
   const markerPath = path.join(homes.stateDir, MOVED_MARKER_FILE);
   if (yield* fs.exists(markerPath))
     return yield* refusal(
-      `${markerPath} says this home was moved, but the move's journal is missing, so the move changes nothing rather than guess.`,
+      `${markerPath} says this data was moved to T3 Code, but this styal home has no journal of that move: another styal home linked to the same data moved it, or the journal was lost. The move changes nothing rather than guess.`,
     );
   // Preflight while styal still runs, without writing to T3 Code's home: the switch checks again.
   const t3Userdata = path.join(t3Home, "userdata");
