@@ -12,6 +12,7 @@ import { afterEach, vi } from "vite-plus/test";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as BootService from "../cloud/bootService.ts";
+import { MOVED_MARKER_FILE } from "../cloud/serviceProtocol.ts";
 import { serviceCommand } from "./service.ts";
 
 afterEach(() => vi.restoreAllMocks());
@@ -36,6 +37,9 @@ function makeTestService(
   const service = BootService.BootService.of({
     status: Effect.succeed(serviceStatus),
     withStopped: (operation) => operation,
+    snapshot: Effect.die("unexpected service check"),
+    suspend: () => Effect.die("unexpected suspend"),
+    resume: () => Effect.die("unexpected resume"),
     restart: Effect.sync(() => {
       restarts.push(true);
       return serviceStatus.installed ? restartOutcome : "skipped";
@@ -81,13 +85,25 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
         status: { ...newerServiceStatus, otherBaseDir: "/srv/t3" },
         error: { _tag: "BootServiceOtherBaseDirError", installedBaseDir: "/srv/t3" },
       },
+      // Its server would only refuse the home styal keeps unchanged for undoing the move.
+      {
+        command,
+        label: "a home moved to T3 Code",
+        status: { ...status, current: false },
+        moved: true,
+        error: { _tag: "MovedToT3Error" },
+      },
     ]),
   )(
     "$command refuses $label before changing the service",
-    ({ command, status: serviceStatus, error: expected }) =>
+    ({ command, status: serviceStatus, error: expected, ...row }) =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "styal-service-cli-test-" });
+        if ("moved" in row) {
+          yield* fs.makeDirectory(`${baseDir}/userdata`);
+          yield* fs.writeFileString(`${baseDir}/userdata/${MOVED_MARKER_FILE}`, "{}\n");
+        }
         const { service, installOptions } = makeTestService(serviceStatus);
         vi.spyOn(BootService, "layer").mockReturnValue(
           Layer.succeed(BootService.BootService, service),
