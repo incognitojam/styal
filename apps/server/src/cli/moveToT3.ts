@@ -266,8 +266,12 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
       resumeService: resume(journal),
       step,
     });
-  const afterRollBack = (result: { readonly serviceResumed: boolean }) =>
-    result.serviceResumed ? " and its background service is on again" : "";
+  const afterRollBack = (journal: Journal) =>
+    journal.service === null
+      ? ""
+      : journal.service.running
+        ? " and its background service is running again"
+        : " and its background service is set up as it was, not running";
   /** A kill leaves the journal for the next run; any other failure rolls back now. */
   const orRollBack = <A, E2, R2>(run: Effect.Effect<A, E2, R2>) =>
     run.pipe(
@@ -281,9 +285,9 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
                 current === undefined
                   ? Effect.void
                   : switchBack(current).pipe(
-                      Effect.flatMap((result) =>
+                      Effect.andThen(
                         Console.error(
-                          `Nothing was switched: styal is as it was${afterRollBack(result)}.`,
+                          `Nothing was switched: styal is as it was${afterRollBack(current)}.`,
                         ),
                       ),
                     ),
@@ -347,12 +351,12 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
         `An interrupted move was finished. styal's data is now T3 Code's in ${existing.t3Home}; styal's own copy is unchanged. To go back, run \`styal move-to-t3 --undo\`.`,
       );
     }
-    const result = yield* switchBack(existing);
+    yield* switchBack(existing);
     return yield* Console.log(
       existing.phase === "stopping" || (existing.phase === "switching" && !input.undo)
-        ? `An interrupted move was rolled back. styal is as it was${afterRollBack(result)}. Run \`styal move-to-t3\` again to move.`
+        ? `An interrupted move was rolled back. styal is as it was${afterRollBack(existing)}. Run \`styal move-to-t3\` again to move.`
         : [
-            `Undone. T3 Code's data in ${existing.t3Home} is as it was before the move, and styal is as it was${afterRollBack(result)}.`,
+            `Undone. T3 Code's data in ${existing.t3Home} is as it was before the move, and styal is as it was${afterRollBack(existing)}.`,
             `What was moved, including anything done in T3 Code since, is kept in ${keptAt(existing)}.`,
           ].join("\n"),
     );
