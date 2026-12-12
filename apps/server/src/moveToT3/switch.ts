@@ -421,12 +421,15 @@ async function syncTree(dir: string, platform: NodeJS.Platform): Promise<void> {
     const path = NodePath.join(dir, entry.name);
     if (entry.isDirectory()) await syncTree(path, platform);
     else if (entry.isFile()) {
-      // Windows refuses to flush a read-only handle; elsewhere one flushes read-only files too.
-      const handle = await NodeFSP.open(path, platform === "win32" ? "r+" : "r");
+      // Windows needs a writable handle to flush even a read-only staged copy.
+      const mode = platform === "win32" ? (await NodeFSP.stat(path)).mode & 0o777 : undefined;
+      const readOnly = mode !== undefined && (mode & 0o200) === 0;
+      if (readOnly) await NodeFSP.chmod(path, mode | 0o200);
       try {
+        await using handle = await NodeFSP.open(path, platform === "win32" ? "r+" : "r");
         await handle.sync();
       } finally {
-        await handle.close();
+        if (readOnly) await NodeFSP.chmod(path, mode);
       }
     }
   }

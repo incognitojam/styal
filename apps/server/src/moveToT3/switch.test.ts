@@ -20,6 +20,7 @@ import { expect } from "vite-plus/test";
 
 import { runMoveToT3 } from "../cli/moveToT3.ts";
 import * as BootService from "../cloud/bootService.ts";
+import { copyFileBytesPromise } from "../fileCopy.ts";
 import * as NodeServices from "../nodeServices.ts";
 import { STOCK_ENGINE_VERSION } from "./engine.ts";
 import { STAGE_COMPLETE_FILE } from "./firstBoot.ts";
@@ -515,26 +516,33 @@ describe("runMoveToT3", () => {
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32" || NodeProcess.getuid?.() === 0)(
+  it.effect.skipIf(NodeProcess.getuid?.() === 0)(
     "moves and undoes staged data holding a read-only file",
     () =>
       Effect.gen(function* () {
         const homes = yield* makeHomes(0);
         const service = fakeService();
+        const source = NodePath.join(homes.styalHome, "userdata", "attachment.png");
+        NodeFS.writeFileSync(source, "image");
+        NodeFS.chmodSync(source, 0o444);
         const before = snapshot(homes);
         const exit = yield* move(homes, service, {
           stage: (stageDir) =>
             Effect.andThen(
               stageInto(stageDir),
-              Effect.sync(() => {
+              Effect.promise(async () => {
                 const attachment = NodePath.join(stageDir, "userdata", "attachment.png");
-                NodeFS.writeFileSync(attachment, "image");
-                NodeFS.chmodSync(attachment, 0o444);
+                await copyFileBytesPromise(source, attachment, { flags: "wx" });
+                expect(NodeFS.statSync(attachment).mode & 0o200).toBe(0);
               }),
             ),
         });
         expect(failure(exit)).toBe("");
         expectMoved(homes, before);
+        const moved = NodePath.join(homes.dest, "attachment.png");
+        expect(NodeFS.readFileSync(moved, "utf8")).toBe("image");
+        expect(NodeFS.statSync(moved).mode & 0o200).toBe(0);
+        expect(NodeFS.statSync(source).mode & 0o200).toBe(0);
         expect(failure(yield* move(homes, service, { undo: true }))).toBe("");
         expectAsBefore(homes, before, service);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
