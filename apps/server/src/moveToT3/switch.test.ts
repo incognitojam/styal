@@ -2,7 +2,9 @@
 // @effect-diagnostics globalJsonInEffect:off
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeProcess from "node:process";
 import * as NodeSqlite from "node:sqlite";
 
 import { describe, it } from "@effect/vitest";
@@ -210,6 +212,13 @@ const expectAsBefore = (homes: Homes, before: ReturnType<typeof snapshot>, servi
   expect(snapshot(homes)).toEqual(before);
   expect(service.state.on).toBe(true);
 };
+
+/** A temporary folder on another drive than the tests' homes, where one exists. */
+const OTHER_DRIVE = ["/dev/shm"].find(
+  (dir) =>
+    NodeFS.statSync(dir, { throwIfNoEntry: false })?.dev !== undefined &&
+    NodeFS.statSync(dir).dev !== NodeFS.statSync(NodeOS.tmpdir()).dev,
+);
 
 describe("runMoveToT3", () => {
   it.effect(
@@ -447,26 +456,91 @@ describe("runMoveToT3", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("changes nothing when the folders match no layout the move leaves", () =>
+  it.effect.each(["moved elsewhere", "lost, as an unsynced entry is on power loss"] as const)(
+    "changes nothing when the folders match no layout the move leaves: staged data %s",
+    (what) =>
+      Effect.gen(function* () {
+        const homes = yield* makeHomes(1);
+        const service = fakeService();
+        const original = tree(homes.dest);
+        yield* move(homes, service, { setAsideT3Data: true, killAfter: "set-aside" });
+        const staged = NodePath.join(stageDirOf(homes), "userdata");
+        if (what === "moved elsewhere")
+          NodeFS.renameSync(staged, NodePath.join(stageDirOf(homes), "elsewhere"));
+        else NodeFS.rmSync(staged, { recursive: true });
+        const found = snapshot(homes);
+        const journal = journalOf(homes);
+        for (const undo of [false, true]) {
+          expect(failure(yield* move(homes, service, { undo, setAsideT3Data: true }))).toContain(
+            "rather than guess",
+          );
+          expect(snapshot(homes)).toEqual(found);
+          expect(journalOf(homes)).toEqual(journal);
+        }
+        // T3 Code's own data stays set aside, whole.
+        expect(tree(journal.folders.setAside)).toEqual(original);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32" || NodeProcess.getuid?.() === 0)(
+    "moves and undoes staged data holding a read-only file",
+    () =>
+      Effect.gen(function* () {
+        const homes = yield* makeHomes(0);
+        const service = fakeService();
+        const before = snapshot(homes);
+        const exit = yield* move(homes, service, {
+          stage: (stageDir) =>
+            Effect.andThen(
+              stageInto(stageDir),
+              Effect.sync(() => {
+                const attachment = NodePath.join(stageDir, "userdata", "attachment.png");
+                NodeFS.writeFileSync(attachment, "image");
+                NodeFS.chmodSync(attachment, 0o444);
+              }),
+            ),
+        });
+        expect(failure(exit)).toBe("");
+        expectMoved(homes, before);
+        expect(failure(yield* move(homes, service, { undo: true }))).toBe("");
+        expectAsBefore(homes, before, service);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("undoes a move whose staging folder was cleaned up since", () =>
     Effect.gen(function* () {
       const homes = yield* makeHomes(1);
       const service = fakeService();
-      yield* move(homes, service, { setAsideT3Data: true, killAfter: "set-aside" });
-      // The staged data went somewhere the move did not put it.
-      NodeFS.renameSync(
-        NodePath.join(stageDirOf(homes), "userdata"),
-        NodePath.join(stageDirOf(homes), "elsewhere"),
-      );
-      const found = snapshot(homes);
-      const journal = journalOf(homes);
-      for (const undo of [false, true]) {
-        expect(failure(yield* move(homes, service, { undo, setAsideT3Data: true }))).toContain(
-          "rather than guess",
-        );
-        expect(snapshot(homes)).toEqual(found);
-        expect(journalOf(homes)).toEqual(journal);
-      }
+      const before = snapshot(homes);
+      expect(failure(yield* move(homes, service, { setAsideT3Data: true }))).toBe("");
+      const stageDir = stageDirOf(homes);
+      NodeFS.rmSync(stageDir, { recursive: true });
+      expect(failure(yield* move(homes, service, { undo: true }))).toBe("");
+      expectAsBefore(homes, before, service);
+      expect(NodeFS.existsSync(NodePath.join(stageDir, "userdata", "statev2.sqlite"))).toBe(true);
+      expect(NodeFS.existsSync(NodePath.join(stageDir, "returned-from-t3.json"))).toBe(true);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.runIf(OTHER_DRIVE !== undefined)(
+    "moves into a T3 Code home that links to another drive",
+    () =>
+      Effect.gen(function* () {
+        const homes = yield* makeHomes(1);
+        const service = fakeService();
+        const elsewhere = NodeFS.mkdtempSync(NodePath.join(OTHER_DRIVE!, "move-switch-t3-"));
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => NodeFS.rmSync(elsewhere, { recursive: true, force: true })),
+        );
+        NodeFS.cpSync(homes.t3Home, elsewhere, { recursive: true });
+        NodeFS.rmSync(homes.t3Home, { recursive: true });
+        NodeFS.symlinkSync(elsewhere, homes.t3Home);
+        const before = snapshot(homes);
+        expect(failure(yield* move(homes, service, { setAsideT3Data: true }))).toBe("");
+        expectMoved(homes, before);
+        expect(failure(yield* move(homes, service, { undo: true }))).toBe("");
+        expectAsBefore(homes, before, service);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.effect(

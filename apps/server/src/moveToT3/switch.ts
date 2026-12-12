@@ -416,13 +416,13 @@ const writeMarker = (paths: HomePaths, journal: Journal, folders: Folders) => {
 };
 
 /** Flushes every file and folder under `dir` to disk. */
-async function syncTree(dir: string): Promise<void> {
+async function syncTree(dir: string, platform: NodeJS.Platform): Promise<void> {
   for (const entry of await NodeFSP.readdir(dir, { withFileTypes: true })) {
     const path = NodePath.join(dir, entry.name);
-    if (entry.isDirectory()) await syncTree(path);
+    if (entry.isDirectory()) await syncTree(path, platform);
     else if (entry.isFile()) {
-      // Read-write: Windows refuses to flush a read-only handle.
-      const handle = await NodeFSP.open(path, "r+");
+      // Windows refuses to flush a read-only handle; elsewhere one flushes read-only files too.
+      const handle = await NodeFSP.open(path, platform === "win32" ? "r+" : "r");
       try {
         await handle.sync();
       } finally {
@@ -507,7 +507,8 @@ export const switchIn = Effect.fn("moveToT3.switchIn")(function* (input: {
       return yield* refuse(`The staged data at ${paths.staged} is missing.`, [
         "Switch: staged data missing",
       ]);
-    const t3Device = deviceOf(journal.t3Home);
+    // The home itself may be a link to the drive the renames happen on.
+    const t3Device = NodeFS.statSync(journal.t3Home, { bigint: true }).dev;
     if (
       deviceOf(paths.staged) !== t3Device ||
       (identity(paths.dest) !== undefined && deviceOf(paths.dest) !== t3Device)
@@ -518,7 +519,7 @@ export const switchIn = Effect.fn("moveToT3.switchIn")(function* (input: {
       );
     // The staged files must survive a power loss once the switch is recorded.
     yield* durably("saving the staged data", async () => {
-      await syncTree(paths.staged);
+      await syncTree(paths.staged, input.platform);
       const complete = await NodeFSP.open(
         NodePath.join(journal.stageDir, STAGE_COMPLETE_FILE),
         "r+",
@@ -528,7 +529,7 @@ export const switchIn = Effect.fn("moveToT3.switchIn")(function* (input: {
       } finally {
         await complete.close();
       }
-      for (const dir of [NodePath.dirname(journal.stageDir), journal.t3Home])
+      for (const dir of [journal.stageDir, NodePath.dirname(journal.stageDir), journal.t3Home])
         await syncDirectory(dir);
     });
     yield* refuseT3Running(paths.dest);
@@ -602,9 +603,14 @@ export const switchOut = Effect.fn("moveToT3.switchOut")(function* (input: {
       if (current === undefined) return yield* unknownLayout(paths, folders);
       if (current === "before") break;
       if (current === "moved") {
-        // Recorded first, so the staging folder never holds T3 Code's work unlabelled.
-        yield* durably("labelling the data coming back", () =>
-          replaceFileDurably(
+        // Recorded first, so the staging folder never holds T3 Code's work unlabelled. That folder
+        // may have been cleaned up since the move.
+        yield* durably("labelling the data coming back", async () => {
+          if (!NodeFS.existsSync(journal.stageDir)) {
+            NodeFS.mkdirSync(journal.stageDir, { recursive: true, mode: 0o700 });
+            await syncDirectory(NodePath.dirname(journal.stageDir));
+          }
+          await replaceFileDurably(
             NodePath.join(journal.stageDir, RETURNED_FILE),
             JSON.stringify(
               {
@@ -615,8 +621,8 @@ export const switchOut = Effect.fn("moveToT3.switchOut")(function* (input: {
               null,
               2,
             ) + "\n",
-          ),
-        );
+          );
+        });
         yield* renameFolder(paths.dest, paths.staged, input.platform);
         yield* input.step("moved-out");
       } else {
@@ -627,11 +633,9 @@ export const switchOut = Effect.fn("moveToT3.switchOut")(function* (input: {
   }
   yield* removeFile("removing the moved mark", paths.marker);
   yield* input.step("marker-removed");
-  const serviceResumed = journal.service !== null;
-  if (serviceResumed) {
+  if (journal.service !== null) {
     yield* input.resumeService;
     yield* input.step("service-resumed");
   }
   yield* removeFile("removing its journal", paths.journal);
-  return { serviceResumed };
 });
