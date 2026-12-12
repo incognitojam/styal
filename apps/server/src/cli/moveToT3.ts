@@ -45,7 +45,6 @@ import {
   verifyStage,
   writeJournal,
 } from "../moveToT3/switch.ts";
-import { refuseT3Service } from "../moveToT3/t3Service.ts";
 import { expandHomePath, resolveBaseDir } from "../os-jank.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ProcessRunner from "../processRunner.ts";
@@ -256,16 +255,8 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
       ? Effect.void
       : service.resume(journal.service).pipe(Effect.mapError(serviceRefusal("turn back on")));
   const keptAt = (journal: Journal) => homePaths(styalHome, journal).staged;
-  const runner = yield* ProcessRunner.ProcessRunner;
-  // Either app's service could start T3 Code or put back an older database at any moment.
-  const checkT3 = (t3Home: string) =>
-    Effect.all([refuseUpdateTrial(t3Home, "T3 Code"), refuseT3Service(t3Home)], {
-      discard: true,
-    }).pipe(
-      Effect.provideService(ProcessRunner.ProcessRunner, runner),
-      Effect.provideService(FileSystem.FileSystem, fs),
-      Effect.provideService(Path.Path, path),
-    );
+  // A failed update trial in T3 Code's home would put back an older database over the move.
+  const checkT3 = (t3Home: string) => refuseUpdateTrial(t3Home, "T3 Code");
   const switchBack = (journal: Journal) =>
     switchOut({
       styalHome,

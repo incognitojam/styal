@@ -493,7 +493,7 @@ export const switchIn = Effect.fn("moveToT3.switchIn")(function* (input: {
   readonly journal: Journal;
   readonly platform: NodeJS.Platform;
   readonly setAsideT3Data: boolean;
-  /** Refuses while T3 Code's service could start T3 Code or restore a backup. */
+  /** Refuses while an update on trial in T3 Code's home could restore an older database. */
   readonly checkT3: Effect.Effect<void, MoveToT3Refusal>;
   readonly step: StepHook;
 }) {

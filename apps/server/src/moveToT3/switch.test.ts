@@ -13,14 +13,12 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestConsole from "effect/testing/TestConsole";
 import { expect } from "vite-plus/test";
 
 import { runMoveToT3 } from "../cli/moveToT3.ts";
 import * as BootService from "../cloud/bootService.ts";
 import * as NodeServices from "../nodeServices.ts";
-import * as ProcessRunner from "../processRunner.ts";
 import { STOCK_ENGINE_VERSION } from "./engine.ts";
 import { STAGE_COMPLETE_FILE } from "./firstBoot.ts";
 import { MOVED_MARKER_FILE } from "./marker.ts";
@@ -150,34 +148,6 @@ const fakeService = (on = true) => {
 };
 type Service = ReturnType<typeof fakeService>;
 
-/** Service managers answer as if stock T3 Code's service were absent, or installed and on. */
-const fakeRunner = (t3ServiceOn: boolean) =>
-  ProcessRunner.ProcessRunner.of({
-    run: (input) => {
-      const answer = (code: number, stdout = "") =>
-        Effect.succeed({
-          stdout,
-          stderr: "",
-          code: ChildProcessSpawner.ExitCode(code),
-          timedOut: false,
-          stdoutTruncated: false,
-          stderrTruncated: false,
-          stdoutInvalidUtf8: false,
-          stderrInvalidUtf8: false,
-        });
-      if (input.args?.includes("show"))
-        return answer(
-          0,
-          t3ServiceOn
-            ? "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n"
-            : "LoadState=not-found\nActiveState=inactive\nUnitFileState=\n",
-        );
-      if (t3ServiceOn) return answer(0, "active\n");
-      // schtasks reports a task that is not registered with this HRESULT.
-      return input.command === "schtasks" ? answer(0x80070002) : answer(3, "inactive\n");
-    },
-  });
-
 const move = (
   homes: Homes,
   service: Service,
@@ -189,7 +159,6 @@ const move = (
     readonly stage?: (stageDir: string) => Effect.Effect<void>;
     readonly environment?: Record<string, string>;
     readonly t3Home?: string;
-    readonly t3ServiceOn?: boolean;
   } = {},
 ) =>
   runMoveToT3({
@@ -201,7 +170,6 @@ const move = (
     step: (step) => (step === options.killAfter ? Effect.interrupt : Effect.void),
   }).pipe(
     Effect.provide(service.layer),
-    Effect.provideService(ProcessRunner.ProcessRunner, fakeRunner(options.t3ServiceOn ?? false)),
     Effect.provideService(HostProcess.HomeDirectory, homes.root),
     Effect.provideService(HostProcess.Platform, HostProcess.Platform.defaultValue()),
     Effect.provideService(HostProcess.Environment, options.environment ?? {}),
@@ -499,29 +467,6 @@ describe("runMoveToT3", () => {
         expect(journalOf(homes)).toEqual(journal);
       }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  );
-
-  it.effect(
-    "refuses while T3 Code's background service is installed, before the move and before undo",
-    () =>
-      Effect.gen(function* () {
-        const homes = yield* makeHomes(0);
-        const service = fakeService();
-        const before = snapshot(homes);
-        expect(failure(yield* move(homes, service, { t3ServiceOn: true }))).toContain(
-          "background service is installed",
-        );
-        expectAsBefore(homes, before, service);
-        expect(service.state.calls).toEqual([]);
-
-        expect(failure(yield* move(homes, service))).toBe("");
-        expect(failure(yield* move(homes, service, { undo: true, t3ServiceOn: true }))).toContain(
-          "background service is installed",
-        );
-        expect(journalOf(homes)?.phase).toBe("moved");
-        expect(failure(yield* move(homes, service, { undo: true }))).toBe("");
-        expectAsBefore(homes, before, service);
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.effect(
