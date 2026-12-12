@@ -45,6 +45,7 @@ import { isProcessAlive, readPersistedServerRuntimeState } from "../serverRuntim
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
 import { createUpdateProgress } from "./updateProgress.ts";
 import * as CliService from "./service.ts";
+import { MOVED_MARKER_FILE } from "../cloud/serviceProtocol.ts";
 
 export class CliUpdateError extends Schema.TaggedError<CliUpdateError>()("CliUpdateError", {
   reason: Schema.String,
@@ -402,7 +403,9 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
   const servesThisHome =
     status.installedBaseDir !== undefined &&
     path.resolve(status.installedBaseDir) === path.resolve(input.baseDir);
-  const serviceInstalled = status.supported && status.installed && servesThisHome;
+  // Left off on a home moved to T3 Code: styal keeps that data unchanged for undoing the move.
+  const movedToT3 = yield* fs.exists(path.join(input.baseDir, "userdata", MOVED_MARKER_FILE));
+  const serviceInstalled = status.supported && status.installed && servesThisHome && !movedToT3;
   const foreground = yield* findForegroundServer({
     serverRuntimeStatePath: input.serverRuntimeStatePath,
     serviceInstalled,
@@ -607,6 +610,10 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
           : serviceVersion;
     yield* Console.log(
       `  Background service still running ${running}. Run \`styal service restart\` when you are ready to switch it to ${targetVersion}.`,
+    );
+  } else if (movedToT3 && status.installed) {
+    yield* Console.log(
+      "  This styal data directory was moved by `styal move-to-t3`, so its background service was left off and unchanged.",
     );
   } else if (status.installed && !servesThisHome) {
     yield* Console.log(
