@@ -26,7 +26,11 @@ const installed = () =>
  * Stock's launcher holds its lock only on Windows, and its failed update trial puts an older
  * database back over its home, so the move refuses while that service is installed at all.
  */
-export const refuseT3Service = Effect.fn("moveToT3.refuseT3Service")(function* (t3Home: string) {
+export const refuseT3Service = Effect.fn("moveToT3.refuseT3Service")(function* (
+  t3Home: string,
+  /** Present while systemd runs this machine; tests point it elsewhere. */
+  systemdRunning = "/run/systemd/system",
+) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const runner = yield* ProcessRunner.ProcessRunner;
@@ -83,6 +87,12 @@ export const refuseT3Service = Effect.fn("moveToT3.refuseT3Service")(function* (
       "t3code.service",
       "--property=LoadState,ActiveState",
     ]);
+    // Without systemctl on PATH a machine systemd runs could still start the service.
+    if (
+      Option.isNone(shown) &&
+      (yield* fs.exists(systemdRunning).pipe(Effect.orElseSucceed(() => true)))
+    )
+      return yield* cannotCheck({ message: "systemd runs here, but systemctl is not on PATH" });
     if (Option.isSome(shown)) {
       // Refused rather than assumed absent: a service the manager would start could run mid-move.
       if (shown.value.code !== 0) {

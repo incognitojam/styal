@@ -41,6 +41,7 @@ import {
   homeIdentity,
   homePaths,
   lockFolder,
+  markedBy,
   readJournal,
   refuseUpdateTrial,
   switchIn,
@@ -427,6 +428,11 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
           yield* service.suspend(journal.service).pipe(Effect.mapError(serviceRefusal("stop")));
         yield* step("service-suspended");
         yield* lockStyalHome(homes);
+        // Under the CLI lock: another styal home linked to the same data may have moved it.
+        if (markedBy(homePaths(styalHome, journal).marker) !== undefined)
+          return yield* refusal(
+            "Another `styal move-to-t3`, run from another styal home linked to the same data, moved this data meanwhile. Nothing more was changed. Undo that move from the styal home it was run from first.",
+          );
         yield* refuseUpdateTrials(t3Home);
         yield* stage(journal.stageDir);
         yield* step("staged");
