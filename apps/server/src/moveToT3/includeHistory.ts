@@ -481,6 +481,17 @@ export async function includeHistory(
               const nodes = new Set(p.nodes.map((n) => n.id));
               const providers = new Set(p.providerThreads.map((t) => t.id));
               const runs = new Set(p.runs.map((r) => r.id));
+              requireSafe(
+                p.turnItems.every((item) => item.runId === null || runs.has(item.runId)) &&
+                  !source
+                    .prepare(`SELECT 1 FROM orchestration_v2_projection_turn_items i
+                  WHERE i.thread_id=? AND i.run_id IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_runs r
+                    WHERE r.run_id=i.run_id AND r.thread_id=i.thread_id
+                  ) LIMIT 1`)
+                    .get(threadId),
+                "turn item run ownership",
+              );
               for (const t of p.providerThreads)
                 requireSafe(
                   !t.forkedFrom &&
@@ -518,7 +529,8 @@ export async function includeHistory(
             } else {
               const origin = source
                 .prepare(
-                  "SELECT payload_json FROM orchestration_events WHERE aggregate_kind='thread' AND stream_id=? AND event_type='thread.created'",
+                  `SELECT e.payload_json,t.title FROM orchestration_events e JOIN projection_threads t ON t.thread_id=e.stream_id
+                    WHERE e.aggregate_kind='thread' AND e.stream_id=? AND e.event_type='thread.created'`,
                 )
                 .get(threadId);
               requireSafe(
@@ -528,6 +540,7 @@ export async function includeHistory(
                   ),
                 "legacy fork or transfer",
               );
+              requireSafe(typeof origin.title === "string", "missing legacy title");
               const { events, continuation } = yield* Effect.try({
                 try: () => readLegacyThreadEvents(reader, id, threadId, group.target),
                 catch: () => refusalFor("unsupported legacy events or continuation"),
@@ -557,7 +570,7 @@ export async function includeHistory(
                 transcriptOrder.set(String(row.message_id), transcriptOrder.size);
               }
               yield* writeLegacy(events, {
-                transcriptOrder,
+                transcript: { title: origin.title, order: transcriptOrder },
                 ...(continuation ? { continuation } : {}),
               });
               if (continuation) {

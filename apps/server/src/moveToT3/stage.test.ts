@@ -258,6 +258,10 @@ describe("stageMoveToT3", () => {
           "PRAGMA journal_mode=WAL;UPDATE orchestration_v2_projection_threads SET deleted_at='hidden' WHERE thread_id='thread-archived'",
         );
       }
+      if (scenario === "t3-code-v1")
+        db.exec(
+          "UPDATE projection_threads SET title='Renamed work' WHERE thread_id='thread-archived'; UPDATE projection_threads SET title='   ' WHERE thread_id='thread-empty'",
+        );
       if (scenario === "system")
         db.exec(`UPDATE orchestration_events SET payload_json=json_set(payload_json,'$.role','system') WHERE json_extract(payload_json,'$.messageId')='fixture-message-12' AND event_type='thread.message-sent';
           UPDATE projection_thread_messages SET role='system' WHERE message_id='fixture-message-12';
@@ -421,6 +425,17 @@ describe("stageMoveToT3", () => {
           )
           .get()?.thread_id,
       ).toBe("thread-archived");
+      if (scenario === "t3-code-v1")
+        expect(
+          copy
+            .prepare(
+              "SELECT title,json_extract(payload_json,'$.title') AS payload FROM orchestration_v2_projection_threads WHERE thread_id IN ('thread-archived','thread-empty') ORDER BY thread_id",
+            )
+            .all(),
+        ).toEqual([
+          { title: "Renamed work", payload: "Renamed work" },
+          { title: "Untitled thread", payload: "Untitled thread" },
+        ]);
       if (fixture === "t3-code-v1")
         expect(
           copy
@@ -476,7 +491,9 @@ describe("stageMoveToT3", () => {
     "unfinished assistant streaming",
     "unfinished assistant status",
     "unfinished assistant column",
-
+    "orphan run",
+    "orphan run column",
+    "orphan run payload",
     "bad cursor",
     "legacy transfer",
     "message collision",
@@ -524,6 +541,14 @@ describe("stageMoveToT3", () => {
       using db = new NodeSqlite.DatabaseSync(file);
       db.exec(NodeFS.readFileSync(NodePath.join(dir, "state.sql"), "utf8"));
       db.exec("PRAGMA journal_mode=WAL;UPDATE projection_projects SET title='Sample'");
+      if (problem === "orphan run" || problem === "orphan run column")
+        db.exec(
+          "UPDATE orchestration_v2_projection_turn_items SET run_id='missing' WHERE thread_id='thread-completed' AND ordinal=1000001",
+        );
+      if (problem === "orphan run" || problem === "orphan run payload")
+        db.exec(
+          "UPDATE orchestration_v2_projection_turn_items SET payload_json=json_set(payload_json,'$.runId','missing') WHERE thread_id='thread-completed' AND ordinal=1000001",
+        );
       if (problem === "unfinished assistant column")
         db.exec(
           "UPDATE orchestration_v2_projection_turn_items SET status='waiting' WHERE thread_id='thread-completed' AND type='assistant_message'",
@@ -636,6 +661,7 @@ describe("stageMoveToT3", () => {
       expect(failure.message).toContain("Couldn’t safely include");
       if (problem === "provider link") expect(failure.message).toContain("providers");
       if (problem === "fork membership") expect(failure.message).toContain("fork");
+      if (problem.startsWith("orphan run")) expect(failure.message).toContain("run ownership");
       if (problem.startsWith("unfinished")) expect(failure.message).toContain("unfinished");
       if (problem === "provenance") expect(failure.message).toContain("legacy fork");
       if (problem === "unknown item") expect(failure.message).toContain("V2");

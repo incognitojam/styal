@@ -59,7 +59,7 @@ export const makeLegacyHistoryWriter = Effect.gen(function* () {
     sourceInput: ReadonlyArray<Omit<OrchestrationEvent, "sequence">>,
     options?: {
       readonly continuation?: HistoricalProviderContinuation;
-      readonly transcriptOrder?: ReadonlyMap<string, number>;
+      readonly transcript?: { readonly title: string; readonly order: ReadonlyMap<string, number> };
     },
   ) {
     if (sourceInput.length === 0 && options?.continuation === undefined) return;
@@ -99,7 +99,7 @@ export const makeLegacyHistoryWriter = Effect.gen(function* () {
         {
           thread_id: legacy.id,
           project_id: legacy.projectId,
-          title: legacy.title,
+          title: options?.transcript?.title ?? legacy.title,
           model_selection_json: encodeJson(legacy.modelSelection),
           runtime_mode: legacy.runtimeMode,
           interaction_mode: legacy.interactionMode,
@@ -152,7 +152,7 @@ export const makeLegacyHistoryWriter = Effect.gen(function* () {
         occurredAt: thread.createdAt,
         payload: thread,
       });
-      const order = options?.transcriptOrder;
+      const order = options?.transcript?.order;
       const messages = order
         ? legacy.messages.toSorted((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0))
         : legacy.messages;
