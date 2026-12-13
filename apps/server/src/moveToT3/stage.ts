@@ -304,11 +304,15 @@ export function desktopHistory(stateDir: string) {
       .prepare(`
       WITH projects AS (SELECT project_id FROM projection_projects WHERE deleted_at IS NULL),
       threads AS (
-        SELECT thread_id FROM orchestration_v2_projection_threads JOIN projects USING(project_id)
+        SELECT thread_id, payload_json FROM orchestration_v2_projection_threads JOIN projects USING(project_id)
         WHERE deleted_at IS NULL
       )
       SELECT (SELECT count(*) FROM projects) AS projects,
-             (SELECT count(*) FROM threads) AS threads,
+             (SELECT count(*) FROM threads
+              WHERE json_extract(payload_json, '$.lineage.relationshipToParent') IS NOT 'subagent'
+                AND json_extract(payload_json, '$.lineage.sideChat') IS NOT 1
+                AND json_extract(payload_json, '$.delegatedFrom') IS NULL) AS threads,
+             EXISTS(SELECT 1 FROM threads WHERE json_extract(payload_json, '$.historyOrigin') = 'v1_import') AS legacy,
              count(*) AS turns, min(m.created_at) AS first
       FROM orchestration_v2_projection_runs r
       JOIN threads USING(thread_id)
@@ -318,14 +322,18 @@ export function desktopHistory(stateDir: string) {
       WHERE m.role = 'user'
         AND json_extract(m.payload_json, '$.createdBy') = 'user'
         AND json_extract(m.payload_json, '$.creationSource') IN ('web','mobile')
+        AND json_extract(m.payload_json, '$.context.guest') IS NULL
         AND json_extract(m.payload_json, '$.scheduledTaskId') IS NULL
+        AND (r.status = 'completed' OR json_extract(r.payload_json, '$.startedAt') IS NOT NULL)
         AND json_extract(m.payload_json, '$.idleCompaction') IS NULL
-        AND json_extract(r.payload_json, '$.delegatedTaskId') IS NULL
         AND json_extract(r.payload_json, '$.restartContinuationOfRunId') IS NULL
         AND json_extract(r.payload_json, '$.usageLimitContinuationOfRunId') IS NULL
     `)
       .get();
-    return row?.turns ? row : undefined;
+    if (!row?.threads) return undefined;
+    // V1 recorded the user role for automation too, without recording the sender.
+    if (row.legacy) return { ...row, first: null };
+    return row.turns ? row : undefined;
   } catch {
     // Optional history must never change readiness.
     return undefined;

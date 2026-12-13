@@ -206,14 +206,19 @@ describe("stageMoveToT3", () => {
       home.seed(
         project("p1", "Sample") +
           thread("t1", "Archive") +
-          thread("t2", "Delegate") +
+          thread("t2", "Fork", { lineage: { relationshipToParent: "fork" }, delegatedFrom: null }) +
+          thread("side", "Side", { lineage: { sideChat: true } }) +
+          thread("sub", "Subagent", { lineage: { relationshipToParent: "subagent" } }) +
+          thread("task", "Task", {
+            delegatedFrom: { environmentId: "other", threadId: "parent", title: "Task" },
+          }) +
           run("r1", "t1", "completed") +
           `
         UPDATE orchestration_v2_projection_threads SET archived_at='${at}';
         INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json)
         VALUES ('m1','t1','r1','user',0,'${at}','${at}','{"createdBy":"user","creationSource":"mobile"}');`,
       );
-      const totals = { projects: 1, threads: 2, turns: 1, first: at };
+      const totals = { projects: 1, threads: 2, turns: 1, first: at, legacy: 0 };
       expect(desktopHistory(home.userdata)).toEqual(totals);
       home.seed(
         "UPDATE orchestration_v2_projection_threads SET deleted_at='gone' WHERE thread_id='t2'",
@@ -235,6 +240,94 @@ describe("stageMoveToT3", () => {
       expect(desktopHistory(home.userdata)).toBeUndefined();
       home.seed("DROP TABLE orchestration_v2_projection_messages");
       expect(desktopHistory(home.userdata)).toBeUndefined();
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("excludes guest posts and cancelled queue entries while retaining started turns", () =>
+    Effect.gen(function* () {
+      const home = yield* makeHome((yield* tempRoot).path);
+      home.seed(
+        project("p1", "Sample") +
+          thread("t1", "Sample") +
+          run("r1", "t1", "cancelled") +
+          `
+        INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json)
+        VALUES ('m1','t1','r1','user',0,'${at}','${at}','{"createdBy":"user","creationSource":"web"}');`,
+      );
+      expect(desktopHistory(home.userdata)).toBeUndefined();
+      home.seed(
+        `UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.startedAt','${at}')`,
+      );
+      expect(desktopHistory(home.userdata)).toMatchObject({ turns: 1 });
+      home.seed(
+        `UPDATE orchestration_v2_projection_messages SET payload_json=json_set(payload_json,'$.context.guest.guestMessageId','guest')`,
+      );
+      expect(desktopHistory(home.userdata)).toBeUndefined();
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("keeps imported history without claiming legacy prompts as personal turns", () =>
+    Effect.gen(function* () {
+      const home = yield* makeHome((yield* tempRoot).path);
+      home.seed(
+        project("p1", "Sample") +
+          thread("t1", "Imported", { historyOrigin: "v1_import" }) +
+          `
+        INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json)
+        VALUES ('old','t1',NULL,'user',0,'2024-01-01','2024-01-01','{"createdBy":"user","creationSource":"server","legacyTurnId":"old"}');`,
+      );
+      expect(desktopHistory(home.userdata)).toEqual({
+        projects: 1,
+        threads: 1,
+        turns: 0,
+        first: null,
+        legacy: 1,
+      });
+      home.seed(
+        run("r1", "t1", "completed") +
+          `
+        INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json)
+        VALUES ('m1','t1','r1','user',0,'${at}','${at}','{"createdBy":"user","creationSource":"web"}');`,
+      );
+      expect(desktopHistory(home.userdata)).toEqual({
+        projects: 1,
+        threads: 1,
+        turns: 1,
+        first: null,
+        legacy: 1,
+      });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("counts the human follow-up in a delegated thread, not the agent’s opening run", () =>
+    Effect.gen(function* () {
+      const home = yield* makeHome((yield* tempRoot).path);
+      home.seed(
+        project("p1", "Sample") +
+          thread("parent", "Parent") +
+          thread("t1", "Delegate", {
+            lineage: {
+              parentThreadId: "parent",
+              relationshipToParent: "subagent",
+              rootThreadId: "parent",
+            },
+          }) +
+          run("r1", "t1", "completed") +
+          `
+        UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.delegatedTaskId','task1');
+        INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,status,requested_at,payload_json)
+        VALUES ('r2','t1',2,'codex','completed','${at}','{"delegatedTaskId":"task2","userMessageId":"m2"}');
+        INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json)
+        VALUES ('m1','t1','r1','user',0,'${at}','${at}','{"createdBy":"agent","creationSource":"mcp"}'),
+               ('m2','t1','r2','user',0,'${at}','${at}','{"createdBy":"user","creationSource":"mobile"}');`,
+      );
+      expect(desktopHistory(home.userdata)).toEqual({
+        projects: 1,
+        threads: 1,
+        turns: 1,
+        first: at,
+        legacy: 0,
+      });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 

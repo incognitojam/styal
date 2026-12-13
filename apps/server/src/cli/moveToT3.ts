@@ -480,6 +480,10 @@ export const moveToT3Command = Command.make("move-to-t3", {
         });
       if (flags.desktopCheck || flags.desktopHistory) {
         const homes = yield* resolveHomes(flags);
+        if (flags.desktopHistory)
+          return yield* Console.log(
+            yield* encodeDesktopCheck({ history: desktopHistory(homes.stateDir) }),
+          );
         const readiness = desktopMoveReadiness(homes.stateDir);
         const existing =
           readiness === "upgrade" ||
@@ -487,11 +491,7 @@ export const moveToT3Command = Command.make("move-to-t3", {
           homes.environment.T3CODE_HOME?.trim()
             ? undefined
             : yield* checkExistingT3Data(homes.t3Home, true, true);
-        const history =
-          flags.desktopHistory && readiness === "ready"
-            ? desktopHistory(homes.stateDir)
-            : undefined;
-        return yield* Console.log(yield* encodeDesktopCheck({ readiness, existing, history }));
+        return yield* Console.log(yield* encodeDesktopCheck({ readiness, existing }));
       }
       if (flags.stageOnly) {
         if (flags.undo) return yield* refusal("--stage-only and --undo cannot be combined.");

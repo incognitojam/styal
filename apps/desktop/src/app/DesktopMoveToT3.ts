@@ -88,13 +88,20 @@ const moverOptions = () => ({
   windowsHide: true,
 });
 
-type History = { projects: number; threads: number; turns: number; first: string };
+type History = {
+  projects: number;
+  threads: number;
+  turns: number;
+  first: string | null;
+  legacy: number;
+};
 
 export function farewellPages(profile: string, state: MoveState) {
   const intro = NodePath.join(profile, "move-intro-seen");
   const history = NodePath.join(profile, "move-history-seen");
   return {
     intro:
+      state.kind !== "unavailable" &&
       state.kind !== "start" &&
       state.kind !== "recover" &&
       state.kind !== "moved" &&
@@ -105,18 +112,27 @@ export function farewellPages(profile: string, state: MoveState) {
   };
 }
 
-async function checkMove(home: Home, history: boolean) {
+async function checkMove(home: Home, signal: AbortSignal) {
   const { stdout } = await NodeUtil.promisify(NodeChildProcess.execFile)(
     process.execPath,
-    [...moverArgs(home), "--desktop-check", ...(history ? ["--desktop-history"] : [])],
-    moverOptions(),
+    [...moverArgs(home), "--desktop-check"],
+    { ...moverOptions(), signal },
   );
   const check: {
     readiness: "upgrade" | "ready" | "empty" | "unavailable";
     existing?: string;
-    history?: History;
   } = JSON.parse(stdout);
   return check;
+}
+
+async function readHistory(home: Home, signal: AbortSignal) {
+  const { stdout } = await NodeUtil.promisify(NodeChildProcess.execFile)(
+    process.execPath,
+    [...moverArgs(home), "--desktop-history"],
+    { ...moverOptions(), signal, timeout: 3000, killSignal: "SIGKILL" },
+  );
+  const result: { history?: History } = JSON.parse(stdout);
+  return result.history;
 }
 
 async function runMover(
@@ -170,20 +186,7 @@ export const offerMove = Effect.fn("desktop.offerMove")(function* (
   home: Home,
   mode: "local" | "other",
 ) {
-  let state: MoveState = moveLaunch(home, mode);
-  const pages = farewellPages(Electron.app.getPath("userData"), state);
-  let history: History | undefined;
-  let existing: string | undefined;
-  if (state.kind === "offer") {
-    const check = yield* Effect.promise(() => checkMove(home, !!pages.history).catch(() => null));
-    history = check?.history;
-    if (check?.readiness === "upgrade") state = { kind: "upgrade" };
-    else if (check?.readiness === "empty" && home.installVariant === "preview")
-      state = { kind: "setup" };
-    else if (check?.readiness === "ready" || check?.readiness === "empty")
-      existing = check.existing;
-    else state = { kind: "unavailable" };
-  }
+  const state = moveLaunch(home, mode);
   if (state.kind === "start") return true;
   const windows = yield* ElectronWindow;
   const win = yield* windows.create(
@@ -200,7 +203,7 @@ export const offerMove = Effect.fn("desktop.offerMove")(function* (
     { auxiliary: true },
   );
   const shutdown = yield* DesktopShutdown;
-  return yield* presentMove(home, win, state, existing, pages, history).pipe(
+  return yield* presentMove(home, win, state).pipe(
     Effect.raceFirst(shutdown.awaitRequest.pipe(Effect.as(false))),
   );
 });
@@ -211,9 +214,6 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
   home: Home,
   win: Electron.BrowserWindow,
   state: MoveState,
-  existing: string | undefined,
-  pages: ReturnType<typeof farewellPages>,
-  history: History | undefined,
 ) {
   const display = (path: string) =>
     path.startsWith(NodePath.join(home.homeDirectory, "/"))
@@ -251,38 +251,51 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
   dt{display:flex;flex:1;align-items:center;gap:14px}
   dt:after{content:"";flex:1;border-bottom:2px dotted #ffffff40}
   dd{margin:0;display:flex;gap:2px;color:#ffd394;font:bold 20px/30px ui-monospace,monospace}
-  dd span{width:20px;text-align:center;border-radius:3px;background:linear-gradient(#384749 49%,#152327 49% 53%,#304144 53%)}
+  .number{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+  dd [aria-hidden]{user-select:none;width:20px;text-align:center;border-radius:3px;background:linear-gradient(#384749 49%,#152327 49% 53%,#304144 53%)}
   small{display:block;margin-top:12px;color:light-dark(#546266,#b3c4c6)}
   @media(max-height:400px){body{padding:14px 18px}main{line-height:1.35}button{padding:9px 12px}}
   </style><header><svg aria-hidden="true" width="42" height="24" viewBox="0 0 42 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-  <path d="M3 3h15v3H3zM3 18h15v3H3zM5 6v12m11-12v12M5 11l11-4M5 15l11-4M8 18l8-3c8-2 8 8 15 4s-1-10-2-4 7 4 11 0"/></svg>styal → T3 Code${home.installVariant === "preview" ? " · Preview" : ""}</header><h1 tabindex="-1"></h1><section><main></main><ol hidden></ol></section><footer></footer>`;
+  <path d="M3 3h15v3H3zM3 18h15v3H3zM5 6v12m11-12v12M5 11l11-4M5 15l11-4M8 18l8-3c8-2 8 8 15 4s-1-10-2-4 7 4 11 0"/></svg>styal → T3 Code${home.installVariant === "preview" ? " · Preview" : ""}</header><h1 tabindex="-1"></h1><section><main aria-live="polite" aria-atomic="true"></main><ol hidden aria-live="polite"></ol></section><footer></footer>`;
   yield* Effect.promise(() =>
     win.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(html)),
   );
   win.show();
-  const render = (
+  const remember = (path: string) => {
+    try {
+      NodeFS.writeFileSync(path, "", { flag: "wx" });
+    } catch {
+      // A read-only profile must still be able to move.
+    }
+  };
+  const render = async (
     title: string,
     detail: string,
     buttons: string[],
     step?: number,
     board?: History,
-  ): Promise<string> =>
-    win.webContents.executeJavaScript(`((title,detail,buttons,step,board)=>{
+    seen?: string,
+  ): Promise<string> => {
+    await win.webContents.executeJavaScript(`((title,detail,buttons,step,board)=>{
       document.querySelector("h1").textContent=title;
       const main=document.querySelector("main");
       main.textContent=detail;
       const section=document.querySelector("section");
       section.scrollTop=0;
-      document.querySelector("h1").focus();
+      if(!step || step===1)document.querySelector("h1").focus();
       if(board){
         const list=document.createElement("dl");
         for(const [label,count] of [["Projects",board.projects],["Threads",board.threads],["Turns you started",board.turns]]){
+          if(!count)continue;
           const row=document.createElement("div");
           const term=document.createElement("dt");
           term.textContent=label;
           const value=document.createElement("dd");
-          value.setAttribute("aria-label",String(count));
-          for(const digit of String(count)){
+          const number=document.createElement("span");
+          number.className="number";
+          number.textContent=count.toLocaleString();
+          value.append(number);
+          for(const digit of number.textContent){
             const tile=document.createElement("span");
             tile.setAttribute("aria-hidden","true");
             tile.textContent=digit;
@@ -293,7 +306,7 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
         }
         const note=document.createElement("small");
         const first=new Date(board.first);
-        note.textContent=first<=new Date() ? "Your first recorded app turn · "+first.toLocaleDateString(undefined,{dateStyle:"long"}) : "";
+        note.textContent=board.first && first<=new Date() ? "Your first recorded app turn · "+first.toLocaleDateString(undefined,{dateStyle:"long"}) : "";
         main.append(list,note);
       }
       const list=document.querySelector("ol");
@@ -302,21 +315,25 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
       if(step) ${JSON.stringify(steps)}.forEach((name,i)=>{
         const row=document.createElement("li");
         row.textContent=(i+1<step?"✓ ":i+1+". ")+name;
-        if(i+1===step)row.className="active";
+        if(i+1===step){row.className="active";row.setAttribute("aria-current","step")}
         list.append(row);
       });
       const footer=document.querySelector("footer");
       footer.replaceChildren();
       if(!buttons.length)return "";
-      return new Promise(resolve=>buttons.forEach(label=>{
+      window.choice=new Promise(resolve=>buttons.forEach(label=>{
         const button=document.createElement("button");
         button.textContent=label;
+        if(label==="Skip")button.style.marginRight="auto";
         button.onclick=()=>resolve(label);
         footer.append(button);
       }));
     })(...${JSON.stringify([title, detail, buttons, step, board])})`);
-  const show = (title: string, detail: string, buttons: string[]) =>
-    Effect.promise(() => render(title, detail, buttons));
+    if (seen) remember(seen);
+    return buttons.length ? win.webContents.executeJavaScript("window.choice") : "";
+  };
+  const show = (title: string, detail: string, buttons: string[], seen?: string) =>
+    Effect.promise(() => render(title, detail, buttons, undefined, undefined, seen));
   const start = () => {
     // Closing the only window quits Electron on Linux and Windows.
     win.off("closed", quit);
@@ -327,15 +344,20 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
   const customHome = (yield* HostProcess.Environment).T3CODE_HOME?.trim();
   const dest = NodePath.join(home.homeDirectory, ".t3");
   const preview = home.installVariant === "preview";
-  const remember = (path: string) => {
-    try {
-      NodeFS.writeFileSync(path, "", { flag: "wx" });
-    } catch {
-      // A read-only profile must still be able to move.
-    }
-  };
+  let existing: string | undefined;
+  let ready = false;
+  if (state.kind === "offer") {
+    yield* Effect.promise(() => render("Move to T3 Code", "Checking your data…", []));
+    const check = yield* Effect.promise((signal) => checkMove(home, signal).catch(() => null));
+    if (check?.readiness === "upgrade") state = { kind: "upgrade" };
+    else if (check?.readiness === "empty" && preview) state = { kind: "setup" };
+    else if (check?.readiness === "ready" || check?.readiness === "empty") {
+      existing = check.existing;
+      ready = check.readiness === "ready";
+    } else state = { kind: "unavailable" };
+  }
+  const pages = farewellPages(Electron.app.getPath("userData"), state);
   if (pages.intro) {
-    remember(pages.intro);
     const choice = yield* show(
       "One last stop.",
       "We’re no longer developing styal in its current form. We’ve loved building it, and we’re glad you came along.\n\nWe built this tool to help you move your projects, conversations, attachments and provider settings to T3 Code. You can see what changes before you decide." +
@@ -343,22 +365,43 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
           ? "\n\nThis preview uses its own data. Your regular styal history stays separate."
           : ""),
       ["Maybe later", "Let’s go"],
+      pages.intro,
     );
     if (choice === "Maybe later") return start();
   }
-  if (pages.history && history) {
-    remember(pages.history);
-    const answer = yield* Effect.promise(() =>
-      render(
-        "We’ve been busy together.",
-        (preview ? "This preview" : "This profile") +
-          " on this computer, including archives. Only turns you started in the app are counted.",
-        ["What changes", "Continue"],
-        undefined,
-        history,
+  if (ready && pages.history) {
+    const history = yield* Effect.promise((signal) =>
+      readHistory(home, signal).catch(() => undefined),
+    ).pipe(
+      Effect.raceFirst(
+        show("A look back", "Counting your local history…", ["Skip"]).pipe(Effect.as(undefined)),
       ),
     );
-    if (answer === "What changes") yield* show("What changes", changes, ["Continue"]);
+    if (!history) remember(pages.history);
+    else {
+      const detail =
+        (preview ? "This preview" : "This profile") +
+        " on this computer, including archives." +
+        (history.legacy
+          ? history.turns
+            ? " The turn count excludes imported messages."
+            : " Older conversations don’t tell us which turns you started."
+          : " Only turns you started in the app are counted.");
+      for (;;) {
+        const answer = yield* Effect.promise(() =>
+          render(
+            "We’ve been busy together.",
+            detail,
+            ["What changes", "Continue"],
+            undefined,
+            history,
+            pages.history,
+          ),
+        );
+        if (answer === "Continue") break;
+        yield* show("What changes", changes, ["Back"]);
+      }
+    }
   }
   if (state.kind === "other") {
     yield* show(
