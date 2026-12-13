@@ -19,7 +19,7 @@ import { replaceFileDurably, syncDirectory } from "../serviceLauncher.ts";
 import { STOCK_ENGINE_VERSION } from "./engine.ts";
 import { STAGE_COMPLETE_FILE } from "./firstBoot.ts";
 import { MOVED_MARKER_FILE, MovedMarker } from "./marker.ts";
-import { verifyIncludedFiles, historyRefusal } from "./includeHistory.ts";
+import { fileHash, verifyIncludedFiles, historyRefusal } from "./includeHistory.ts";
 import { MoveToT3Refusal } from "./refusal.ts";
 
 /** In the styal home from before styal is stopped until the move or its undo has finished. */
@@ -33,6 +33,7 @@ export const JOURNAL_FILE = "move-to-t3-journal.json";
  */
 export const Journal = Schema.Struct({
   historyStamp: Schema.optional(Schema.String),
+  stagedDatabaseSha256: Schema.optional(Schema.String),
   phase: Schema.Literals(["stopping", "switching", "moved", "undoing"]),
   t3Home: Schema.String,
   stageDir: Schema.String,
@@ -351,13 +352,17 @@ export const verifyStage = Effect.fn("moveToT3.verifyStage")(function* (stageDir
   if (marker.value.engine !== STOCK_ENGINE_VERSION)
     return yield* notVerified(`it was checked with T3 Code ${marker.value.engine}`);
   const dbPath = NodePath.join(stageDir, "userdata", "statev2.sqlite");
+  const open = () => {
+    const wal = NodeFS.lstatSync(dbPath + "-wal", { throwIfNoEntry: false });
+    return (
+      NodeFS.lstatSync(dbPath + "-journal", { throwIfNoEntry: false }) !== undefined ||
+      (wal !== undefined && (!wal.isFile() || wal.size > 0))
+    );
+  };
   const found = yield* attempt("reading the staged database", () => {
-    if (!NodeFS.statSync(dbPath, { throwIfNoEntry: false })?.isFile()) return undefined;
-    if (
-      NodeFS.existsSync(`${dbPath}-journal`) ||
-      (NodeFS.statSync(`${dbPath}-wal`, { throwIfNoEntry: false })?.size ?? 0) > 0
-    )
-      return "open";
+    const file = NodeFS.lstatSync(dbPath, { throwIfNoEntry: false });
+    if (!file?.isFile() || file.nlink !== 1) return undefined;
+    if (open()) return "open";
     // Read-write so closing removes the WAL and index files a reader leaves; nothing is written.
     const db = new NodeSqlite.DatabaseSync(dbPath);
     try {
@@ -382,7 +387,11 @@ export const verifyStage = Effect.fn("moveToT3.verifyStage")(function* (stageDir
     Object.entries(marker.value.counts).some(([name, n]) => found.counts[name] !== n)
   )
     return yield* notVerified("its database changed after it was checked");
-  return marker.value;
+  // Hash only after closing SQLite. A recovery must never open or hash an installed home.
+  const digest = yield* attempt("checking the closed staging database", () => fileHash(dbPath));
+  if (yield* attempt("checking the staging journal", open))
+    return yield* notVerified("its database was opened after it was checked");
+  return digest;
 });
 
 /**
@@ -566,7 +575,15 @@ export const switchIn = Effect.fn("moveToT3.switchIn")(function* (input: {
   } else {
     if (!resumableLayout(input.styalHome, journal))
       return yield* unknownLayout(paths, journal.folders);
-    if (identity(paths.staged) !== undefined) yield* verifyStage(journal.stageDir);
+    if (identity(paths.staged) !== undefined) {
+      const digest = yield* verifyStage(journal.stageDir);
+      // Older journals carry only the completion marker and folder identities.
+      if (journal.stagedDatabaseSha256 !== undefined && digest !== journal.stagedDatabaseSha256)
+        return yield* refuse(
+          "The staging folder cannot be switched in because its database changed after verification.",
+          ["Stage not verified: database digest changed"],
+        );
+    }
     yield* writeMarker(paths, journal, journal.folders);
     for (const folder of [paths.staged, paths.setAside, paths.dest]) yield* refuseT3Running(folder);
     yield* input.checkT3;

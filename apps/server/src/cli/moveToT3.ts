@@ -409,10 +409,10 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
         yield* lockStyalHome(homes);
         yield* stage(journal.stageDir);
         yield* step("staged");
-        yield* verifyStage(journal.stageDir);
+        const stagedDatabaseSha256 = yield* verifyStage(journal.stageDir);
         return yield* switchIn({
           styalHome,
-          journal,
+          journal: { ...journal, stagedDatabaseSha256 },
           platform,
           setAsideT3Data: input.setAsideT3Data,
           desktopMove: input.desktopMove,

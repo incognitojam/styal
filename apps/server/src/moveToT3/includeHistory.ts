@@ -73,7 +73,7 @@ function attachmentFile(dir: string, name: string) {
   return NodePath.join(folder, name);
 }
 
-function fileHash(file: string, expectedSize?: number) {
+export function fileHash(file: string, expectedSize?: number) {
   const before = stat(file);
   requireSafe(
     before &&
@@ -521,8 +521,18 @@ export async function includeHistory(
                   "threadId" in e.payload && e.payload.threadId === threadId,
                   "event ownership",
                 );
+              // V1 breaks timestamp ties by message ID, independently of the last streaming delta.
+              const transcriptOrder = new Map<string, number>();
+              for (const row of source
+                .prepare(
+                  "SELECT message_id,is_streaming FROM projection_thread_messages WHERE thread_id=? ORDER BY created_at,message_id",
+                )
+                .iterate(threadId)) {
+                requireSafe(row.is_streaming === 0, "unfinished legacy message");
+                transcriptOrder.set(String(row.message_id), transcriptOrder.size);
+              }
               yield* writeLegacy(events, {
-                preserveSystemMessages: true,
+                transcriptOrder,
                 ...(continuation ? { continuation } : {}),
               });
               if (continuation) {
@@ -558,24 +568,42 @@ export async function includeHistory(
                   ids.every((row) => messages.has(String(row.message_id))),
               );
             } else {
-              const thoughts = yield* sql<{
+              const timeline = yield* sql<{
                 turn_item_id: string;
+                type: string;
                 text: string;
-              }>`SELECT turn_item_id,json_extract(payload_json,'$.text') AS text FROM orchestration_v2_projection_turn_items WHERE thread_id=${threadId} AND type='reasoning'`;
-              const reasoning = new Map(thoughts.map((r) => [r.turn_item_id, r.text]));
+                status: string;
+              }>`
+                SELECT turn_item_id,type,status,CASE WHEN type='system_notice' THEN json_extract(payload_json,'$.message') ELSE json_extract(payload_json,'$.text') END AS text
+                FROM orchestration_v2_projection_turn_items WHERE thread_id=${threadId}
+                  AND type IN ('user_message','assistant_message','reasoning','system_notice')
+                  AND turn_item_id NOT GLOB 'import:v1:activity:*'
+                ORDER BY ordinal,turn_item_id`;
+              let index = 0;
               for (const row of source
                 .prepare(
-                  "SELECT message_id,role,text,attachments_json FROM projection_thread_messages WHERE thread_id=?",
+                  "SELECT message_id,role,text,attachments_json FROM projection_thread_messages WHERE thread_id=? ORDER BY created_at,message_id",
                 )
                 .iterate(threadId)) {
                 const key = String(row.message_id);
+                const item = timeline[index++];
+                const special = row.role === "reasoning" || row.role === "system";
+                requireSafe(
+                  item &&
+                    item.turn_item_id ===
+                      (special ? "import:v1:item:" : "migration:v1:turn-item:") + key &&
+                    item.type ===
+                      (row.role === "system"
+                        ? "system_notice"
+                        : row.role === "reasoning"
+                          ? "reasoning"
+                          : String(row.role) + "_message") &&
+                    item.status === "completed" &&
+                    item.text === row.text,
+                  "legacy transcript order or content mismatch",
+                );
                 if (row.role === "reasoning") {
-                  const item = "import:v1:item:" + key;
-                  requireSafe(
-                    reasoning.get(item) === row.text &&
-                      reasoning.delete(item) &&
-                      !decodeAttachments(row.attachments_json ?? "[]").length,
-                  );
+                  requireSafe(!decodeAttachments(row.attachments_json ?? "[]").length);
                 } else {
                   const json = messages.get(key);
                   requireSafe(json, "missing legacy message");
@@ -590,7 +618,10 @@ export async function includeHistory(
                   messages.delete(key);
                 }
               }
-              requireSafe(!messages.size && !reasoning.size, "legacy transcript mismatch");
+              requireSafe(
+                !messages.size && index === timeline.length,
+                "legacy transcript mismatch",
+              );
             }
           }
         }

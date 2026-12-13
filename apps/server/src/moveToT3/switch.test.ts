@@ -62,8 +62,8 @@ const stageInto = (
        CREATE TABLE projection_projects (project_id TEXT);
        INSERT INTO projection_projects VALUES ('p');
        ${threadsTable(2)}
-       CREATE TABLE orchestration_v2_projection_messages (message_id TEXT);
-       INSERT INTO orchestration_v2_projection_messages VALUES ('m1'), ('m2'), ('m3');
+       CREATE TABLE orchestration_v2_projection_messages (message_id TEXT, text TEXT DEFAULT 'first');
+       INSERT INTO orchestration_v2_projection_messages(message_id) VALUES ('m1'), ('m2'), ('m3');
        CREATE TABLE orchestration_v2_projection_turn_items (turn_item_id TEXT);
        INSERT INTO orchestration_v2_projection_turn_items VALUES ('i1'), ('i2'), ('i3'), ('i4');`,
     );
@@ -319,8 +319,19 @@ describe("runMoveToT3", () => {
         ).toBe("late");
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
-  it.effect.each(["source", "staged", "missing", "restart", "unchanged", "before"])(
-    "rechecks included attachments and locks across renames (%s)",
+  const interruptedCases = [
+    "database",
+    "wal",
+    "old journal",
+    "source",
+    "staged",
+    "missing",
+    "restart",
+    "unchanged",
+    "before",
+  ] as const;
+  it.effect.each(interruptedCases)(
+    "rechecks the staged database, included attachments and locks across renames (%s)",
     (problem) =>
       Effect.gen(function* () {
         const homes = yield* makeHomes(1);
@@ -353,6 +364,19 @@ describe("runMoveToT3", () => {
         expect(Exit.isFailure(interrupted)).toBe(true);
         if (problem !== "before") {
           const journal = journalOf(homes);
+          const database = NodePath.join(journal.stageDir, "userdata", "statev2.sqlite");
+          const edit =
+            "UPDATE orchestration_v2_projection_messages SET text='other' WHERE message_id='m1'";
+          if (problem === "database") writeDb(database, edit);
+          if (problem === "old journal") {
+            delete journal.stagedDatabaseSha256;
+            NodeFS.writeFileSync(
+              NodePath.join(homes.styalHome, JOURNAL_FILE),
+              JSON.stringify(journal),
+            );
+          }
+          using writer = problem === "wal" ? new NodeSqlite.DatabaseSync(database) : undefined;
+          writer?.exec("PRAGMA journal_mode=WAL;" + edit);
           const file = NodePath.join(
             problem === "source"
               ? journal.folders.setAside
@@ -367,7 +391,7 @@ describe("runMoveToT3", () => {
           );
           if (problem === "restart") lock.exec("BEGIN EXCLUSIVE");
           const result = yield* move(homes, service);
-          if (problem === "unchanged") {
+          if (problem === "unchanged" || problem === "old journal") {
             expect(failure(result)).toBe("");
             expect(marked(homes)).toBe(true);
             return;
@@ -376,7 +400,9 @@ describe("runMoveToT3", () => {
             expect(failure(result)).toContain("running");
             lock.exec("ROLLBACK");
             expect(failure(yield* move(homes, service, { undo: true }))).toBe("");
-          } else expect(failure(result)).toContain("safely include");
+          } else if (problem === "database" || problem === "wal")
+            expect(failure(result)).toContain("cannot be switched in");
+          else expect(failure(result)).toContain("safely include");
         }
         expect(service.state.calls).toEqual(["suspend", "resume"]);
         expect(marked(homes)).toBe(false);
@@ -565,6 +591,10 @@ describe("runMoveToT3", () => {
           if (killAfter === "moved-in") {
             const work = NodePath.join(homes.dest, "new-work.txt");
             NodeFS.writeFileSync(work, "new work");
+            writeDb(
+              NodePath.join(homes.dest, "statev2.sqlite"),
+              "UPDATE orchestration_v2_projection_messages SET text='new work'",
+            );
             const lock = new NodeSqlite.DatabaseSync(
               NodePath.join(homes.styalHome, "userdata", "server-owner.sqlite"),
             );
@@ -592,6 +622,16 @@ describe("runMoveToT3", () => {
             continue;
           }
           expectMoved(homes, before);
+          if (killAfter === "moved-in") {
+            using installed = new NodeSqlite.DatabaseSync(
+              NodePath.join(homes.dest, "statev2.sqlite"),
+              { readOnly: true },
+            );
+            expect(
+              installed.prepare("SELECT text FROM orchestration_v2_projection_messages").get()
+                ?.text,
+            ).toBe("new work");
+          }
           expect(service.state.on).toBe(false);
           expect(failure(yield* move(homes, service, { undo: true }))).toBe("");
           expectAsBefore(homes, before, service);

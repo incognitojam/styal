@@ -254,7 +254,11 @@ describe("stageMoveToT3", () => {
       }
       if (scenario === "system")
         db.exec(`UPDATE orchestration_events SET payload_json=json_set(payload_json,'$.role','system') WHERE json_extract(payload_json,'$.messageId')='fixture-message-12' AND event_type='thread.message-sent';
-          UPDATE projection_thread_messages SET role='system' WHERE message_id='fixture-message-12'`);
+          UPDATE projection_thread_messages SET role='system' WHERE message_id='fixture-message-12';
+          UPDATE projection_thread_messages SET created_at='${at}' WHERE thread_id='thread-settled';
+          UPDATE orchestration_events SET payload_json=json_set(payload_json,'$.createdAt','${at}') WHERE stream_id='thread-settled' AND event_type='thread.message-sent';
+          UPDATE orchestration_events SET sequence=-sequence WHERE sequence IN (57,60);
+          UPDATE orchestration_events SET sequence=117+sequence WHERE sequence<0`);
       if (scenario === "revert") {
         db.exec(`INSERT INTO orchestration_events SELECT NULL,'revert',aggregate_kind,stream_id,stream_version+1,'thread.reverted',occurred_at,NULL,NULL,NULL,actor_kind,'{"threadId":"thread-completed","turnCount":0}','{}' FROM orchestration_events WHERE stream_id='thread-completed' ORDER BY sequence DESC LIMIT 1;
           DELETE FROM projection_thread_messages WHERE thread_id='thread-completed'`);
@@ -366,10 +370,11 @@ describe("stageMoveToT3", () => {
         expect(
           copy
             .prepare(
-              "SELECT type FROM orchestration_v2_projection_turn_items WHERE turn_item_id='import:v1:item:fixture-message-12'",
+              "SELECT type FROM orchestration_v2_projection_turn_items WHERE thread_id='thread-settled' AND type IN ('assistant_message','system_notice','reasoning') ORDER BY ordinal",
             )
-            .get()?.type,
-        ).toBe("system_notice");
+            .all()
+            .map((r) => r.type),
+        ).toEqual(["assistant_message", "system_notice", "reasoning"]);
       if (scenario === "provider")
         expect(
           copy
@@ -402,6 +407,7 @@ describe("stageMoveToT3", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
   it.effect.each([
+    "unfinished",
     "bad cursor",
     "legacy transfer",
     "message collision",
@@ -426,6 +432,7 @@ describe("stageMoveToT3", () => {
       const home = yield* makeHome((yield* tempRoot).path);
       const dir = NodePath.join(home.t3Home, "userdata");
       const fixture = [
+        "unfinished",
         "bad cursor",
         "legacy transfer",
         "missing message",
@@ -446,6 +453,10 @@ describe("stageMoveToT3", () => {
       using db = new NodeSqlite.DatabaseSync(file);
       db.exec(NodeFS.readFileSync(NodePath.join(dir, "state.sql"), "utf8"));
       db.exec("PRAGMA journal_mode=WAL;UPDATE projection_projects SET title='Sample'");
+      if (problem === "unfinished")
+        db.exec(
+          "UPDATE projection_thread_messages SET is_streaming=1 WHERE thread_id='thread-settled' AND role='assistant';DELETE FROM orchestration_events WHERE sequence=62",
+        );
       if (problem === "bad cursor")
         db.exec("UPDATE provider_session_runtime SET resume_cursor_json='{}'");
       if (problem === "legacy transfer")
@@ -519,6 +530,7 @@ describe("stageMoveToT3", () => {
       const originals = [treeDigest(home.userdata), treeDigest(dir)];
       const failure = yield* Effect.flip(stage(home, { historyToken: scan.token }));
       expect(failure.message).toContain("Couldn’t safely include");
+      if (problem === "unfinished") expect(failure.message).toContain("unfinished");
       if (problem === "provenance") expect(failure.message).toContain("legacy fork");
       if (problem === "unknown item") expect(failure.message).toContain("V2");
       if (problem === "bad cursor") expect(failure.message).toContain("continuation");

@@ -59,7 +59,7 @@ export const makeLegacyHistoryWriter = Effect.gen(function* () {
     sourceInput: ReadonlyArray<Omit<OrchestrationEvent, "sequence">>,
     options?: {
       readonly continuation?: HistoricalProviderContinuation;
-      readonly preserveSystemMessages?: boolean;
+      readonly transcriptOrder?: ReadonlyMap<string, number>;
     },
   ) {
     if (sourceInput.length === 0 && options?.continuation === undefined) return;
@@ -152,8 +152,12 @@ export const makeLegacyHistoryWriter = Effect.gen(function* () {
         occurredAt: thread.createdAt,
         payload: thread,
       });
-      for (const [ordinal, message] of legacy.messages.entries()) {
-        if (message.role === "system" && options?.preserveSystemMessages) {
+      const order = options?.transcriptOrder;
+      const messages = order
+        ? legacy.messages.toSorted((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0))
+        : legacy.messages;
+      for (const [ordinal, message] of messages.entries()) {
+        if (message.role === "system" && order) {
           const occurredAt = DateTime.makeUnsafe(message.updatedAt);
           events.push(
             {
