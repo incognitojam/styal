@@ -12,17 +12,28 @@ it.effect("offers only the opted-in local backend and waits for old homes to sta
     const path = yield* Path.Path;
     const baseDir = yield* fs.makeTempDirectoryScoped();
     const stateDir = path.join(baseDir, "userdata");
-    const home = { baseDir, stateDir };
+    const home = { baseDir, stateDir, installVariant: "production" as const };
     const settings = { localEnvironmentEnabled: true, wslOnly: false, wslBackendEnabled: true };
-    assert.equal(moveMode(undefined, home, settings), "off");
+    const preview = { ...home, installVariant: "preview" as const };
+    assert.equal(moveMode(undefined, home, settings, true), "off");
+    assert.equal(
+      moveMode(undefined, { ...home, installVariant: "development" }, settings, true),
+      "off",
+    );
+    assert.equal(moveMode(undefined, preview, settings, false), "off");
+    assert.equal(moveMode(undefined, preview, settings, true), "local");
+    assert.equal(moveMode("0", preview, settings, true), "off");
+    assert.equal(moveLaunch(preview).kind, "setup");
+    assert.equal(moveLaunch(preview, "other").kind, "other");
     assert.equal(moveMode("1", home, { ...settings, localEnvironmentEnabled: false }), "other");
     assert.equal(moveMode("1", home, { ...settings, wslOnly: true }), "other");
-    assert.equal(moveMode("1", { baseDir, stateDir: path.join(baseDir, "dev") }, settings), "off");
+    assert.equal(moveMode("1", { ...home, stateDir: path.join(baseDir, "dev") }, settings), "off");
     assert.equal(moveMode("1", home, settings), "local");
     assert.equal(moveLaunch(home).kind, "start");
     yield* fs.makeDirectory(stateDir);
     yield* fs.writeFileString(path.join(stateDir, "state.sqlite"), "");
     assert.equal(moveLaunch(home).kind, "upgrade");
+    assert.equal(moveLaunch(preview).kind, "upgrade");
     yield* fs.writeFileString(path.join(stateDir, "statev2.sqlite"), "");
     assert.equal(moveLaunch(home).kind, "offer");
   }).pipe(Effect.provide(NodeServices.layer)),
@@ -36,7 +47,7 @@ it.effect(
       const path = yield* Path.Path;
       const baseDir = yield* fs.makeTempDirectoryScoped();
       const stateDir = path.join(baseDir, "userdata");
-      const home = { baseDir, stateDir };
+      const home = { baseDir, stateDir, installVariant: "preview" as const };
       const journal = path.join(baseDir, "move-to-t3-journal.json");
       yield* fs.makeDirectory(stateDir);
       yield* fs.writeFileString(journal, '{"phase":"switching"}');
@@ -44,7 +55,7 @@ it.effect(
       yield* fs.writeFileString(path.join(stateDir, "moved-to-t3.json"), "{}");
       assert.equal(moveLaunch(home).kind, "recover");
       yield* fs.writeFileString(journal, '{"phase":"moved","t3Home":"custom"}');
-      assert.deepEqual(moveLaunch(home), { kind: "moved", destination: "custom" });
+      assert.deepEqual(moveLaunch(home, "other"), { kind: "moved", destination: "custom" });
       yield* fs.writeFileString(journal, "{");
       assert.equal(moveLaunch(home).kind, "recover");
     }).pipe(Effect.provide(NodeServices.layer)),

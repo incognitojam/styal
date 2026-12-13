@@ -285,15 +285,15 @@ function needsSettingsFold(original: JsonRecord, hasProjects: boolean) {
 }
 
 // The desktop checks before downloading the engine or stopping a service. Staging still checks its snapshot.
-export function needsMoveStartup(stateDir: string) {
+export function desktopMoveReadiness(stateDir: string) {
   const file = NodePath.join(stateDir, "statev2.sqlite");
   const recorded = recordedMigrations(file);
-  if (!recorded) return false;
+  if (!recorded) return "unavailable";
   if (
     (recorded.upstream.at(-1)?.id ?? 0) < BUILD_MIGRATION_HEAD ||
     (recorded.fork.at(-1)?.id ?? 0) < BUILD_FORK_MIGRATION_HEAD
   )
-    return true;
+    return "upgrade";
   const db = new NodeSqlite.DatabaseSync(file, { readOnly: true });
   try {
     if (
@@ -305,18 +305,16 @@ export function needsMoveStartup(stateDir: string) {
         )
         .get()
     )
-      return true;
+      return "upgrade";
     const settingsPath = NodePath.join(stateDir, "settings.json");
     const settings: unknown = NodeFS.existsSync(settingsPath)
       ? JSON.parse(NodeFS.readFileSync(settingsPath, "utf8"))
       : {};
-    return (
-      isRecord(settings) &&
-      needsSettingsFold(
-        settings,
-        !!db.prepare("SELECT 1 FROM projection_projects WHERE deleted_at IS NULL LIMIT 1").get(),
-      )
-    );
+    const hasProjects = !!db
+      .prepare("SELECT 1 FROM projection_projects WHERE deleted_at IS NULL LIMIT 1")
+      .get();
+    if (isRecord(settings) && needsSettingsFold(settings, hasProjects)) return "upgrade";
+    return hasProjects ? "ready" : "empty";
   } finally {
     db.close();
   }

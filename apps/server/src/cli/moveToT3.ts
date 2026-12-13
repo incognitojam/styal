@@ -29,7 +29,7 @@ import {
 import { findStockManagedPolicy, firstBootStock } from "../moveToT3/firstBoot.ts";
 import { MOVED_MARKER_FILE, undoScope } from "../moveToT3/marker.ts";
 import { MoveToT3Failed, MoveToT3Refusal } from "../moveToT3/refusal.ts";
-import { needsMoveStartup, stageMoveToT3 } from "../moveToT3/stage.ts";
+import { desktopMoveReadiness, stageMoveToT3 } from "../moveToT3/stage.ts";
 import {
   type Journal,
   type StepHook,
@@ -473,16 +473,17 @@ export const moveToT3Command = Command.make("move-to-t3", {
         });
       if (flags.desktopCheck) {
         const homes = yield* resolveHomes(flags);
-        const upgrade = needsMoveStartup(homes.stateDir);
+        const readiness = desktopMoveReadiness(homes.stateDir);
         const userdata = NodePath.join(homes.t3Home, "userdata");
         const existing =
-          upgrade ||
+          readiness === "upgrade" ||
+          readiness === "unavailable" ||
           homes.environment.T3CODE_HOME?.trim() ||
           !NodeFS.existsSync(userdata) ||
           !NodeFS.readdirSync(userdata).length
             ? undefined
             : yield* checkExistingT3Data(homes.t3Home, true);
-        return yield* Console.log(yield* encodeDesktopCheck({ upgrade, existing }));
+        return yield* Console.log(yield* encodeDesktopCheck({ readiness, existing }));
       }
       if (flags.stageOnly) {
         if (flags.undo) return yield* refusal("--stage-only and --undo cannot be combined.");

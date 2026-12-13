@@ -42,6 +42,8 @@ import * as DesktopWslBackend from "../wsl/DesktopWslBackend.ts";
 import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
+declare const __STYAL_MOVE_PREVIEW__: boolean;
+
 const DEFAULT_DESKTOP_BACKEND_PORT = 3773;
 const MAX_TCP_PORT = 65_535;
 const DESKTOP_BACKEND_PORT_PROBE_HOSTS = ["127.0.0.1", "0.0.0.0", "::"] as const;
@@ -394,6 +396,7 @@ const startup = Effect.gen(function* () {
     (yield* HostProcess.Environment).STYAL_MOVE_TO_T3,
     environment,
     yield* desktopSettings.get,
+    typeof __STYAL_MOVE_PREVIEW__ !== "undefined" && __STYAL_MOVE_PREVIEW__,
   );
   if (mode !== "off") {
     const start = yield* offerMove(environment, mode).pipe(

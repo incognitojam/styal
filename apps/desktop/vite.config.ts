@@ -65,6 +65,12 @@ export default defineConfig({
       outExtensions: () => ({ js: ".cjs" }),
       outputOptions: { codeSplitting: false },
       entry: ["src/main.ts"],
+      define: {
+        __STYAL_MOVE_PREVIEW__: JSON.stringify(
+          process.env.GITHUB_REPOSITORY === "incognitojam/styal" &&
+            process.env.GITHUB_REF === "refs/pull/1831/merge",
+        ),
+      },
       clean: true,
       deps: {
         alwaysBundle: (id) => !id.startsWith("node:") && !isMainProcessExternal(id),

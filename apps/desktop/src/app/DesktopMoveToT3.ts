@@ -15,15 +15,17 @@ import type { DesktopEnvironment } from "./DesktopEnvironment.ts";
 
 type Home = Pick<
   DesktopEnvironment["Service"],
-  "baseDir" | "stateDir" | "homeDirectory" | "backendEntryPath"
+  "baseDir" | "stateDir" | "homeDirectory" | "backendEntryPath" | "installVariant"
 >;
 
 export function moveMode(
   flag: string | undefined,
-  home: Pick<Home, "baseDir" | "stateDir">,
+  home: Pick<Home, "baseDir" | "stateDir" | "installVariant">,
   settings: { localEnvironmentEnabled: boolean; wslOnly: boolean; wslBackendEnabled: boolean },
+  previewBuild = false,
 ) {
-  if (flag !== "1") return "off";
+  if (flag !== "1" && !(flag === undefined && previewBuild && home.installVariant === "preview"))
+    return "off";
   if (!settings.localEnvironmentEnabled || (settings.wslOnly && settings.wslBackendEnabled))
     return "other";
   return NodePath.isAbsolute(home.baseDir) &&
@@ -32,7 +34,10 @@ export function moveMode(
     : "off";
 }
 
-export function moveLaunch(home: Pick<Home, "baseDir" | "stateDir">) {
+export function moveLaunch(
+  home: Pick<Home, "baseDir" | "stateDir" | "installVariant">,
+  mode: "local" | "other" = "local",
+) {
   const journal = NodePath.join(home.baseDir, "move-to-t3-journal.json");
   const marked = NodeFS.existsSync(NodePath.join(home.stateDir, "moved-to-t3.json"));
   if (NodeFS.existsSync(journal)) {
@@ -46,9 +51,11 @@ export function moveLaunch(home: Pick<Home, "baseDir" | "stateDir">) {
     return { kind: "recover" } as const;
   }
   if (marked) return { kind: "recover" } as const;
+  if (mode === "other") return { kind: "other" } as const;
   if (!NodeFS.existsSync(NodePath.join(home.stateDir, "statev2.sqlite"))) {
     if (NodeFS.existsSync(NodePath.join(home.stateDir, "state.sqlite")))
       return { kind: "upgrade" } as const;
+    if (home.installVariant === "preview") return { kind: "setup" } as const;
     return { kind: "start" } as const;
   }
   return { kind: "offer" } as const;
@@ -87,7 +94,8 @@ async function checkMove(home: Home) {
     [...moverArgs(home), "--desktop-check"],
     moverOptions(),
   );
-  const check: { upgrade: boolean; existing?: string } = JSON.parse(stdout);
+  const check: { readiness: "upgrade" | "ready" | "empty" | "unavailable"; existing?: string } =
+    JSON.parse(stdout);
   return check;
 }
 
@@ -138,15 +146,16 @@ export const offerMove = Effect.fn("desktop.offerMove")(function* (
   home: Home,
   mode: "local" | "other",
 ) {
-  let state: MoveState = mode === "other" ? { kind: "other" } : moveLaunch(home);
+  let state: MoveState = moveLaunch(home, mode);
   let existing: string | undefined;
   if (state.kind === "offer") {
     const check = yield* Effect.promise(() => checkMove(home).catch(() => null));
-    if (!check) state = { kind: "unavailable" };
-    else {
-      if (check.upgrade) state = { kind: "upgrade" };
+    if (check?.readiness === "upgrade") state = { kind: "upgrade" };
+    else if (check?.readiness === "empty" && home.installVariant === "preview")
+      state = { kind: "setup" };
+    else if (check?.readiness === "ready" || check?.readiness === "empty")
       existing = check.existing;
-    }
+    else state = { kind: "unavailable" };
   }
   if (state.kind === "start") return true;
   const windows = yield* ElectronWindow;
@@ -169,7 +178,7 @@ export const offerMove = Effect.fn("desktop.offerMove")(function* (
   );
 });
 
-type MoveState = ReturnType<typeof moveLaunch> | { kind: "other" | "unavailable" };
+type MoveState = ReturnType<typeof moveLaunch> | { kind: "unavailable" };
 
 const presentMove = Effect.fn("desktop.presentMove")(function* (
   home: Home,
@@ -262,16 +271,22 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
     );
     return start();
   }
+  const preview = home.installVariant === "preview";
+  const destination = display(customHome || dest);
+  const source = display(home.baseDir);
+  const target = customHome
+    ? `Your configured T3 Code folder is ${destination}.`
+    : `Moving writes to your real T3 Code folder (${destination}).`;
   if (state.kind === "upgrade") {
     const alt =
       (yield* HostProcess.Platform) === "darwin" ? "" : " Press Alt if the menu is hidden.";
     yield* show(
-      "Open styal to finish updating",
-      "Before moving to T3 Code, let styal update your projects and import older threads. Leave it open until your old threads open normally.\n\nThen choose Help → " +
-        moveMenuLabel +
-        " or reopen styal." +
-        alt,
-      ["Open styal"],
+      preview ? "Finish preparing the preview" : "Open styal to finish updating",
+      (preview
+        ? "Open the preview so styal can prepare your project settings and import any older threads. Wait until your projects and threads open normally."
+        : "Before moving to T3 Code, let styal update your projects and import older threads. Leave it open until your old threads open normally.") +
+        `\n\nThen choose Help → ${moveMenuLabel} or reopen ${preview ? "the preview" : "styal"}.${alt}`,
+      [preview ? "Open preview" : "Open styal"],
     );
     return start();
   }
@@ -327,16 +342,25 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
         return false;
       undo = true;
     } else {
+      const setup = state.kind === "setup";
+      const intro = preview
+        ? `You’re moving preview data (${source}). Your regular styal history stays separate. ${target}`
+        : `styal is ending. Move local projects and threads from ${source} to ${destination}.`;
       const answer = yield* show(
         "Move to T3 Code",
-        `styal is ending. Move local projects and threads from ${display(home.baseDir)} to ${display(customHome || dest)}.\n\n${undoScope}\n\nSave drafts, finish work and quit T3 Code. styal’s service will stop. Move remote and WSL homes separately first. You’ll lose access here until Undo.`,
-        ["What changes", "Later", "Move now"],
+        setup
+          ? `This preview has its own history. Your regular styal projects stay separate. There’s no preview project to move yet.\n\nOpen the preview and choose Add project → Local folder to add a test folder. You can start without an agent. Then reopen the preview or choose Help → ${moveMenuLabel}\n\n${target} Use a separate test account.`
+          : `${intro}\n\n${undoScope}\n\nSave drafts, finish work and quit T3 Code. styal’s service will stop. Move remote and WSL homes separately first. You’ll lose access here until Undo.`,
+        setup
+          ? ["What changes", "Quit", "Open preview"]
+          : ["What changes", "Later", customHome ? "View instructions" : "Move now"],
       );
       if (answer === "Later") return start();
       if (answer === "What changes") {
         yield* show("What changes", changes, ["Back"]);
         continue;
       }
+      if (setup) return answer === "Open preview" ? start() : false;
       if (customHome) {
         const choice = yield* show(
           "Check your T3 Code home",
@@ -349,7 +373,7 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
         if (
           (yield* show(
             "Set existing T3 Code data aside?",
-            `T3 Code has ${existing} in ${display(NodePath.join(dest, "userdata"))}. After the move it will show styal’s threads and settings instead.\n\nWe’ll keep that folder separately without merging it. Cancel opens styal without moving anything.\n\n${undoScope}`,
+            `T3 Code has ${existing} in ${display(NodePath.join(dest, "userdata"))}. After the move it will show ${preview ? "the preview’s" : "styal’s"} threads and settings instead.\n\nWe’ll keep that folder separately without merging it. Cancel opens styal without moving anything.\n\n${undoScope}`,
             ["Cancel and open styal", "Set aside and move"],
           )) !== "Set aside and move"
         )
@@ -395,13 +419,13 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
     );
     if (quitAfterMove) return false;
     state = moveLaunch(home);
+    const canStart = state.kind !== "moved" && state.kind !== "recover";
     if (error) {
-      const canStart = state.kind === "offer" || state.kind === "start";
       yield* show(undo ? "Couldn’t undo the move" : "Couldn’t move yet", error, [
         canStart ? "Open styal" : "Back",
       ]);
       if (canStart) return start();
-    } else if (state.kind === "offer" || state.kind === "start") {
+    } else if (canStart) {
       yield* show(
         "styal is ready again",
         undo

@@ -30,7 +30,7 @@ import * as ServerOwnership from "../serverOwnership.ts";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
 import { MoveToT3Failed, MoveToT3Refusal } from "./refusal.ts";
 import { checkStockHome } from "./gate.ts";
-import { needsMoveStartup, stageMoveToT3 } from "./stage.ts";
+import { desktopMoveReadiness, stageMoveToT3 } from "./stage.ts";
 
 const at = "2026-01-01T00:00:00.000Z";
 const isRefusal = Schema.is(MoveToT3Refusal);
@@ -199,6 +199,18 @@ const killedWriter = (dbPath: string, statement: string) => {
 };
 
 describe("stageMoveToT3", () => {
+  it.effect("requires a saved project before offering a preview move", () =>
+    Effect.gen(function* () {
+      const root = yield* tempRoot;
+      const home = yield* makeHome(root.path);
+      expect(desktopMoveReadiness(home.userdata)).toBe("empty");
+      home.seed(project("p1", "Sample"));
+      expect(desktopMoveReadiness(home.userdata)).toBe("ready");
+      home.seed("UPDATE projection_projects SET deleted_at = '2026-01-01'");
+      expect(desktopMoveReadiness(home.userdata)).toBe("empty");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect(
     "stages a converted home with settings, secrets and files, leaving styal untouched",
     () =>
@@ -769,7 +781,7 @@ describe("stageMoveToT3", () => {
         const home = yield* makeHome(root.path);
         home.seed(project("p1", "Fixture project") + (seed ?? ""));
         if (settings) home.writeSettings(settings(home));
-        expect(needsMoveStartup(home.userdata)).toBe(needsStartup ?? false);
+        expect(desktopMoveReadiness(home.userdata)).toBe(needsStartup ? "upgrade" : "ready");
         const before = treeDigest(home.styalHome);
 
         const error = yield* refusal(stage(home));
