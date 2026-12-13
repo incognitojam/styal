@@ -56,7 +56,12 @@ export function moveLaunch(home: Pick<Home, "baseDir" | "stateDir">) {
 
 export const moveMenuLabel = "Restart to move to T3 Code…";
 
-const changes = `Projects, threads (including archives), attachments and provider settings carry over. Worktrees stay where they are. Grok threads are read-only.
+const undoScope =
+  "Undo restores the previous app data folders. Project files, Git history and provider conversations stay as they are. If you delete or rewind a thread in T3 Code, some earlier diffs and restore points may be unavailable in styal after Undo.";
+
+const changes = `Projects, threads (including archives), message attachments and provider settings carry over. Worktrees stay in place. Grok threads are read-only.
+
+Some images from past tool runs may no longer display. File previews need the original files. Some styal notifications, report dismissals and past pull request details don’t transfer.
 
 Pair devices and link computers again. Re-enable scheduled tasks and automation, restart watches and recreate shortcuts. Set up external secrets again. styal Link and coordinator instructions don’t transfer.`;
 
@@ -190,15 +195,16 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
   const html = `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
   <style>
   :root{color-scheme:light dark;font:15px/1.5 system-ui}
-  body{margin:0;padding:30px 34px;box-sizing:border-box;height:100vh;display:flex;flex-direction:column}
+  body{margin:0;padding:22px 26px;box-sizing:border-box;height:100vh;display:flex;flex-direction:column}
   header{font-weight:650;color:light-dark(#636363,#aaa)}
-  h1{font-size:23px;letter-spacing:-.6px;line-height:1.25;margin:18px 0 12px}
+  h1{font-size:23px;letter-spacing:-.6px;line-height:1.25;margin:10px 0 12px}
   main{overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;color:light-dark(#444,#ccc)}
-  footer{display:flex;gap:10px;justify-content:end;margin-top:auto;padding-top:22px}
+  footer{display:flex;gap:10px;justify-content:end;margin-top:auto;padding-top:16px}
   button{font:500 14px system-ui;border:1px solid #8886;border-radius:8px;background:transparent;padding:9px 16px;cursor:pointer}
   button:hover{background:#8882}button:last-child{background:CanvasText;color:Canvas}button:last-child:hover{opacity:.85}
   ol{list-style:none;padding:0;margin:20px 0 0;line-height:1.7;color:light-dark(#666,#aaa)}li.active{font-weight:650;color:CanvasText}
   progress{width:100%;margin-top:20px;accent-color:CanvasText}
+  @media(max-height:400px){body{padding:14px 18px}main{line-height:1.35}button{padding:9px 12px}}
   </style><header>styal → T3 Code</header><h1></h1><main></main><progress hidden max="5"></progress><ol hidden></ol><footer></footer>`;
   yield* Effect.promise(() =>
     win.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(html)),
@@ -287,7 +293,7 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
           : `Open T3 Code with T3CODE_HOME set to ${display(state.destination)}.`;
       const answer = yield* show(
         "Your data is now in T3 Code",
-        `${launch} Pair devices, reconnect other computers and review paused tasks and automation.\n\nstyal keeps its original copy for Undo.`,
+        `${launch} Pair devices, reconnect other computers and review paused tasks and automation.\n\nUndo restores only the previous app data folders.`,
         ["Undo the move", "Quit", "Get T3 Code"],
       );
       if (answer === "Quit") return false;
@@ -304,7 +310,7 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
       if (
         (yield* show(
           "Go back to styal?",
-          "Quit T3 Code first. Undo restores the previous homes. New work in T3 Code stays in a separate folder and won’t appear in styal.",
+          `Quit T3 Code first. Its current app data stays in a separate folder and won’t merge into styal.\n\n${undoScope}`,
           ["Cancel", "Undo"],
         )) !== "Undo"
       )
@@ -314,7 +320,7 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
       if (
         (yield* show(
           "The move needs attention",
-          "Quit T3 Code, then undo the interrupted move before opening styal.",
+          `Quit T3 Code, then undo the interrupted move before opening styal.\n\n${undoScope}`,
           ["Quit", "Undo"],
         )) !== "Undo"
       )
@@ -323,7 +329,7 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
     } else {
       const answer = yield* show(
         "Move to T3 Code",
-        `styal is ending. Move your local projects and threads from ${display(home.baseDir)} to ${display(customHome || dest)}. Save drafts, finish work and quit T3 Code. styal’s background service will stop.\n\nMove remote and WSL homes first, on those machines. This move leaves them untouched, but you’ll lose access through this app until you undo the move.`,
+        `styal is ending. Move local projects and threads from ${display(home.baseDir)} to ${display(customHome || dest)}.\n\n${undoScope}\n\nSave drafts, finish work and quit T3 Code. styal’s service will stop. Move remote and WSL homes separately first. You’ll lose access here until Undo.`,
         ["What changes", "Later", "Move now"],
       );
       if (answer === "Later") return start();
@@ -343,7 +349,7 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
         if (
           (yield* show(
             "Set existing T3 Code data aside?",
-            `T3 Code has ${existing} in ${display(NodePath.join(dest, "userdata"))}. After the move it will show styal’s threads and settings instead.\n\nWe’ll keep the entire previous folder separately. Undo restores it. Cancel opens styal without moving anything.`,
+            `T3 Code has ${existing} in ${display(NodePath.join(dest, "userdata"))}. After the move it will show styal’s threads and settings instead.\n\nWe’ll keep that folder separately without merging it. Cancel opens styal without moving anything.\n\n${undoScope}`,
             ["Cancel and open styal", "Set aside and move"],
           )) !== "Set aside and move"
         )
@@ -357,7 +363,7 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
     let quitAfterMove = false;
     const { error, undoLines } = yield* Effect.promise(async () => {
       await render(
-        undo ? "Restoring your previous data" : "Preparing the move",
+        undo ? "Restoring app data folders" : "Preparing the move",
         "Keep styal open. This can take several minutes.",
         [],
       );
@@ -400,7 +406,7 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
         "styal is ready again",
         undo
           ? undoLines.map(display).join("\n")
-          : "The interrupted move was rolled back. Retry from Help.",
+          : "The previous app data folders are back in place. Retry from Help.",
         ["Open styal"],
       );
       return start();

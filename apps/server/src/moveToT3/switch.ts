@@ -313,7 +313,7 @@ export const checkExistingT3Data = Effect.fn("moveToT3.checkExistingT3Data")(fun
           : undefined;
   if (holds !== undefined && !confirmed)
     return yield* refuse(
-      `T3 Code already has ${holds} in ${userdata}. T3 Code will show styal’s threads and settings instead. The entire previous folder is kept separately and Undo restores it. Rerun with --set-aside-t3-data to set them aside. Nothing changed.`,
+      `T3 Code already has ${holds} in ${userdata}. T3 Code will show styal’s threads and settings instead. Undo restores the previous app data folder. The two histories stay separate. Rerun with --set-aside-t3-data to set them aside. Nothing changed.`,
       ["T3 Code already has threads; setting them aside was not confirmed"],
     );
   return holds ?? "no threads";
@@ -617,7 +617,7 @@ export const switchOut = Effect.fn("moveToT3.switchOut")(function* (input: {
               {
                 userdata: paths.staged,
                 from: paths.dest,
-                note: "T3 Code's data while the move was in place, put back by undoing the move. It may hold work done in T3 Code after the move.",
+                note: "T3 Code’s app data at the time of Undo. This folder was kept separate from styal.",
               },
               null,
               2,

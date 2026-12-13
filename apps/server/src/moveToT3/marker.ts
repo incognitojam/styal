@@ -10,6 +10,9 @@ import { MOVED_MARKER_FILE } from "../cloud/serviceProtocol.ts";
 
 export { MOVED_MARKER_FILE };
 
+export const undoScope =
+  "Undo restores the previous app data folders. Project files, Git history and provider conversations stay as they are. If you delete or rewind a thread in T3 Code, some earlier diffs and restore points may be unavailable in styal after Undo. T3 Code’s current app data stays separate.";
+
 export const MovedMarker = Schema.Struct({
   t3Home: Schema.String,
   /** Where the moved data came from, and where Undo puts it back. */
@@ -25,7 +28,7 @@ export class MovedToT3Error extends Schema.TaggedError<MovedToT3Error>()("MovedT
   override readonly [Runtime.errorExitCode] = SERVER_EXIT_CODE_STATE_DIR_OWNED;
 
   override get message(): string {
-    return `The data in ${this.stateDir} was moved to T3 Code, so styal no longer opens it: it is kept unchanged for undoing the move. Use T3 Code, or undo the move with the move-to-t3 subcommand and --undo. Set --base-dir to the styal home containing this userdata folder. The move record identifies the T3 Code home.`;
+    return `The app data in ${this.stateDir} was moved to T3 Code. Use T3 Code or run move-to-t3 with --undo and --base-dir set to the styal home containing this userdata folder. The move record identifies the T3 Code home. ${undoScope}`;
   }
 
   override get [CliError.userMessage]() {

@@ -27,7 +27,7 @@ import {
   obtainStockEngine,
 } from "../moveToT3/engine.ts";
 import { findStockManagedPolicy, firstBootStock } from "../moveToT3/firstBoot.ts";
-import { MOVED_MARKER_FILE } from "../moveToT3/marker.ts";
+import { MOVED_MARKER_FILE, undoScope } from "../moveToT3/marker.ts";
 import { MoveToT3Failed, MoveToT3Refusal } from "../moveToT3/refusal.ts";
 import { needsMoveStartup, stageMoveToT3 } from "../moveToT3/stage.ts";
 import {
@@ -293,7 +293,7 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
                   : switchBack(current).pipe(
                       Effect.andThen(
                         Console.error(
-                          `Nothing was switched: styal is as it was${afterRollBack(current)}.`,
+                          `The original app data folders are in place${afterRollBack(current)}.`,
                         ),
                       ),
                     ),
@@ -356,18 +356,18 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
       // Once moved in, T3 Code may have saved new work. Only an explicit undo may move it out.
       yield* layout === "moved" ? finish : orRollBack(finish);
       return yield* Console.log(
-        `An interrupted move was finished. styal's data is now T3 Code's in ${existing.t3Home}; styal's own copy is unchanged. ${undoGuidance(styalHome)}`,
+        `An interrupted move was finished. T3 Code now uses the moved app data in ${existing.t3Home}. ${undoGuidance(styalHome)}`,
       );
     }
     const keptAt = yield* switchBack(existing);
     if (!input.undo && existing.phase !== "undoing")
       return yield* Console.log(
-        `An interrupted move was rolled back. styal is as it was${afterRollBack(existing)}. To move, retry with the same homes.\n${retryHomes}`,
+        `An interrupted move was rolled back. The original app data folders are in place${afterRollBack(existing)}. To move, retry with the same homes.\n${retryHomes}`,
       );
     return yield* Console.log(
-      `Your previous data is restored${afterRollBack(existing)}.` +
+      `Your previous app data folders are restored${afterRollBack(existing)}.` +
         (keptAt
-          ? `\n\nThis folder holds your T3 Code data, including any work you did after the move.\n${keptAt}`
+          ? `\n\nT3 Code’s app data was kept separately and wasn’t merged into styal. You’ll find it here:\n${keptAt}`
           : ""),
     );
   }
@@ -422,8 +422,8 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
       ...(journal.folders?.original
         ? [`T3 Code's earlier data (${switched.holds}) is kept in ${paths.setAside}.`]
         : []),
-      `styal's own copy in ${styalHome} is unchanged and styal will not open it while moved; its background service stays off.`,
-      `Open T3 Code to continue. ${undoGuidance(styalHome)}`,
+      `styal keeps its app data in ${styalHome} for Undo. The app and its background service stay off.`,
+      `Open T3 Code. ${undoGuidance(styalHome)}`,
     ].join("\n"),
   );
   return journal;
@@ -438,17 +438,14 @@ export const moveToT3Command = Command.make("move-to-t3", {
     ),
     Flag.withDefault(false),
   ),
-  undo: Flag.Boolean("undo").pipe(
-    Flag.withDescription("Put T3 Code's data and styal back as they were before the move."),
-    Flag.withDefault(false),
-  ),
+  undo: Flag.Boolean("undo").pipe(Flag.withDescription(undoScope), Flag.withDefault(false)),
   t3Home: Flag.String("t3-home").pipe(
     Flag.withDescription("T3 Code home to move into (default ~/.t3)."),
     Flag.optional,
   ),
   setAsideT3Data: Flag.Boolean("set-aside-t3-data").pipe(
     Flag.withDescription(
-      "Set aside T3 Code's existing threads (kept, not merged) and use styal's instead.",
+      "Keep T3 Code’s existing app data separately and use styal’s instead. Histories won’t merge.",
     ),
     Flag.withDefault(false),
   ),
@@ -498,6 +495,7 @@ export const moveToT3Command = Command.make("move-to-t3", {
         );
       }
       const homes = yield* resolveHomes(flags);
+      yield* Console.warn(undoScope);
       yield* runMoveToT3({
         ...flags,
         prepare: (homes) => prepareStage(homes, { ...flags, obtainEngine }),
