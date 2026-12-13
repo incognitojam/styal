@@ -203,7 +203,7 @@ function readProjectEvents(
   );
 }
 
-function projectedProjectCreatedEvent(
+export function projectedProjectCreatedEvent(
   database: ReadonlyDatabase,
   projectId: ProjectId,
 ): OrchestrationEvent {
@@ -399,7 +399,7 @@ function compactHistoricalEvents(
   });
 }
 
-function inspectSelectedProjects(
+export function inspectSelectedProjects(
   database: ReadonlyDatabase,
   selectedProjectIds: ReadonlySet<string>,
   destination: LegacyImportDestinationState,
@@ -691,7 +691,7 @@ function withoutSequence(event: OrchestrationEvent): Omit<OrchestrationEvent, "s
   return eventBase;
 }
 
-function prepareThreadEvents(input: {
+export function prepareThreadEvents(input: {
   readonly plan: LegacySourceProjectPlan;
   readonly targetProjectId: ProjectId;
   readonly threadId: ThreadId;

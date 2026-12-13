@@ -128,12 +128,13 @@ async function checkMove(home: Home, signal: AbortSignal) {
 export function startHistory(
   home: Pick<Home, "backendEntryPath" | "baseDir">,
   signal: AbortSignal,
+  missing = false,
 ) {
   signal.throwIfAborted();
   const request = NodeUtil.promisify(NodeChildProcess.execFile)(
     process.execPath,
-    [...moverArgs(home), "--desktop-history"],
-    { ...moverOptions(), timeout: 3000, killSignal: "SIGKILL" },
+    [...moverArgs(home), missing ? "--desktop-missing" : "--desktop-history"],
+    { ...moverOptions(), timeout: missing ? 30000 : 3000, killSignal: "SIGKILL" },
   );
   // execFile's signal option sends SIGTERM even with killSignal set. SQLite can block its handler.
   const { child } = request;
@@ -152,10 +153,25 @@ async function readHistory(home: Home, signal: AbortSignal) {
   return result.history;
 }
 
+async function readMissing(home: Home, signal: AbortSignal) {
+  const { stdout } = await startHistory(home, signal, true);
+  const result: { threads: number; projects: number; token: string } = JSON.parse(stdout);
+  if (
+    !Number.isSafeInteger(result.threads) ||
+    result.threads < 0 ||
+    !Number.isSafeInteger(result.projects) ||
+    result.projects < 0 ||
+    (result.threads > 0 && (!result.projects || !/^[a-f0-9]{128}$/.test(result.token)))
+  )
+    return null;
+  return result;
+}
+
 async function runMover(
   home: Home,
   undo: boolean,
   consent: boolean,
+  historyToken: string,
   progress: (step: number) => void,
 ) {
   const undoLines: string[] = [];
@@ -165,6 +181,7 @@ async function runMover(
       [
         ...moverArgs(home),
         "--desktop-move",
+        ...(historyToken ? ["--history-token", historyToken] : []),
         ...(undo ? ["--undo"] : consent ? ["--set-aside-t3-data"] : []),
       ],
       {
@@ -341,7 +358,7 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
       window.choice=new Promise(resolve=>buttons.forEach(label=>{
         const button=document.createElement("button");
         button.textContent=label;
-        if(label==="Skip")button.style.marginRight="auto";
+        if(label==="Skip" && buttons.length===1)button.style.marginRight="auto";
         button.onclick=()=>resolve(label);
         footer.append(button);
       }));
@@ -456,6 +473,7 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
   for (;;) {
     let undo = false;
     let consent = false;
+    let historyToken = "";
     if (state.kind === "moved") {
       const launch =
         state.destination === dest
@@ -525,10 +543,41 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
         return choice === "Quit" ? false : start();
       }
       if (existing) {
+        const scan = yield* Effect.promise((signal) =>
+          readMissing(home, signal).catch(() => null),
+        ).pipe(
+          Effect.raceFirst(
+            show(
+              "Checking T3 conversations…",
+              "Comparing local histories. Nothing will change until you confirm.",
+              ["Cancel"],
+            ).pipe(Effect.as("cancel" as const)),
+          ),
+        );
+        if (scan === "cancel") return start();
+        if (!scan) {
+          if (
+            (yield* show(
+              "Couldn’t compare conversations",
+              "Quit T3 Code and try again, or skip this step. If you skip, all existing T3 conversations stay in the folder set aside.",
+              ["Cancel", "Skip"],
+            )) !== "Skip"
+          )
+            return start();
+        } else if (scan.threads) {
+          const choice = yield* show(
+            "Include missing T3 conversations?",
+            `${scan.threads} conversation${scan.threads === 1 ? "" : "s"} across ${scan.projects} project${scan.projects === 1 ? "" : "s"} can be added to the ${preview ? "preview’s" : "styal"} copy, including archives and attachments. T3 settings and scripts stay behind. Unsupported history such as forks can stop the move.\n\nFor matching IDs, styal’s version wins. T3-only messages in those conversations stay in the folder set aside.`,
+            ["Cancel", "Include conversations", "Skip"],
+          );
+          if (choice !== "Skip" && choice !== "Include conversations") return start();
+          if (choice === "Include conversations") historyToken = scan.token;
+        }
+
         if (
           (yield* show(
             "Set existing T3 Code data aside?",
-            `T3 Code has ${existing} in ${display(NodePath.join(dest, "userdata"))}. After the move it will show ${preview ? "the preview’s" : "styal’s"} threads and settings instead.\n\nWe’ll keep that folder separately without merging it. Cancel opens styal without moving anything.\n\n${undoScope}`,
+            `T3 Code has ${existing} in ${display(NodePath.join(dest, "userdata"))}. After the move it will show ${preview ? "the preview’s" : "styal’s"} threads and settings instead.\n\n${historyToken ? "We’ll add the missing conversations to the copy and keep the original T3 folder separately." : "We’ll keep that folder separately without merging it."} Cancel opens styal without moving anything.\n\n${undoScope}`,
             ["Cancel and open styal", "Set aside and move"],
           )) !== "Set aside and move"
         )
@@ -546,7 +595,7 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
         "Keep styal open. This can take several minutes.",
         [],
       );
-      return runMover(home, undo, consent, (index) => {
+      return runMover(home, undo, consent, historyToken, (index) => {
         if (index === -1) {
           void render(
             "Downloading the T3 Code engine",

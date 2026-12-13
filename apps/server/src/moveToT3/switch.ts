@@ -19,6 +19,7 @@ import { replaceFileDurably, syncDirectory } from "../serviceLauncher.ts";
 import { STOCK_ENGINE_VERSION } from "./engine.ts";
 import { STAGE_COMPLETE_FILE } from "./firstBoot.ts";
 import { MOVED_MARKER_FILE, MovedMarker } from "./marker.ts";
+import { historySource, historyRefusal } from "./includeHistory.ts";
 import { MoveToT3Refusal } from "./refusal.ts";
 
 /** In the styal home from before styal is stopped until the move or its undo has finished. */
@@ -31,6 +32,7 @@ export const JOURNAL_FILE = "move-to-t3-journal.json";
  * - `undoing`: the renames back are under way.
  */
 export const Journal = Schema.Struct({
+  historyStamp: Schema.optional(Schema.String),
   phase: Schema.Literals(["stopping", "switching", "moved", "undoing"]),
   t3Home: Schema.String,
   stageDir: Schema.String,
@@ -573,6 +575,15 @@ export const switchIn = Effect.fn("moveToT3.switchIn")(function* (input: {
     const layout = layoutOf(paths, folders);
     if (layout === "moved") break;
     if (layout === undefined) return yield* unknownLayout(paths, folders);
+    if (journal.historyStamp) {
+      const dir = layout === "before" ? paths.dest : paths.setAside;
+      yield* refuseT3Running(dir);
+      const stamp = yield* Effect.try({
+        try: () => historySource(dir)?.stamp,
+        catch: historyRefusal,
+      });
+      if (stamp !== journal.historyStamp) return yield* historyRefusal();
+    }
     if (layout === "before" && folders.original !== null) {
       if (input.desktopMove && !input.setAsideT3Data)
         yield* checkExistingT3Data(journal.t3Home, false, true);

@@ -29,6 +29,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
 import { MoveToT3Failed, MoveToT3Refusal } from "./refusal.ts";
+import { previewHistory } from "./includeHistory.ts";
 import { checkStockHome } from "./gate.ts";
 import { desktopHistory, desktopMoveReadiness, stageMoveToT3 } from "./stage.ts";
 
@@ -147,6 +148,7 @@ function treeDigest(root: string) {
 const stage = (
   home: Home,
   options: {
+    readonly historyToken?: string;
     readonly allowSettleScripts?: boolean;
     readonly t3Home?: string;
     readonly log?: (line: string) => void;
@@ -156,6 +158,7 @@ const stage = (
     Effect.tryPromise({
       try: () =>
         stageMoveToT3({
+          ...(options.historyToken ? { historyToken: options.historyToken } : {}),
           styalHome: home.styalHome,
           otherStyalHomes: [],
           t3Home: options.t3Home ?? home.t3Home,
@@ -199,6 +202,135 @@ const killedWriter = (dbPath: string, statement: string) => {
 };
 
 describe("stageMoveToT3", () => {
+  it.effect.each(["t3-code", "t3-code-v1"])(
+    "adds only missing %s conversations to the copy",
+    (fixture) =>
+      Effect.gen(function* () {
+        const home = yield* makeHome((yield* tempRoot).path);
+        const dir = NodePath.join(home.t3Home, "userdata");
+        NodeFS.cpSync(
+          NodePath.join(import.meta.dirname, "../dataImport/testFixtures", fixture),
+          dir,
+          { recursive: true },
+        );
+        const db = new NodeSqlite.DatabaseSync(
+          NodePath.join(dir, fixture === "t3-code" ? "statev2.sqlite" : "state.sqlite"),
+        );
+        db.exec(NodeFS.readFileSync(NodePath.join(dir, "state.sql"), "utf8"));
+        if (fixture === "t3-code-v1")
+          db.exec(
+            "DROP TABLE pull_request_files_viewed; ALTER TABLE projection_threads DROP COLUMN auto_settle_disabled_at; DELETE FROM effect_sql_migrations WHERE migration_id>52",
+          );
+        db.close();
+        const before = treeDigest(dir);
+        const scan = previewHistory(home.userdata, home.t3Home);
+        expect(scan).toMatchObject({ threads: 8, projects: 2 });
+        const staged = yield* stage(home, { historyToken: scan.token });
+        expect(treeDigest(dir)).toEqual(before);
+        using copy = new NodeSqlite.DatabaseSync(
+          NodePath.join(staged.userdataDir, "statev2.sqlite"),
+        );
+        expect(
+          copy
+            .prepare("SELECT thread_id FROM orchestration_v2_projection_threads ORDER BY thread_id")
+            .all()
+            .map((row) => row.thread_id),
+        ).toEqual([
+          "thread-archived",
+          "thread-beta",
+          "thread-completed",
+          "thread-empty",
+          "thread-failed",
+          "thread-settled",
+          "thread-unsettled",
+          "thread-worktree",
+        ]);
+        expect(
+          copy
+            .prepare(
+              "SELECT thread_id FROM orchestration_v2_projection_threads WHERE archived_at IS NOT NULL",
+            )
+            .get()?.thread_id,
+        ).toBe("thread-archived");
+        expect(treeDigest(NodePath.join(staged.userdataDir, "attachments"))).toEqual(
+          treeDigest(NodePath.join(dir, "attachments")),
+        );
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+  it.effect.each(["wal", "attachment", "collision", "fork", "missing message"])(
+    "refuses a %s problem without changing either history",
+    (problem) =>
+      Effect.gen(function* () {
+        const home = yield* makeHome((yield* tempRoot).path);
+        const dir = NodePath.join(home.t3Home, "userdata");
+        const fixture = problem === "missing message" ? "t3-code-v1" : "t3-code";
+        NodeFS.cpSync(
+          NodePath.join(import.meta.dirname, "../dataImport/testFixtures", fixture),
+          dir,
+          { recursive: true },
+        );
+        const file = NodePath.join(dir, fixture === "t3-code" ? "statev2.sqlite" : "state.sqlite");
+        using db = new NodeSqlite.DatabaseSync(file);
+        db.exec(NodeFS.readFileSync(NodePath.join(dir, "state.sql"), "utf8"));
+        db.exec("PRAGMA journal_mode=WAL;UPDATE projection_projects SET title='Sample'");
+        if (problem === "missing message")
+          db.exec("DELETE FROM orchestration_events WHERE event_type='thread.message-sent'");
+        if (problem === "fork")
+          db.exec(
+            "UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.forkHistoryMaterialized',json('true'))",
+          );
+        const attachments = NodePath.join(dir, "attachments");
+        if (problem === "attachment") NodeFS.renameSync(attachments, attachments + "-missing");
+        if (problem === "collision")
+          NodeFS.cpSync(attachments, NodePath.join(home.userdata, "attachments"), {
+            recursive: true,
+          });
+        const scan = previewHistory(home.userdata, home.t3Home);
+        expect(scan.threads).toBe(8);
+        if (problem === "wal") db.exec("UPDATE projection_projects SET title='Changed'");
+        const originals = [treeDigest(home.userdata), treeDigest(dir)];
+        const failure = yield* Effect.flip(stage(home, { historyToken: scan.token }));
+        expect(failure.message).toContain("Couldn’t safely include");
+        expect([treeDigest(home.userdata), treeDigest(dir)]).toEqual(originals);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+  it.effect(
+    "counts neither matching IDs nor deleted destination IDs and keeps inclusion off by default",
+    () =>
+      Effect.gen(function* () {
+        const home = yield* makeHome((yield* tempRoot).path);
+        const dir = NodePath.join(home.t3Home, "userdata");
+        NodeFS.mkdirSync(dir, { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(dir, "settings.json"), "{}");
+        expect(previewHistory(home.userdata, home.t3Home).threads).toBe(0);
+        const file = NodePath.join(dir, "state.sqlite");
+        using db = new NodeSqlite.DatabaseSync(file);
+        db.exec(
+          NodeFS.readFileSync(
+            NodePath.join(import.meta.dirname, "../dataImport/testFixtures/t3-code-v1/state.sql"),
+            "utf8",
+          ),
+        );
+        home.seed(
+          project("p1", "Existing") +
+            thread("thread-empty", "Existing") +
+            thread("thread-beta", "Deleted") +
+            "UPDATE orchestration_v2_projection_threads SET deleted_at='gone' WHERE thread_id='thread-beta'",
+        );
+        expect(previewHistory(home.userdata, home.t3Home)).toMatchObject({
+          threads: 6,
+          projects: 1,
+        });
+        home.seed("DELETE FROM orchestration_v2_projection_threads");
+        const staged = yield* stage(home);
+        using copy = new NodeSqlite.DatabaseSync(
+          NodePath.join(staged.userdataDir, "statev2.sqlite"),
+        );
+        expect(
+          copy.prepare("SELECT count(*) AS n FROM orchestration_v2_projection_threads").get()?.n,
+        ).toBe(0);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
   it.effect("counts archived conversations and only user-initiated runs in retained projects", () =>
     Effect.gen(function* () {
       const home = yield* makeHome((yield* tempRoot).path);

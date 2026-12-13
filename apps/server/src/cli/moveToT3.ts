@@ -29,6 +29,7 @@ import {
 import { findStockManagedPolicy, firstBootStock } from "../moveToT3/firstBoot.ts";
 import { MOVED_MARKER_FILE, undoScope } from "../moveToT3/marker.ts";
 import { MoveToT3Failed, MoveToT3Refusal } from "../moveToT3/refusal.ts";
+import { previewHistory, historyRefusal } from "../moveToT3/includeHistory.ts";
 import { desktopHistory, desktopMoveReadiness, stageMoveToT3 } from "../moveToT3/stage.ts";
 import {
   type Journal,
@@ -127,6 +128,7 @@ const lockStyalHome = (homes: Homes) => {
 const prepareStage = Effect.fn("cli.moveToT3.prepareStage")(function* (
   homes: Homes,
   input: {
+    readonly historyToken?: string;
     readonly allowSettleScripts: boolean;
     readonly rehearsal: boolean;
     readonly obtainEngine: ObtainEngine;
@@ -168,6 +170,7 @@ const prepareStage = Effect.fn("cli.moveToT3.prepareStage")(function* (
           t3Home,
           allowSettleScripts: input.allowSettleScripts,
           rehearsal: input.rehearsal,
+          ...(input.historyToken ? { historyToken: input.historyToken } : {}),
           attempt: path.basename(stageDir),
           platform,
           // Progress for a long, mostly synchronous run that has no Effect runtime of its own.
@@ -236,6 +239,7 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
   readonly undo: boolean;
   readonly setAsideT3Data: boolean;
   readonly desktopMove: boolean;
+  readonly historyToken?: string;
   /** Checks and fetches what staging needs while styal runs; the result stages into a folder. */
   readonly prepare: (
     homes: Homes,
@@ -388,6 +392,7 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
   const serviceFound = yield* service.snapshot.pipe(Effect.mapError(serviceRefusal("check")));
   let journal: Journal = {
     phase: "stopping",
+    ...(input.historyToken ? { historyStamp: input.historyToken.slice(0, 64) } : {}),
     t3Home,
     stageDir: yield* newStageDir(homes),
     service: serviceFound ?? null,
@@ -437,6 +442,8 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
 export const moveToT3Command = Command.make("move-to-t3", {
   baseDir: baseDirFlag,
   desktopMove: Flag.Boolean("desktop-move").pipe(Flag.withHidden, Flag.withDefault(false)),
+  desktopMissing: Flag.Boolean("desktop-missing").pipe(Flag.withHidden, Flag.withDefault(false)),
+  historyToken: Flag.String("history-token").pipe(Flag.withHidden, Flag.withDefault("")),
   desktopHistory: Flag.Boolean("desktop-history").pipe(Flag.withHidden, Flag.withDefault(false)),
   desktopCheck: Flag.Boolean("desktop-check").pipe(Flag.withHidden, Flag.withDefault(false)),
   stageOnly: Flag.Boolean("stage-only").pipe(
@@ -478,6 +485,23 @@ export const moveToT3Command = Command.make("move-to-t3", {
           // @effect-diagnostics-next-line globalConsole:off
           log: (line) => console.log(line),
         });
+      if (
+        flags.historyToken &&
+        (!flags.desktopMove ||
+          !flags.setAsideT3Data ||
+          flags.undo ||
+          flags.stageOnly ||
+          !/^[a-f0-9]{128}$/.test(flags.historyToken))
+      )
+        return yield* historyRefusal();
+      if (flags.desktopMissing) {
+        const homes = yield* resolveHomes(flags);
+        const summary = yield* Effect.try({
+          try: () => previewHistory(homes.stateDir, homes.t3Home),
+          catch: historyRefusal,
+        });
+        return yield* Console.log(yield* encodeDesktopCheck(summary));
+      }
       if (flags.desktopCheck || flags.desktopHistory) {
         const homes = yield* resolveHomes(flags);
         if (flags.desktopHistory)

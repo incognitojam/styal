@@ -25,6 +25,7 @@ import { copyFileBytesPromise } from "../fileCopy.ts";
 import * as NodeServices from "../nodeServices.ts";
 import { STOCK_ENGINE_VERSION } from "./engine.ts";
 import { STAGE_COMPLETE_FILE } from "./firstBoot.ts";
+import { historySource } from "./includeHistory.ts";
 import { MOVED_MARKER_FILE } from "./marker.ts";
 import { JOURNAL_FILE, type MoveStep } from "./switch.ts";
 
@@ -156,6 +157,7 @@ const move = (
   homes: Homes,
   service: Service,
   options: {
+    readonly historyToken?: string;
     readonly undo?: boolean;
     readonly desktopMove?: boolean;
     readonly setAsideT3Data?: boolean;
@@ -169,6 +171,7 @@ const move = (
   runMoveToT3({
     baseDir: Option.some(homes.styalHome),
     t3Home: Option.fromNullishOr(options.t3Home),
+    ...(options.historyToken ? { historyToken: options.historyToken } : {}),
     undo: options.undo ?? false,
     desktopMove: options.desktopMove ?? false,
     setAsideT3Data: options.setAsideT3Data ?? false,
@@ -282,6 +285,40 @@ describe("runMoveToT3", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  it.effect(
+    "restores service and clears the marker if included T3 data changes during verification",
+    () =>
+      Effect.gen(function* () {
+        const homes = yield* makeHomes(2);
+        const service = fakeService();
+        const info = historySource(homes.dest)!;
+        const result = yield* move(homes, service, {
+          desktopMove: true,
+          setAsideT3Data: true,
+          historyToken: info.stamp,
+          stage: (dir) =>
+            Effect.gen(function* () {
+              yield* stageInto(dir);
+              writeDb(
+                info.file,
+                "INSERT INTO orchestration_v2_projection_threads VALUES ('late',NULL)",
+              );
+            }),
+        });
+        expect(failure(result)).toContain("Couldn’t safely include");
+        expect(service.state.calls).toEqual(["suspend", "resume"]);
+        expect(journalOf(homes)).toBeUndefined();
+        expect(marked(homes)).toBe(false);
+        using db = new NodeSqlite.DatabaseSync(info.file, { readOnly: true });
+        expect(
+          db
+            .prepare(
+              "SELECT thread_id FROM orchestration_v2_projection_threads WHERE thread_id='late'",
+            )
+            .get()?.thread_id,
+        ).toBe("late");
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
   it.effect("requires desktop consent for zero-thread data at preflight and after staging", () =>
     Effect.gen(function* () {
       const homes = yield* makeHomes();

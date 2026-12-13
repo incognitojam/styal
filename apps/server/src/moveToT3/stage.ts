@@ -19,9 +19,11 @@ import { forkMigrationManifest } from "../persistence/ForkMigrations.ts";
 import { migrationManifest } from "../persistence/Migrations.ts";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
 import { UNIMPORTED_THREADS, convertSnapshot, isInside, normalizeScriptIcons } from "./convert.ts";
+import { historySource, includeHistory, historyRefusal } from "./includeHistory.ts";
 import { MoveToT3Refusal } from "./refusal.ts";
 
 export interface StageInput {
+  readonly historyToken?: string;
   /** The styal home (`~/.styal`); only read. Its ownership lock must already be held. */
   readonly styalHome: string;
   /** Other paths that are styal homes, which the staging folder must stay outside. */
@@ -538,6 +540,9 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
   const databaseBytes = treeBytes(dbPath) + (walPath ? treeBytes(walPath) : 0);
   const needed = Math.ceil(
     2 * databaseBytes +
+      (input.historyToken
+        ? 4 * (historySource(NodePath.join(input.t3Home, "userdata"))?.bytes ?? 0)
+        : 0) +
       // The conversion's own write-ahead log.
       Math.max(1024 ** 3, 0.2 * databaseBytes) +
       carried.reduce((sum, path) => sum + (path ? treeBytes(path) : 0), 0),
@@ -689,9 +694,32 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
         missing.map(([, slot]) => `Missing protected value at ${slot.indexed}`),
       );
 
-    step = "convert";
     const userdataDir = NodePath.join(stageDir, "userdata");
     NodeFS.mkdirSync(userdataDir, { mode: 0o700 });
+    const skipped: string[] = [];
+    for (const [stepName, source] of [
+      ["attachments", carried[0]],
+      ["providers", carried[1]],
+    ] as const) {
+      step = stepName;
+      if (source)
+        await copyTree(source, NodePath.join(userdataDir, stepName), input.platform, skipped);
+    }
+    for (const name of skipped) log(`  Skipped ${name}: not a file, folder or link.`);
+    if (input.historyToken) {
+      step = "including T3 history";
+      try {
+        const fresh = await includeHistory(snapshot, input.t3Home, input.historyToken, userdataDir);
+        const overrides = record(settings.projectSettingsOverrides);
+        for (const id of fresh) {
+          if (Object.hasOwn(overrides, id)) throw historyRefusal();
+          overrides[id] = { defaultProjectScripts: [] };
+        }
+      } catch {
+        throw historyRefusal();
+      }
+    }
+    step = "convert";
     const staged = NodePath.join(userdataDir, "statev2.sqlite");
     const changes = await convertSnapshot({
       source: snapshot,
@@ -714,16 +742,6 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
       throw refuse("The staged database lost projects, threads, messages or turn items.");
     log(`Converted: ${counts[1]}`);
 
-    const skipped: string[] = [];
-    for (const [stepName, source] of [
-      ["attachments", carried[0]],
-      ["providers", carried[1]],
-    ] as const) {
-      step = stepName;
-      if (source)
-        await copyTree(source, NodePath.join(userdataDir, stepName), input.platform, skipped);
-    }
-    for (const name of skipped) log(`  Skipped ${name}: not a file, folder or link.`);
     step = "settings";
     NodeFS.writeFileSync(
       NodePath.join(userdataDir, "settings.json"),
