@@ -125,16 +125,44 @@ async function checkMove(home: Home, signal: AbortSignal) {
   return check;
 }
 
+// A killed SQLite reader cannot run its own finally. Only reclaim a marked attempt of a dead desktop.
+function comparisonDirectory(profile: string) {
+  for (const entry of NodeFS.readdirSync(profile, { withFileTypes: true })) {
+    const match = /^move-comparison-(\d+)-[a-zA-Z0-9]{6}$/.exec(entry.name);
+    if (!entry.isDirectory() || !match) continue;
+    const dir = NodePath.join(profile, entry.name);
+    try {
+      process.kill(Number(match[1]), 0);
+    } catch (error) {
+      if (
+        (error as NodeJS.ErrnoException).code === "ESRCH" &&
+        NodeFS.lstatSync(NodePath.join(dir, ".scan"), { throwIfNoEntry: false })?.isFile()
+      )
+        NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  const dir = NodeFS.mkdtempSync(NodePath.join(profile, `move-comparison-${process.pid}-`));
+  NodeFS.writeFileSync(NodePath.join(dir, ".scan"), "", { flag: "wx" });
+  return dir;
+}
+
 export function startHistory(
   home: Pick<Home, "backendEntryPath" | "baseDir">,
   signal: AbortSignal,
-  missing = false,
+  comparison?: { profile: string; timeout?: number },
 ) {
   signal.throwIfAborted();
+  const tmp = comparison ? comparisonDirectory(comparison.profile) : undefined;
+  const options = moverOptions();
   const request = NodeUtil.promisify(NodeChildProcess.execFile)(
     process.execPath,
-    [...moverArgs(home), missing ? "--desktop-missing" : "--desktop-history"],
-    { ...moverOptions(), timeout: missing ? 30000 : 3000, killSignal: "SIGKILL" },
+    [...moverArgs(home), comparison ? "--desktop-missing" : "--desktop-history"],
+    {
+      ...options,
+      env: tmp ? { ...options.env, TMPDIR: tmp, TEMP: tmp, TMP: tmp } : options.env,
+      timeout: comparison ? (comparison.timeout ?? 30000) : 3000,
+      killSignal: "SIGKILL",
+    },
   );
   // execFile's signal option sends SIGTERM even with killSignal set. SQLite can block its handler.
   const { child } = request;
@@ -144,7 +172,15 @@ export function startHistory(
   };
   signal.addEventListener("abort", stop, { once: true });
   child.once("close", () => signal.removeEventListener("abort", stop));
-  return request;
+  if (!tmp) return request;
+  const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+  return Object.assign(
+    request.finally(async () => {
+      await closed;
+      NodeFS.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
+    }),
+    { child },
+  );
 }
 
 async function readHistory(home: Home, signal: AbortSignal) {
@@ -154,14 +190,16 @@ async function readHistory(home: Home, signal: AbortSignal) {
 }
 
 async function readMissing(home: Home, signal: AbortSignal) {
-  const { stdout } = await startHistory(home, signal, true);
+  const { stdout } = await startHistory(home, signal, {
+    profile: Electron.app.getPath("userData"),
+  });
   const result: { threads: number; projects: number; token: string } = JSON.parse(stdout);
   if (
     !Number.isSafeInteger(result.threads) ||
     result.threads < 0 ||
     !Number.isSafeInteger(result.projects) ||
     result.projects < 0 ||
-    (result.threads > 0 && (!result.projects || !/^[a-f0-9]{128}$/.test(result.token)))
+    (result.threads > 0 && (!result.projects || !/^[a-f0-9]{192}$/.test(result.token)))
   )
     return null;
   return result;

@@ -429,7 +429,12 @@ function historyAndLedgerProblems(db: NodeSqlite.DatabaseSync) {
 
 const fileStamp = (path: string) => {
   const info = NodeFS.lstatSync(path, { bigint: true, throwIfNoEntry: false });
-  return info === undefined ? "absent" : `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}`;
+  return info === undefined
+    ? undefined
+    : {
+        size: info.size,
+        stamp: `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`,
+      };
 };
 
 function treeBytes(path: string): number {
@@ -451,6 +456,7 @@ async function copyTree(
   to: string,
   platform: NodeJS.Platform,
   skipped: string[],
+  refuseLinks: boolean,
   relative = "",
 ) {
   NodeFS.mkdirSync(to, { mode: 0o700 });
@@ -458,12 +464,13 @@ async function copyTree(
     const source = NodePath.join(from, entry.name);
     const target = NodePath.join(to, entry.name);
     const name = relative ? `${relative}/${entry.name}` : entry.name;
-    if (entry.isDirectory()) await copyTree(source, target, platform, skipped, name);
+    if (entry.isDirectory()) await copyTree(source, target, platform, skipped, refuseLinks, name);
     else if (entry.isFile()) {
       await copyFileBytesPromise(source, target, { flags: "wx" });
       const { atime, mtime } = NodeFS.statSync(source);
       NodeFS.utimesSync(target, atime, mtime);
     } else if (entry.isSymbolicLink()) {
+      if (refuseLinks) throw historyRefusal();
       const link = NodeFS.readlinkSync(source);
       // Windows needs the link's kind. A junction needs no privilege but only holds absolute targets.
       const directory = NodeFS.statSync(source, { throwIfNoEntry: false })?.isDirectory();
@@ -514,6 +521,14 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
   const dbPath = NodeFS.realpathSync.native(linkedDb);
   const names = [...new Set([dbPath, linkedDb])];
   const sidecars = names.flatMap((name) => [`${name}-wal`, `${name}-journal`]);
+  const sources = [dbPath, ...sidecars, settingsPath];
+  const before = new Map(sources.map((file) => [file, fileStamp(file)]));
+  if (input.historyToken) {
+    for (const file of [stateDir, linkedDb, settingsPath, providersDir, attachmentsDir, moveRoot]) {
+      if (NodeFS.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink())
+        throw historyRefusal();
+    }
+  }
   if (
     sidecars.some((path) => NodeFS.lstatSync(path, { throwIfNoEntry: false })?.isFile() === false)
   )
@@ -522,9 +537,7 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
     throw refuse(
       "styal's database has an unfinished rollback journal. Start styal once and quit it, then retry.",
     );
-  const wals = names
-    .map((name) => `${name}-wal`)
-    .filter((path) => (NodeFS.statSync(path, { throwIfNoEntry: false })?.size ?? 0) > 0);
+  const wals = names.map((name) => name + "-wal").filter((file) => before.get(file)?.size);
   if (wals.length > 1)
     throw refuse("styal's database has a write-ahead log beside both its link and its target.");
   const walPath = wals[0];
@@ -538,10 +551,12 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
     NodeFS.existsSync(path) ? NodeFS.realpathSync.native(path) : undefined,
   );
   const databaseBytes = treeBytes(dbPath) + (walPath ? treeBytes(walPath) : 0);
+  const historyDir = NodePath.join(input.t3Home, "userdata");
   const needed = Math.ceil(
     2 * databaseBytes +
       (input.historyToken
-        ? 4 * (historySource(NodePath.join(input.t3Home, "userdata"))?.bytes ?? 0)
+        ? 4 * (historySource(historyDir)?.bytes ?? 0) +
+          treeBytes(NodePath.join(historyDir, "attachments"))
         : 0) +
       // The conversion's own write-ahead log.
       Math.max(1024 ** 3, 0.2 * databaseBytes) +
@@ -573,11 +588,10 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
     const snapshotDir = NodePath.join(stageDir, "snapshot");
     const snapshot = NodePath.join(snapshotDir, "statev2.sqlite");
     NodeFS.mkdirSync(snapshotDir, { mode: 0o700 });
-    const sources = [dbPath, ...sidecars, settingsPath];
-    const before = sources.map(fileStamp);
+
     // A journal that appeared after the first check and stayed would stamp the same both times.
     const unchanged = () =>
-      sources.map(fileStamp).every((stamp, index) => stamp === before[index]) &&
+      sources.every((file) => fileStamp(file)?.stamp === before.get(file)?.stamp) &&
       !names.some((name) => NodeFS.existsSync(`${name}-journal`));
     const changed =
       "styal's data changed while it was copied. Quit styal, including its background service, then retry.";
@@ -703,7 +717,13 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
     ] as const) {
       step = stepName;
       if (source)
-        await copyTree(source, NodePath.join(userdataDir, stepName), input.platform, skipped);
+        await copyTree(
+          source,
+          NodePath.join(userdataDir, stepName),
+          input.platform,
+          skipped,
+          !!input.historyToken,
+        );
     }
     for (const name of skipped) log(`  Skipped ${name}: not a file, folder or link.`);
     if (input.historyToken) {
@@ -715,8 +735,8 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
           if (Object.hasOwn(overrides, id)) throw historyRefusal();
           overrides[id] = { defaultProjectScripts: [] };
         }
-      } catch {
-        throw historyRefusal();
+      } catch (cause) {
+        throw historyRefusal(cause);
       }
     }
     step = "convert";

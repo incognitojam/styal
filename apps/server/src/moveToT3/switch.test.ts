@@ -319,6 +319,73 @@ describe("runMoveToT3", () => {
         ).toBe("late");
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
+  it.effect.each(["source", "staged", "missing", "restart", "unchanged", "before"])(
+    "rechecks included attachments and locks across renames (%s)",
+    (problem) =>
+      Effect.gen(function* () {
+        const homes = yield* makeHomes(1);
+        const service = fakeService();
+        const makeFile = (folder: string) => {
+          const dir = NodePath.join(folder, "attachments");
+          NodeFS.mkdirSync(dir);
+          NodeFS.writeFileSync(NodePath.join(dir, "image.png"), "original");
+        };
+        makeFile(homes.dest);
+        const hash = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
+        const manifest = JSON.stringify([["image.png", hash("original")]]);
+        const token = historySource(homes.dest)!.stamp + "0".repeat(64) + hash(manifest);
+        const interrupted = yield* move(homes, service, {
+          setAsideT3Data: true,
+          historyToken: token,
+          ...(problem === "before" ? {} : { killAfter: "set-aside" as const }),
+          stage: (dir) =>
+            Effect.gen(function* () {
+              yield* stageInto(dir);
+              makeFile(NodePath.join(dir, "userdata"));
+              NodeFS.writeFileSync(NodePath.join(dir, "included-files.json"), manifest);
+              if (problem === "before")
+                NodeFS.writeFileSync(
+                  NodePath.join(dir, "userdata", "attachments", "image.png"),
+                  "modified",
+                );
+            }),
+        });
+        expect(Exit.isFailure(interrupted)).toBe(true);
+        if (problem !== "before") {
+          const journal = journalOf(homes);
+          const file = NodePath.join(
+            problem === "source"
+              ? journal.folders.setAside
+              : NodePath.join(journal.stageDir, "userdata"),
+            "attachments",
+            "image.png",
+          );
+          if (problem === "missing") NodeFS.unlinkSync(file);
+          if (problem === "source" || problem === "staged") NodeFS.writeFileSync(file, "modified");
+          using lock = new NodeSqlite.DatabaseSync(
+            NodePath.join(journal.folders.setAside, "server-owner.sqlite"),
+          );
+          if (problem === "restart") lock.exec("BEGIN EXCLUSIVE");
+          const result = yield* move(homes, service);
+          if (problem === "unchanged") {
+            expect(failure(result)).toBe("");
+            expect(marked(homes)).toBe(true);
+            return;
+          }
+          if (problem === "restart") {
+            expect(failure(result)).toContain("running");
+            lock.exec("ROLLBACK");
+            expect(failure(yield* move(homes, service, { undo: true }))).toBe("");
+          } else expect(failure(result)).toContain("safely include");
+        }
+        expect(service.state.calls).toEqual(["suspend", "resume"]);
+        expect(marked(homes)).toBe(false);
+        expect(journalOf(homes)).toBeUndefined();
+        expect(
+          NodeFS.readFileSync(NodePath.join(homes.dest, "attachments", "image.png"), "utf8"),
+        ).toBe(problem === "source" ? "modified" : "original");
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
   it.effect("requires desktop consent for zero-thread data at preflight and after staging", () =>
     Effect.gen(function* () {
       const homes = yield* makeHomes();

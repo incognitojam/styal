@@ -38,6 +38,7 @@ const fields = {
 export function readV2SourceProjection(
   database: ReadonlyDatabase,
   threadId: ThreadId,
+  strict = false,
 ): OrchestrationV2ThreadProjection {
   const tables = new Set(
     tableRows(database.all("SELECT name FROM sqlite_master WHERE type = 'table'")).map(
@@ -47,9 +48,10 @@ export function readV2SourceProjection(
   const read = (table: string) =>
     tables.has(table)
       ? rows(
-          database.all(`SELECT payload_json FROM ${table} WHERE thread_id = ? ORDER BY rowid`, [
-            threadId,
-          ]),
+          database.all(
+            `SELECT payload_json FROM ${table} WHERE thread_id = ? ORDER BY ${strict && table === "orchestration_v2_projection_turn_items" ? "ordinal,turn_item_id" : "rowid"}`,
+            [threadId],
+          ),
         ).map((row) => json(row.payload_json))
       : [];
   const thread = read("orchestration_v2_projection_threads")[0];
@@ -74,17 +76,23 @@ export function readV2SourceProjection(
         ),
       ).map((row) => json(row.payload_json))
     : [];
-  return decodeProjection({
-    ...records,
-    thread,
-    providerThreads,
-    providerSessions: [],
-    runtimeRequests: [],
-    contextTransfers: transfers,
-    visibleTurnItems: [],
-    updatedAt: decodeThreadDate(thread).updatedAt,
-    ...(legacyTurnUsage === undefined ? {} : { legacyTurnUsage }),
-  });
+  const projection = decodeProjection(
+    {
+      ...records,
+      thread,
+      providerThreads,
+      providerSessions: [],
+      runtimeRequests: [],
+      contextTransfers: transfers,
+      visibleTurnItems: [],
+      updatedAt: decodeThreadDate(thread).updatedAt,
+      ...(legacyTurnUsage === undefined ? {} : { legacyTurnUsage }),
+    },
+    strict ? { onExcessProperty: "error" } : undefined,
+  );
+  if (strict && projection.turnItems.length !== records.turnItems?.length)
+    throw new Error("Unsupported turn item");
+  return projection;
 }
 
 const active = new Set([
@@ -105,6 +113,7 @@ export const makeV2HistoryWriter = Effect.gen(function* () {
     targetProjectId: ProjectId,
     unavailableAttachments: ReadonlySet<string> = new Set(),
     repairOnly = false,
+    preserveIdentity = false,
   ) {
     const existingThread = repairOnly
       ? (yield* projections.getThreadProjection(source.thread.id)).thread
@@ -235,6 +244,7 @@ export const makeV2HistoryWriter = Effect.gen(function* () {
         ...transfer,
         ...(transfer.status === "pending" ? { status: "superseded" } : {}),
       });
+    if (preserveIdentity) event("thread.metadata-updated", thread.id, thread);
     if (source.legacyTurnUsage !== undefined)
       event("legacy-usage.imported", thread.id, source.legacyTurnUsage);
     return yield* sink.commitCommand({

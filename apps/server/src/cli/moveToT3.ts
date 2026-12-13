@@ -392,7 +392,7 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
   const serviceFound = yield* service.snapshot.pipe(Effect.mapError(serviceRefusal("check")));
   let journal: Journal = {
     phase: "stopping",
-    ...(input.historyToken ? { historyStamp: input.historyToken.slice(0, 64) } : {}),
+    ...(input.historyToken ? { historyStamp: input.historyToken } : {}),
     t3Home,
     stageDir: yield* newStageDir(homes),
     service: serviceFound ?? null,
@@ -491,7 +491,7 @@ export const moveToT3Command = Command.make("move-to-t3", {
           !flags.setAsideT3Data ||
           flags.undo ||
           flags.stageOnly ||
-          !/^[a-f0-9]{128}$/.test(flags.historyToken))
+          !/^[a-f0-9]{192}$/.test(flags.historyToken))
       )
         return yield* historyRefusal();
       if (flags.desktopMissing) {

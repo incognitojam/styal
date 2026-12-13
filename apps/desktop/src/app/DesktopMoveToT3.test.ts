@@ -116,3 +116,38 @@ it.live("stops the optional history child even when it handles SIGTERM", () =>
     });
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
+
+it.live.each(["abort", "timeout"])("removes comparison copies on %s", (reason) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const baseDir = yield* fs.makeTempDirectoryScoped();
+    const backendEntryPath = path.join(baseDir, "scan.mjs");
+    yield* fs.writeFileString(
+      backendEntryPath,
+      `
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+const dir=fs.mkdtempSync(path.join(os.tmpdir(),"move-history-"));
+fs.writeFileSync(path.join(dir,"0.sqlite"),"copy");
+process.stderr.write(dir);
+process.stdin.resume();
+`,
+    );
+    const dir = yield* Effect.promise(async () => {
+      const controller = new AbortController();
+      const request = startHistory({ baseDir, backendEntryPath }, controller.signal, {
+        profile: baseDir,
+        timeout: reason === "timeout" ? 1000 : 30000,
+      });
+      const result = request.catch(() => undefined);
+      const [dir] = await NodeEvents.EventEmitter.once(request.child.stderr!, "data");
+      if (reason === "abort" || !String(dir).startsWith(baseDir)) controller.abort();
+      await result;
+      return String(dir);
+    });
+    assert.isTrue(dir.startsWith(baseDir));
+    assert.isFalse(yield* fs.exists(dir));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);

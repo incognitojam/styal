@@ -19,7 +19,7 @@ import { replaceFileDurably, syncDirectory } from "../serviceLauncher.ts";
 import { STOCK_ENGINE_VERSION } from "./engine.ts";
 import { STAGE_COMPLETE_FILE } from "./firstBoot.ts";
 import { MOVED_MARKER_FILE, MovedMarker } from "./marker.ts";
-import { historySource, historyRefusal } from "./includeHistory.ts";
+import { verifyIncludedFiles, historyRefusal } from "./includeHistory.ts";
 import { MoveToT3Refusal } from "./refusal.ts";
 
 /** In the styal home from before styal is stopped until the move or its undo has finished. */
@@ -314,6 +314,7 @@ export const checkExistingT3Data = Effect.fn("moveToT3.checkExistingT3Data")(fun
         ["Desktop move needs confirmation to set aside T3 Code data"],
       );
   }
+  if (desktopMove) return "saved app data";
   const existing = yield* attempt("reading T3 Code's existing data", () =>
     existingT3Data(userdata),
   );
@@ -578,11 +579,13 @@ export const switchIn = Effect.fn("moveToT3.switchIn")(function* (input: {
     if (journal.historyStamp) {
       const dir = layout === "before" ? paths.dest : paths.setAside;
       yield* refuseT3Running(dir);
-      const stamp = yield* Effect.try({
-        try: () => historySource(dir)?.stamp,
+      const token = journal.historyStamp;
+      yield* Effect.try({
+        try: () => verifyIncludedFiles(dir, paths.staged, journal.stageDir, token),
         catch: historyRefusal,
       });
-      if (stamp !== journal.historyStamp) return yield* historyRefusal();
+      yield* refuseT3Running(dir);
+      yield* refuseT3Running(paths.staged);
     }
     if (layout === "before" && folders.original !== null) {
       if (input.desktopMove && !input.setAsideT3Data)

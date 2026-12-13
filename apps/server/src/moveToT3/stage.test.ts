@@ -202,97 +202,328 @@ const killedWriter = (dbPath: string, statement: string) => {
 };
 
 describe("stageMoveToT3", () => {
-  it.effect.each(["t3-code", "t3-code-v1"])(
-    "adds only missing %s conversations to the copy",
-    (fixture) =>
-      Effect.gen(function* () {
-        const home = yield* makeHome((yield* tempRoot).path);
-        const dir = NodePath.join(home.t3Home, "userdata");
-        NodeFS.cpSync(
-          NodePath.join(import.meta.dirname, "../dataImport/testFixtures", fixture),
+  it.effect.each([
+    "t3-code",
+    "t3-code-v1",
+    "state-v2.sqlite",
+    "system",
+    "revert",
+    "nested",
+    "tools",
+    "order",
+    "provider",
+    "identical",
+    "settings",
+  ])("adds only missing %s conversations to the copy", (scenario) =>
+    Effect.gen(function* () {
+      const fixture = ["system", "revert", "settings"].includes(scenario)
+        ? "t3-code-v1"
+        : scenario === "state-v2.sqlite" || scenario === "t3-code-v1"
+          ? scenario
+          : "t3-code";
+      const home = yield* makeHome((yield* tempRoot).path);
+      const dir = NodePath.join(home.t3Home, "userdata");
+      NodeFS.cpSync(
+        NodePath.join(
+          import.meta.dirname,
+          "../dataImport/testFixtures",
+          fixture === "state-v2.sqlite" ? "t3-code" : fixture,
+        ),
+        dir,
+        { recursive: true },
+      );
+      const db = new NodeSqlite.DatabaseSync(
+        NodePath.join(
           dir,
+          fixture === "state-v2.sqlite"
+            ? fixture
+            : fixture === "t3-code"
+              ? "statev2.sqlite"
+              : "state.sqlite",
+        ),
+      );
+      db.exec(NodeFS.readFileSync(NodePath.join(dir, "state.sql"), "utf8"));
+      if (fixture === "t3-code-v1")
+        db.exec(
+          "DROP TABLE pull_request_files_viewed; ALTER TABLE projection_threads DROP COLUMN auto_settle_disabled_at; DELETE FROM effect_sql_migrations WHERE migration_id>52",
+        );
+      if (fixture === "state-v2.sqlite") {
+        db.exec(
+          "PRAGMA journal_mode=WAL;UPDATE orchestration_v2_projection_threads SET deleted_at='hidden' WHERE thread_id='thread-archived'",
+        );
+      }
+      if (scenario === "system")
+        db.exec(`UPDATE orchestration_events SET payload_json=json_set(payload_json,'$.role','system') WHERE json_extract(payload_json,'$.messageId')='fixture-message-12' AND event_type='thread.message-sent';
+          UPDATE projection_thread_messages SET role='system' WHERE message_id='fixture-message-12'`);
+      if (scenario === "revert") {
+        db.exec(`INSERT INTO orchestration_events SELECT NULL,'revert',aggregate_kind,stream_id,stream_version+1,'thread.reverted',occurred_at,NULL,NULL,NULL,actor_kind,'{"threadId":"thread-completed","turnCount":0}','{}' FROM orchestration_events WHERE stream_id='thread-completed' ORDER BY sequence DESC LIMIT 1;
+          DELETE FROM projection_thread_messages WHERE thread_id='thread-completed'`);
+        const folder = NodePath.join(dir, "attachments");
+        for (const name of NodeFS.readdirSync(folder))
+          NodeFS.unlinkSync(NodePath.join(folder, name));
+      }
+      if (scenario === "settings")
+        db.exec(
+          "UPDATE projection_projects SET scripts_json='[42]';DELETE FROM orchestration_events WHERE aggregate_kind='project'",
+        );
+      if (scenario === "identical")
+        NodeFS.cpSync(
+          NodePath.join(dir, "attachments"),
+          NodePath.join(home.userdata, "attachments"),
           { recursive: true },
         );
-        const db = new NodeSqlite.DatabaseSync(
-          NodePath.join(dir, fixture === "t3-code" ? "statev2.sqlite" : "state.sqlite"),
+      if (scenario === "order")
+        db.exec(
+          "UPDATE orchestration_v2_projection_turn_items SET ordinal=1000000,payload_json=json_set(payload_json,'$.ordinal',1000000) WHERE thread_id='thread-completed' AND ordinal=1000002",
         );
-        db.exec(NodeFS.readFileSync(NodePath.join(dir, "state.sql"), "utf8"));
-        if (fixture === "t3-code-v1")
-          db.exec(
-            "DROP TABLE pull_request_files_viewed; ALTER TABLE projection_threads DROP COLUMN auto_settle_disabled_at; DELETE FROM effect_sql_migrations WHERE migration_id>52",
+      if (scenario === "provider")
+        db.exec(
+          `INSERT INTO orchestration_v2_projection_provider_threads SELECT 'other',thread_id,owner_node_id,provider,provider_session_id,status,first_run_ordinal,last_run_ordinal,updated_at,json_set(payload_json,'$.id','other'),driver,provider_instance_id FROM orchestration_v2_projection_provider_threads WHERE thread_id='thread-completed'`,
+        );
+      if (scenario === "tools") {
+        for (const [index, toolName, ext] of [
+          [1, "html_render", "html"],
+          [2, "weather.get_weather", "html"],
+          [3, "preview_recording_stop", "mp4"],
+        ] as const) {
+          const attachmentId = `thread-completed-00000000-0000-4000-a000-00000000000${index}-${ext}`;
+          const output =
+            index === 1
+              ? { htmlRender: { attachmentId, title: "Chart", height: 420 } }
+              : index === 2
+                ? {
+                    t3McpApp: {
+                      attachmentId,
+                      server: "weather",
+                      tool: "get_weather",
+                      resourceUri: "ui://weather/dashboard",
+                    },
+                    result: { content: [] },
+                  }
+                : { id: attachmentId };
+          db.prepare(
+            `UPDATE orchestration_v2_projection_turn_items SET type='dynamic_tool',payload_json=json_set(json_remove(payload_json,'$.messageId','$.text','$.attachments','$.inputIntent','$.createdBy','$.creationSource','$.streaming','$.exitCode','$.outputIndicatesFailure'),'$.type','dynamic_tool','$.input',json('{}'),'$.toolName',?,'$.output',json(?)) WHERE thread_id='thread-completed' AND ordinal=?`,
+          ).run(toolName, JSON.stringify(output), 1000000 + index);
+          NodeFS.writeFileSync(
+            NodePath.join(dir, "attachments", attachmentId + "." + ext),
+            toolName,
           );
-        db.close();
-        const before = treeDigest(dir);
-        const scan = previewHistory(home.userdata, home.t3Home);
-        expect(scan).toMatchObject({ threads: 8, projects: 2 });
-        const staged = yield* stage(home, { historyToken: scan.token });
-        expect(treeDigest(dir)).toEqual(before);
-        using copy = new NodeSqlite.DatabaseSync(
-          NodePath.join(staged.userdataDir, "statev2.sqlite"),
+        }
+      }
+      if (scenario === "nested") {
+        db.exec(
+          `UPDATE orchestration_v2_projection_turn_items SET type='user_input_request',payload_json=json_set(json_remove(payload_json,'$.messageId','$.text','$.attachments','$.inputIntent','$.createdBy','$.creationSource'),'$.type','user_input_request','$.questions',json('[]'),'$.requestId','q','$.questionAnswer',json_object('requestId','q','answers',json('{}'),'attachmentsByQuestionId',json_object('q',json_set((SELECT json_extract(payload_json,'$.attachments') FROM orchestration_v2_projection_messages WHERE json_array_length(payload_json,'$.attachments')>0 LIMIT 1),'$[0].id','nested')))) WHERE turn_item_id='turn-item:message:fixture-message-4'`,
         );
-        expect(
-          copy
-            .prepare("SELECT thread_id FROM orchestration_v2_projection_threads ORDER BY thread_id")
-            .all()
-            .map((row) => row.thread_id),
-        ).toEqual([
-          "thread-archived",
-          "thread-beta",
-          "thread-completed",
-          "thread-empty",
-          "thread-failed",
-          "thread-settled",
-          "thread-unsettled",
-          "thread-worktree",
-        ]);
+        const folder = NodePath.join(dir, "attachments");
+        NodeFS.copyFileSync(
+          NodePath.join(folder, NodeFS.readdirSync(folder)[0]!),
+          NodePath.join(folder, "nested.png"),
+        );
+      }
+      db.close();
+      if (fixture === "state-v2.sqlite")
+        killedWriter(
+          NodePath.join(dir, fixture),
+          "UPDATE orchestration_v2_projection_threads SET deleted_at=NULL WHERE thread_id='thread-archived'",
+        );
+      const before = treeDigest(dir);
+      const scan = previewHistory(home.userdata, home.t3Home);
+      expect(scan).toMatchObject({ threads: 8, projects: 2 });
+      const staged = yield* stage(home, { historyToken: scan.token });
+      expect(treeDigest(dir)).toEqual(before);
+      using copy = new NodeSqlite.DatabaseSync(NodePath.join(staged.userdataDir, "statev2.sqlite"));
+      expect(
+        copy
+          .prepare("SELECT thread_id FROM orchestration_v2_projection_threads ORDER BY thread_id")
+          .all()
+          .map((row) => row.thread_id),
+      ).toEqual([
+        "thread-archived",
+        "thread-beta",
+        "thread-completed",
+        "thread-empty",
+        "thread-failed",
+        "thread-settled",
+        "thread-unsettled",
+        "thread-worktree",
+      ]);
+      expect(
+        copy
+          .prepare(
+            "SELECT thread_id FROM orchestration_v2_projection_threads WHERE archived_at IS NOT NULL",
+          )
+          .get()?.thread_id,
+      ).toBe("thread-archived");
+      if (fixture === "t3-code-v1")
         expect(
           copy
             .prepare(
-              "SELECT thread_id FROM orchestration_v2_projection_threads WHERE archived_at IS NOT NULL",
+              "SELECT count(*) n FROM orchestration_v2_projection_threads t JOIN orchestration_v2_projection_provider_threads p ON p.provider_thread_id=t.active_provider_thread_id AND p.thread_id=t.thread_id WHERE json_extract(p.payload_json,'$.nativeThreadRef.nativeId') IS NOT NULL",
             )
-            .get()?.thread_id,
-        ).toBe("thread-archived");
-        expect(treeDigest(NodePath.join(staged.userdataDir, "attachments"))).toEqual(
-          treeDigest(NodePath.join(dir, "attachments")),
-        );
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+            .get()?.n,
+        ).toBe(7);
+      if (scenario === "system")
+        expect(
+          copy
+            .prepare(
+              "SELECT type FROM orchestration_v2_projection_turn_items WHERE turn_item_id='import:v1:item:fixture-message-12'",
+            )
+            .get()?.type,
+        ).toBe("system_notice");
+      if (scenario === "provider")
+        expect(
+          copy
+            .prepare(
+              "SELECT active_provider_thread_id AS id FROM orchestration_v2_projection_threads WHERE thread_id='thread-completed'",
+            )
+            .get()?.id,
+        ).toContain("thread-completed");
+      if (scenario === "order")
+        expect(
+          copy
+            .prepare(
+              "SELECT type FROM orchestration_v2_projection_turn_items WHERE thread_id='thread-completed' ORDER BY ordinal LIMIT 1",
+            )
+            .get()?.type,
+        ).toBe("reasoning");
+      if (scenario === "revert") {
+        expect(
+          copy
+            .prepare(
+              "SELECT * FROM orchestration_v2_projection_messages WHERE thread_id='thread-completed'",
+            )
+            .get(),
+        ).toBeUndefined();
+        return;
+      }
+      expect(treeDigest(NodePath.join(staged.userdataDir, "attachments"))).toEqual(
+        treeDigest(NodePath.join(dir, "attachments")),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
-  it.effect.each(["wal", "attachment", "collision", "fork", "missing message"])(
-    "refuses a %s problem without changing either history",
-    (problem) =>
-      Effect.gen(function* () {
-        const home = yield* makeHome((yield* tempRoot).path);
-        const dir = NodePath.join(home.t3Home, "userdata");
-        const fixture = problem === "missing message" ? "t3-code-v1" : "t3-code";
-        NodeFS.cpSync(
-          NodePath.join(import.meta.dirname, "../dataImport/testFixtures", fixture),
-          dir,
-          { recursive: true },
+  it.effect.each([
+    "bad cursor",
+    "legacy transfer",
+    "message collision",
+    "stale provider",
+    "unknown item",
+    "unknown field",
+    "owner",
+    "wal",
+    "attachment",
+    "collision",
+    "fork",
+    "missing message",
+    "text",
+    "reasoning",
+    "refs",
+    "archive",
+    "same size",
+    "linked input",
+    "provenance",
+  ])("refuses a %s problem without changing either history", (problem) =>
+    Effect.gen(function* () {
+      const home = yield* makeHome((yield* tempRoot).path);
+      const dir = NodePath.join(home.t3Home, "userdata");
+      const fixture = [
+        "bad cursor",
+        "legacy transfer",
+        "missing message",
+        "text",
+        "reasoning",
+        "refs",
+        "archive",
+        "provenance",
+      ].includes(problem)
+        ? "t3-code-v1"
+        : "t3-code";
+      NodeFS.cpSync(
+        NodePath.join(import.meta.dirname, "../dataImport/testFixtures", fixture),
+        dir,
+        { recursive: true },
+      );
+      const file = NodePath.join(dir, fixture === "t3-code" ? "statev2.sqlite" : "state.sqlite");
+      using db = new NodeSqlite.DatabaseSync(file);
+      db.exec(NodeFS.readFileSync(NodePath.join(dir, "state.sql"), "utf8"));
+      db.exec("PRAGMA journal_mode=WAL;UPDATE projection_projects SET title='Sample'");
+      if (problem === "bad cursor")
+        db.exec("UPDATE provider_session_runtime SET resume_cursor_json='{}'");
+      if (problem === "legacy transfer")
+        db.exec(
+          "ALTER TABLE projection_threads ADD COLUMN source_thread_id TEXT; UPDATE projection_threads SET source_thread_id='original'",
         );
-        const file = NodePath.join(dir, fixture === "t3-code" ? "statev2.sqlite" : "state.sqlite");
-        using db = new NodeSqlite.DatabaseSync(file);
-        db.exec(NodeFS.readFileSync(NodePath.join(dir, "state.sql"), "utf8"));
-        db.exec("PRAGMA journal_mode=WAL;UPDATE projection_projects SET title='Sample'");
-        if (problem === "missing message")
-          db.exec("DELETE FROM orchestration_events WHERE event_type='thread.message-sent'");
-        if (problem === "fork")
-          db.exec(
-            "UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.forkHistoryMaterialized',json('true'))",
-          );
-        const attachments = NodePath.join(dir, "attachments");
-        if (problem === "attachment") NodeFS.renameSync(attachments, attachments + "-missing");
-        if (problem === "collision")
-          NodeFS.cpSync(attachments, NodePath.join(home.userdata, "attachments"), {
-            recursive: true,
-          });
-        const scan = previewHistory(home.userdata, home.t3Home);
-        expect(scan.threads).toBe(8);
-        if (problem === "wal") db.exec("UPDATE projection_projects SET title='Changed'");
-        const originals = [treeDigest(home.userdata), treeDigest(dir)];
-        const failure = yield* Effect.flip(stage(home, { historyToken: scan.token }));
-        expect(failure.message).toContain("Couldn’t safely include");
-        expect([treeDigest(home.userdata), treeDigest(dir)]).toEqual(originals);
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+      if (problem === "stale provider")
+        db.exec(
+          "UPDATE orchestration_v2_projection_threads SET active_provider_thread_id=NULL WHERE thread_id='thread-completed'",
+        );
+      if (problem === "message collision")
+        home.seed(
+          project("p1", "Original") +
+            thread("original", "Original") +
+            `INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,role,streaming,created_at,updated_at,payload_json) VALUES ('fixture-message-4','original','user',0,'${at}','${at}','{}')`,
+        );
+      if (problem === "unknown item")
+        db.exec(
+          "UPDATE orchestration_v2_projection_turn_items SET type='future',payload_json=json_set(payload_json,'$.type','future')",
+        );
+      if (problem === "unknown field")
+        db.exec(
+          "UPDATE orchestration_v2_projection_turn_items SET payload_json=json_set(payload_json,'$.future',42)",
+        );
+      if (problem === "owner")
+        db.exec(
+          "UPDATE orchestration_v2_projection_provider_threads SET payload_json=json_set(payload_json,'$.appThreadId','another')",
+        );
+      if (problem === "missing message")
+        db.exec("DELETE FROM orchestration_events WHERE event_type='thread.message-sent'");
+      if (problem === "text" || problem === "reasoning")
+        db.prepare("UPDATE projection_thread_messages SET text='different' WHERE role=?").run(
+          problem === "text" ? "user" : "reasoning",
+        );
+      if (problem === "archive") db.exec("UPDATE projection_threads SET archived_at=NULL");
+      if (problem === "refs")
+        db.exec("UPDATE projection_thread_messages SET attachments_json='[]'");
+      if (problem === "provenance")
+        db.exec(
+          "UPDATE orchestration_events SET payload_json=json_set(payload_json,'$.forkedFrom.threadId','other') WHERE event_type='thread.created'",
+        );
+      if (problem === "linked input")
+        NodeFS.symlinkSync(
+          NodePath.join(dir, "attachments"),
+          NodePath.join(home.userdata, "attachments"),
+          "junction",
+        );
+      if (problem === "fork")
+        db.exec(
+          "UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.forkHistoryMaterialized',json('true'))",
+        );
+      const attachments = NodePath.join(dir, "attachments");
+
+      if (problem === "collision")
+        NodeFS.cpSync(attachments, NodePath.join(home.userdata, "attachments"), {
+          recursive: true,
+        });
+      const scan = previewHistory(home.userdata, home.t3Home);
+      expect(scan.threads).toBe(8);
+      if (problem === "collision")
+        NodeFS.writeFileSync(
+          NodePath.join(home.userdata, "attachments", NodeFS.readdirSync(attachments)[0]!),
+          "other",
+        );
+      if (problem === "attachment") NodeFS.renameSync(attachments, attachments + "-missing");
+      if (problem === "same size") {
+        const image = NodePath.join(attachments, NodeFS.readdirSync(attachments)[0]!);
+        NodeFS.writeFileSync(image, Buffer.alloc(NodeFS.statSync(image).size));
+      }
+      if (problem === "wal") db.exec("UPDATE projection_projects SET title='Changed'");
+      const originals = [treeDigest(home.userdata), treeDigest(dir)];
+      const failure = yield* Effect.flip(stage(home, { historyToken: scan.token }));
+      expect(failure.message).toContain("Couldn’t safely include");
+      if (problem === "provenance") expect(failure.message).toContain("legacy fork");
+      if (problem === "unknown item") expect(failure.message).toContain("V2");
+      if (problem === "bad cursor") expect(failure.message).toContain("continuation");
+      expect([treeDigest(home.userdata), treeDigest(dir)]).toEqual(originals);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
   it.effect(
     "counts neither matching IDs nor deleted destination IDs and keeps inclusion off by default",
@@ -313,10 +544,23 @@ describe("stageMoveToT3", () => {
         );
         home.seed(
           project("p1", "Existing") +
-            thread("thread-empty", "Existing") +
+            thread("thread-completed", "Existing") +
             thread("thread-beta", "Deleted") +
             "UPDATE orchestration_v2_projection_threads SET deleted_at='gone' WHERE thread_id='thread-beta'",
         );
+        const prepare = NodeSqlite.DatabaseSync.prototype.prepare;
+        {
+          using _change = vi
+            .spyOn(NodeSqlite.DatabaseSync.prototype, "prepare")
+            .mockImplementation(function (this: NodeSqlite.DatabaseSync, query: string) {
+              if (query.startsWith("SELECT project_id,workspace_root,deleted_at"))
+                killedWriter(home.dbPath, project("late", "Late"));
+              return prepare.call(this, query);
+            });
+          expect(() => previewHistory(home.userdata, home.t3Home)).toThrow(
+            "Couldn’t safely include",
+          );
+        }
         expect(previewHistory(home.userdata, home.t3Home)).toMatchObject({
           threads: 6,
           projects: 1,
@@ -1231,6 +1475,19 @@ describe("stageMoveToT3", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("refuses a new WAL between discovery and copying", () =>
+    Effect.gen(function* () {
+      const home = yield* makeHome((yield* tempRoot).path);
+      const error = yield* refusal(
+        stage(home, {
+          log: (line) => {
+            if (line.startsWith("Staging in")) killedWriter(home.dbPath, project("late", "Late"));
+          },
+        }),
+      );
+      expect(error.detail).toContain("changed while it was copied");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
   it.effect("keeps committed rows that exist only in the WAL of a killed server", () =>
     Effect.gen(function* () {
       const root = yield* tempRoot;

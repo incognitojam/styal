@@ -57,7 +57,10 @@ export const makeLegacyHistoryWriter = Effect.gen(function* () {
   );
   return Effect.fn("LegacyHistoryWriter.write")(function* (
     sourceInput: ReadonlyArray<Omit<OrchestrationEvent, "sequence">>,
-    options?: { readonly continuation?: HistoricalProviderContinuation },
+    options?: {
+      readonly continuation?: HistoricalProviderContinuation;
+      readonly preserveSystemMessages?: boolean;
+    },
   ) {
     if (sourceInput.length === 0 && options?.continuation === undefined) return;
     const source = yield* Effect.forEach(sourceInput, (event, index) =>
@@ -150,6 +153,44 @@ export const makeLegacyHistoryWriter = Effect.gen(function* () {
         payload: thread,
       });
       for (const [ordinal, message] of legacy.messages.entries()) {
+        if (message.role === "system" && options?.preserveSystemMessages) {
+          const occurredAt = DateTime.makeUnsafe(message.updatedAt);
+          events.push(
+            {
+              id: EventId.make(`${prefix}:system:${message.id}`),
+              type: "message.updated",
+              threadId: thread.id,
+              occurredAt,
+              payload: {
+                id: message.id,
+                threadId: thread.id,
+                role: "system",
+                createdBy: "system",
+                creationSource: "server",
+                runId: null,
+                nodeId: null,
+                text: message.text,
+                attachments: message.attachments ?? [],
+                streaming: false,
+                createdAt: DateTime.makeUnsafe(message.createdAt),
+                updatedAt: occurredAt,
+                ...(message.context ? { context: message.context } : {}),
+              },
+            },
+            {
+              id: EventId.make(`${prefix}:notice:${message.id}`),
+              type: "turn-item.updated",
+              threadId: thread.id,
+              occurredAt,
+              payload: {
+                ...historicalItem(message.id, ordinal + 1, message.createdAt, message.updatedAt),
+                type: "system_notice",
+                message: message.text,
+              },
+            },
+          );
+          continue;
+        }
         if (message.role === "reasoning") {
           events.push({
             id: EventId.make(`${prefix}:reasoning:${message.id}`),
