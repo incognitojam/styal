@@ -88,14 +88,34 @@ const moverOptions = () => ({
   windowsHide: true,
 });
 
-async function checkMove(home: Home) {
+type History = { projects: number; threads: number; turns: number; first: string };
+
+export function farewellPages(profile: string, state: MoveState) {
+  const intro = NodePath.join(profile, "move-intro-seen");
+  const history = NodePath.join(profile, "move-history-seen");
+  return {
+    intro:
+      state.kind !== "start" &&
+      state.kind !== "recover" &&
+      state.kind !== "moved" &&
+      !NodeFS.existsSync(intro)
+        ? intro
+        : undefined,
+    history: state.kind === "offer" && !NodeFS.existsSync(history) ? history : undefined,
+  };
+}
+
+async function checkMove(home: Home, history: boolean) {
   const { stdout } = await NodeUtil.promisify(NodeChildProcess.execFile)(
     process.execPath,
-    [...moverArgs(home), "--desktop-check"],
+    [...moverArgs(home), "--desktop-check", ...(history ? ["--desktop-history"] : [])],
     moverOptions(),
   );
-  const check: { readiness: "upgrade" | "ready" | "empty" | "unavailable"; existing?: string } =
-    JSON.parse(stdout);
+  const check: {
+    readiness: "upgrade" | "ready" | "empty" | "unavailable";
+    existing?: string;
+    history?: History;
+  } = JSON.parse(stdout);
   return check;
 }
 
@@ -151,9 +171,12 @@ export const offerMove = Effect.fn("desktop.offerMove")(function* (
   mode: "local" | "other",
 ) {
   let state: MoveState = moveLaunch(home, mode);
+  const pages = farewellPages(Electron.app.getPath("userData"), state);
+  let history: History | undefined;
   let existing: string | undefined;
   if (state.kind === "offer") {
-    const check = yield* Effect.promise(() => checkMove(home).catch(() => null));
+    const check = yield* Effect.promise(() => checkMove(home, !!pages.history).catch(() => null));
+    history = check?.history;
     if (check?.readiness === "upgrade") state = { kind: "upgrade" };
     else if (check?.readiness === "empty" && home.installVariant === "preview")
       state = { kind: "setup" };
@@ -177,7 +200,7 @@ export const offerMove = Effect.fn("desktop.offerMove")(function* (
     { auxiliary: true },
   );
   const shutdown = yield* DesktopShutdown;
-  return yield* presentMove(home, win, state, existing).pipe(
+  return yield* presentMove(home, win, state, existing, pages, history).pipe(
     Effect.raceFirst(shutdown.awaitRequest.pipe(Effect.as(false))),
   );
 });
@@ -189,6 +212,8 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
   win: Electron.BrowserWindow,
   state: MoveState,
   existing: string | undefined,
+  pages: ReturnType<typeof farewellPages>,
+  history: History | undefined,
 ) {
   const display = (path: string) =>
     path.startsWith(NodePath.join(home.homeDirectory, "/"))
@@ -209,16 +234,28 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
   <style>
   :root{color-scheme:light dark;font:15px/1.5 system-ui}
   body{margin:0;padding:22px 26px;box-sizing:border-box;height:100vh;display:flex;flex-direction:column}
-  header{font-weight:650;color:light-dark(#636363,#aaa)}
-  h1{font-size:23px;letter-spacing:-.6px;line-height:1.25;margin:10px 0 12px}
-  main{overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;color:light-dark(#444,#ccc)}
-  footer{display:flex;gap:10px;justify-content:end;margin-top:auto;padding-top:16px}
+  header{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:650;color:light-dark(#636363,#aaa)}
+  main{white-space:pre-wrap;overflow-wrap:anywhere;color:light-dark(#444,#ccc)}
+  footer{display:flex;flex-wrap:wrap;flex-shrink:0;gap:10px;justify-content:end;margin-top:auto;padding-top:16px}
   button{font:500 14px system-ui;border:1px solid #8886;border-radius:8px;background:transparent;padding:9px 16px;cursor:pointer}
   button:hover{background:#8882}button:last-child{background:CanvasText;color:Canvas}button:last-child:hover{opacity:.85}
-  ol{list-style:none;padding:0;margin:20px 0 0;line-height:1.7;color:light-dark(#666,#aaa)}li.active{font-weight:650;color:CanvasText}
-  progress{width:100%;margin-top:20px;accent-color:CanvasText}
+  ol{list-style:none;padding:0;margin:14px 0 0;line-height:1.7;color:light-dark(#666,#aaa)}li.active{font-weight:650;color:CanvasText}
+  svg{color:light-dark(#206b74,#81d6cf)}
+  h1{font-size:26px;line-height:1.2;letter-spacing:-.7px;margin:15px 0}
+  h1:focus{outline:none}
+  section{overflow:auto;overflow-wrap:anywhere}
+  section:focus-visible{outline:2px solid Highlight;outline-offset:3px}
+  dl{margin:18px 0 0;padding:5px 16px;background:#17282b;color:#f0f6f3;border-radius:10px}
+  dl div{display:flex;align-items:center;gap:14px;padding:9px 0}
+  dl div+div{border-top:1px solid #ffffff26}
+  dt{display:flex;flex:1;align-items:center;gap:14px}
+  dt:after{content:"";flex:1;border-bottom:2px dotted #ffffff40}
+  dd{margin:0;display:flex;gap:2px;color:#ffd394;font:bold 20px/30px ui-monospace,monospace}
+  dd span{width:20px;text-align:center;border-radius:3px;background:linear-gradient(#384749 49%,#152327 49% 53%,#304144 53%)}
+  small{display:block;margin-top:12px;color:light-dark(#546266,#b3c4c6)}
   @media(max-height:400px){body{padding:14px 18px}main{line-height:1.35}button{padding:9px 12px}}
-  </style><header>styal → T3 Code</header><h1></h1><main></main><progress hidden max="5"></progress><ol hidden></ol><footer></footer>`;
+  </style><header><svg aria-hidden="true" width="42" height="24" viewBox="0 0 42 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3 3h15v3H3zM3 18h15v3H3zM5 6v12m11-12v12M5 11l11-4M5 15l11-4M8 18l8-3c8-2 8 8 15 4s-1-10-2-4 7 4 11 0"/></svg>styal → T3 Code${home.installVariant === "preview" ? " · Preview" : ""}</header><h1 tabindex="-1"></h1><section><main></main><ol hidden></ol></section><footer></footer>`;
   yield* Effect.promise(() =>
     win.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(html)),
   );
@@ -228,15 +265,37 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
     detail: string,
     buttons: string[],
     step?: number,
+    board?: History,
   ): Promise<string> =>
-    win.webContents.executeJavaScript(`((title,detail,buttons,step)=>{
+    win.webContents.executeJavaScript(`((title,detail,buttons,step,board)=>{
       document.querySelector("h1").textContent=title;
       const main=document.querySelector("main");
       main.textContent=detail;
-      main.scrollTop=0;
-      const bar=document.querySelector("progress");
-      bar.hidden=!step;
-      bar.value=step||0;
+      const section=document.querySelector("section");
+      section.scrollTop=0;
+      document.querySelector("h1").focus();
+      if(board){
+        const list=document.createElement("dl");
+        for(const [label,count] of [["Projects",board.projects],["Threads",board.threads],["Turns you started",board.turns]]){
+          const row=document.createElement("div");
+          const term=document.createElement("dt");
+          term.textContent=label;
+          const value=document.createElement("dd");
+          value.setAttribute("aria-label",String(count));
+          for(const digit of String(count)){
+            const tile=document.createElement("span");
+            tile.setAttribute("aria-hidden","true");
+            tile.textContent=digit;
+            value.append(tile);
+          }
+          row.append(term,value);
+          list.append(row);
+        }
+        const note=document.createElement("small");
+        const first=new Date(board.first);
+        note.textContent=first<=new Date() ? "Your first recorded app turn · "+first.toLocaleDateString(undefined,{dateStyle:"long"}) : "";
+        main.append(list,note);
+      }
       const list=document.querySelector("ol");
       list.hidden=!step;
       list.replaceChildren();
@@ -255,7 +314,7 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
         button.onclick=()=>resolve(label);
         footer.append(button);
       }));
-    })(...${JSON.stringify([title, detail, buttons, step])})`);
+    })(...${JSON.stringify([title, detail, buttons, step, board])})`);
   const show = (title: string, detail: string, buttons: string[]) =>
     Effect.promise(() => render(title, detail, buttons));
   const start = () => {
@@ -267,6 +326,40 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
   };
   const customHome = (yield* HostProcess.Environment).T3CODE_HOME?.trim();
   const dest = NodePath.join(home.homeDirectory, ".t3");
+  const preview = home.installVariant === "preview";
+  const remember = (path: string) => {
+    try {
+      NodeFS.writeFileSync(path, "", { flag: "wx" });
+    } catch {
+      // A read-only profile must still be able to move.
+    }
+  };
+  if (pages.intro) {
+    remember(pages.intro);
+    const choice = yield* show(
+      "One last stop.",
+      "We’re no longer developing styal in its current form. We’ve loved building it, and we’re glad you came along.\n\nWe built this tool to help you move your projects, conversations, attachments and provider settings to T3 Code. You can see what changes before you decide." +
+        (preview
+          ? "\n\nThis preview uses its own data. Your regular styal history stays separate."
+          : ""),
+      ["Maybe later", "Let’s go"],
+    );
+    if (choice === "Maybe later") return start();
+  }
+  if (pages.history && history) {
+    remember(pages.history);
+    const answer = yield* Effect.promise(() =>
+      render(
+        "We’ve been busy together.",
+        (preview ? "This preview" : "This profile") +
+          " on this computer, including archives. Only turns you started in the app are counted.",
+        ["What changes", "Continue"],
+        undefined,
+        history,
+      ),
+    );
+    if (answer === "What changes") yield* show("What changes", changes, ["Continue"]);
+  }
   if (state.kind === "other") {
     yield* show(
       "Move on the computer that holds your data",
@@ -275,7 +368,6 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
     );
     return start();
   }
-  const preview = home.installVariant === "preview";
   const destination = display(customHome || dest);
   const source = display(home.baseDir);
   const target = customHome
@@ -310,8 +402,8 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
           ? "Open T3 Code."
           : `Open T3 Code with T3CODE_HOME set to ${display(state.destination)}.`;
       const answer = yield* show(
-        "Your data is now in T3 Code",
-        `${launch} Pair devices, reconnect other computers and review paused tasks and automation.\n\nUndo restores only the previous app data folders.`,
+        "You’ve arrived.",
+        `Your data is ready in T3 Code. ${launch} Pair devices, reconnect other computers and review paused tasks and automation. Undo restores only the previous app data folders.\n\nThank you for sharing your ideas and putting up with the occasional broken nightly. It’s been a pleasure building this for you.\n\nThanks for travelling with styal. 🧵`,
         ["Undo the move", "Quit", "Get T3 Code"],
       );
       if (answer === "Quit") return false;

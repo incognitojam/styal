@@ -295,6 +295,43 @@ function needsSettingsFold(original: JsonRecord, hasDefaults: boolean) {
   );
 }
 
+export function desktopHistory(stateDir: string) {
+  try {
+    using db = new NodeSqlite.DatabaseSync(NodePath.join(stateDir, "statev2.sqlite"), {
+      readOnly: true,
+    });
+    const row = db
+      .prepare(`
+      WITH projects AS (SELECT project_id FROM projection_projects WHERE deleted_at IS NULL),
+      threads AS (
+        SELECT thread_id FROM orchestration_v2_projection_threads JOIN projects USING(project_id)
+        WHERE deleted_at IS NULL
+      )
+      SELECT (SELECT count(*) FROM projects) AS projects,
+             (SELECT count(*) FROM threads) AS threads,
+             count(*) AS turns, min(m.created_at) AS first
+      FROM orchestration_v2_projection_runs r
+      JOIN threads USING(thread_id)
+      JOIN orchestration_v2_projection_messages m
+        ON m.message_id = json_extract(r.payload_json, '$.userMessageId')
+       AND m.thread_id = r.thread_id AND m.run_id = r.run_id
+      WHERE m.role = 'user'
+        AND json_extract(m.payload_json, '$.createdBy') = 'user'
+        AND json_extract(m.payload_json, '$.creationSource') IN ('web','mobile')
+        AND json_extract(m.payload_json, '$.scheduledTaskId') IS NULL
+        AND json_extract(m.payload_json, '$.idleCompaction') IS NULL
+        AND json_extract(r.payload_json, '$.delegatedTaskId') IS NULL
+        AND json_extract(r.payload_json, '$.restartContinuationOfRunId') IS NULL
+        AND json_extract(r.payload_json, '$.usageLimitContinuationOfRunId') IS NULL
+    `)
+      .get();
+    return row?.turns ? row : undefined;
+  } catch {
+    // Optional history must never change readiness.
+    return undefined;
+  }
+}
+
 // The desktop checks before downloading the engine or stopping a service. Staging still checks its snapshot.
 export function desktopMoveReadiness(stateDir: string) {
   const file = NodePath.join(stateDir, "statev2.sqlite");

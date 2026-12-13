@@ -29,7 +29,7 @@ import {
 import { findStockManagedPolicy, firstBootStock } from "../moveToT3/firstBoot.ts";
 import { MOVED_MARKER_FILE, undoScope } from "../moveToT3/marker.ts";
 import { MoveToT3Failed, MoveToT3Refusal } from "../moveToT3/refusal.ts";
-import { desktopMoveReadiness, stageMoveToT3 } from "../moveToT3/stage.ts";
+import { desktopHistory, desktopMoveReadiness, stageMoveToT3 } from "../moveToT3/stage.ts";
 import {
   type Journal,
   type StepHook,
@@ -437,6 +437,7 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
 export const moveToT3Command = Command.make("move-to-t3", {
   baseDir: baseDirFlag,
   desktopMove: Flag.Boolean("desktop-move").pipe(Flag.withHidden, Flag.withDefault(false)),
+  desktopHistory: Flag.Boolean("desktop-history").pipe(Flag.withHidden, Flag.withDefault(false)),
   desktopCheck: Flag.Boolean("desktop-check").pipe(Flag.withHidden, Flag.withDefault(false)),
   stageOnly: Flag.Boolean("stage-only").pipe(
     Flag.withDescription(
@@ -477,7 +478,7 @@ export const moveToT3Command = Command.make("move-to-t3", {
           // @effect-diagnostics-next-line globalConsole:off
           log: (line) => console.log(line),
         });
-      if (flags.desktopCheck) {
+      if (flags.desktopCheck || flags.desktopHistory) {
         const homes = yield* resolveHomes(flags);
         const readiness = desktopMoveReadiness(homes.stateDir);
         const existing =
@@ -486,7 +487,11 @@ export const moveToT3Command = Command.make("move-to-t3", {
           homes.environment.T3CODE_HOME?.trim()
             ? undefined
             : yield* checkExistingT3Data(homes.t3Home, true, true);
-        return yield* Console.log(yield* encodeDesktopCheck({ readiness, existing }));
+        const history =
+          flags.desktopHistory && readiness === "ready"
+            ? desktopHistory(homes.stateDir)
+            : undefined;
+        return yield* Console.log(yield* encodeDesktopCheck({ readiness, existing, history }));
       }
       if (flags.stageOnly) {
         if (flags.undo) return yield* refusal("--stage-only and --undo cannot be combined.");

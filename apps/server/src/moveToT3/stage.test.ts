@@ -30,7 +30,7 @@ import * as ServerOwnership from "../serverOwnership.ts";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
 import { MoveToT3Failed, MoveToT3Refusal } from "./refusal.ts";
 import { checkStockHome } from "./gate.ts";
-import { desktopMoveReadiness, stageMoveToT3 } from "./stage.ts";
+import { desktopHistory, desktopMoveReadiness, stageMoveToT3 } from "./stage.ts";
 
 const at = "2026-01-01T00:00:00.000Z";
 const isRefusal = Schema.is(MoveToT3Refusal);
@@ -199,6 +199,45 @@ const killedWriter = (dbPath: string, statement: string) => {
 };
 
 describe("stageMoveToT3", () => {
+  it.effect("counts archived conversations and only user-initiated runs in retained projects", () =>
+    Effect.gen(function* () {
+      const home = yield* makeHome((yield* tempRoot).path);
+      expect(desktopHistory(home.userdata)).toBeUndefined();
+      home.seed(
+        project("p1", "Sample") +
+          thread("t1", "Archive") +
+          thread("t2", "Delegate") +
+          run("r1", "t1", "completed") +
+          `
+        UPDATE orchestration_v2_projection_threads SET archived_at='${at}';
+        INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json)
+        VALUES ('m1','t1','r1','user',0,'${at}','${at}','{"createdBy":"user","creationSource":"mobile"}');`,
+      );
+      const totals = { projects: 1, threads: 2, turns: 1, first: at };
+      expect(desktopHistory(home.userdata)).toEqual(totals);
+      home.seed(
+        "UPDATE orchestration_v2_projection_threads SET deleted_at='gone' WHERE thread_id='t2'",
+      );
+      expect(desktopHistory(home.userdata)).toEqual({ ...totals, threads: 1 });
+      for (const patch of [
+        { scheduledTaskId: "s" },
+        { createdBy: "agent" },
+        { creationSource: "server" },
+        { idleCompaction: {} },
+      ]) {
+        home.seed(
+          `UPDATE orchestration_v2_projection_messages SET payload_json='${json({ createdBy: "user", creationSource: "web", ...patch })}'`,
+        );
+        expect(desktopHistory(home.userdata)).toBeUndefined();
+      }
+      home.seed(`UPDATE orchestration_v2_projection_messages SET payload_json='{"createdBy":"user","creationSource":"web"}';
+        UPDATE projection_projects SET deleted_at='gone';`);
+      expect(desktopHistory(home.userdata)).toBeUndefined();
+      home.seed("DROP TABLE orchestration_v2_projection_messages");
+      expect(desktopHistory(home.userdata)).toBeUndefined();
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("requires a saved project before offering a preview move", () =>
     Effect.gen(function* () {
       const root = yield* tempRoot;
