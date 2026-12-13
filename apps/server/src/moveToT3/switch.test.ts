@@ -163,6 +163,7 @@ const move = (
     readonly setAsideT3Data?: boolean;
     /** Stops the run after this step as a kill would: no rollback, only open files close. */
     readonly killAfter?: MoveStep;
+    readonly afterSetAside?: () => void;
     readonly stage?: (stageDir: string) => Effect.Effect<void>;
     readonly environment?: Record<string, string>;
     readonly t3Home?: string;
@@ -176,7 +177,12 @@ const move = (
     desktopMove: options.desktopMove ?? false,
     setAsideT3Data: options.setAsideT3Data ?? false,
     prepare: () => Effect.succeed(options.stage ?? ((stageDir) => stageInto(stageDir))),
-    step: (step) => (step === options.killAfter ? Effect.interrupt : Effect.void),
+    step: (step) =>
+      step === options.killAfter
+        ? Effect.interrupt
+        : step === "set-aside" && options.afterSetAside
+          ? Effect.sync(options.afterSetAside)
+          : Effect.void,
   }).pipe(
     Effect.provide(service.layer),
     Effect.provideService(HostProcess.HomeDirectory, homes.root),
@@ -318,6 +324,41 @@ describe("runMoveToT3", () => {
             .get()?.thread_id,
         ).toBe("late");
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+  it.effect.each(["database", "wal"])("rolls back a live %s change between renames", (problem) =>
+    Effect.gen(function* () {
+      const homes = yield* makeHomes(1);
+      const before = snapshot(homes);
+      const service = fakeService();
+      using handles = new DisposableStack();
+      const result = yield* move(homes, service, {
+        setAsideT3Data: true,
+        stage: (dir) =>
+          Effect.gen(function* () {
+            yield* stageInto(dir);
+            if (problem === "wal")
+              writeDb(NodePath.join(dir, "userdata", "statev2.sqlite"), "PRAGMA journal_mode=WAL");
+          }),
+        afterSetAside: () => {
+          const db = NodePath.join(stageDirOf(homes), "userdata", "statev2.sqlite");
+          const edit =
+            "UPDATE orchestration_v2_projection_messages SET text='other' WHERE message_id='m1'";
+          if (problem === "database") writeDb(db, edit);
+          else {
+            const main = NodeFS.readFileSync(db);
+            const writer = handles.use(new NodeSqlite.DatabaseSync(db));
+            writer.exec(edit);
+            expect(NodeFS.statSync(db + "-wal").size).toBeGreaterThan(0);
+            expect(NodeFS.readFileSync(db)).toEqual(main);
+          }
+        },
+      });
+      expect(failure(result)).toContain("cannot be switched in");
+      expect(service.state.calls).toEqual(["suspend", "resume"]);
+      expectAsBefore(homes, before, service);
+      expect(marked(homes)).toBe(false);
+      expect(journalOf(homes)).toBeUndefined();
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
   const interruptedCases = [
     "database",

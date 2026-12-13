@@ -336,6 +336,32 @@ export const checkExistingT3Data = Effect.fn("moveToT3.checkExistingT3Data")(fun
   return holds ?? "no threads";
 });
 
+function hasDatabaseJournal(dbPath: string) {
+  const wal = NodeFS.lstatSync(dbPath + "-wal", { throwIfNoEntry: false });
+  return (
+    NodeFS.lstatSync(dbPath + "-journal", { throwIfNoEntry: false }) !== undefined ||
+    (wal !== undefined && (!wal.isFile() || wal.size > 0))
+  );
+}
+
+const databaseChanged = () =>
+  refuse(
+    "The staging folder cannot be switched in because its database changed after verification.",
+    ["Stage not verified: database digest or journal changed"],
+  );
+
+const checkInstall = Effect.fn("moveToT3.checkInstall")(function* (journal: Journal) {
+  const dbPath = NodePath.join(journal.stageDir, "userdata", "statev2.sqlite");
+  const valid = yield* attempt(
+    "checking the closed staging database",
+    () =>
+      !hasDatabaseJournal(dbPath) &&
+      fileHash(dbPath) === journal.stagedDatabaseSha256 &&
+      !hasDatabaseJournal(dbPath),
+  );
+  if (!valid) return yield* databaseChanged();
+});
+
 /** Verifies the staging folder's completion marker against the staged database. */
 export const verifyStage = Effect.fn("moveToT3.verifyStage")(function* (stageDir: string) {
   const markerPath = NodePath.join(stageDir, STAGE_COMPLETE_FILE);
@@ -352,17 +378,10 @@ export const verifyStage = Effect.fn("moveToT3.verifyStage")(function* (stageDir
   if (marker.value.engine !== STOCK_ENGINE_VERSION)
     return yield* notVerified(`it was checked with T3 Code ${marker.value.engine}`);
   const dbPath = NodePath.join(stageDir, "userdata", "statev2.sqlite");
-  const open = () => {
-    const wal = NodeFS.lstatSync(dbPath + "-wal", { throwIfNoEntry: false });
-    return (
-      NodeFS.lstatSync(dbPath + "-journal", { throwIfNoEntry: false }) !== undefined ||
-      (wal !== undefined && (!wal.isFile() || wal.size > 0))
-    );
-  };
   const found = yield* attempt("reading the staged database", () => {
     const file = NodeFS.lstatSync(dbPath, { throwIfNoEntry: false });
     if (!file?.isFile() || file.nlink !== 1) return undefined;
-    if (open()) return "open";
+    if (hasDatabaseJournal(dbPath)) return "open";
     // Read-write so closing removes the WAL and index files a reader leaves; nothing is written.
     const db = new NodeSqlite.DatabaseSync(dbPath);
     try {
@@ -389,7 +408,7 @@ export const verifyStage = Effect.fn("moveToT3.verifyStage")(function* (stageDir
     return yield* notVerified("its database changed after it was checked");
   // Hash only after closing SQLite. A recovery must never open or hash an installed home.
   const digest = yield* attempt("checking the closed staging database", () => fileHash(dbPath));
-  if (yield* attempt("checking the staging journal", open))
+  if (yield* attempt("checking the staging journal", () => hasDatabaseJournal(dbPath)))
     return yield* notVerified("its database was opened after it was checked");
   return digest;
 });
@@ -402,25 +421,29 @@ const renameFolder = Effect.fn("moveToT3.renameFolder")(function* (
   from: string,
   to: string,
   platform: NodeJS.Platform,
+  beforeRename: Effect.Effect<void, MoveToT3Refusal> = Effect.void,
 ) {
   const fs = yield* FileSystem.FileSystem;
-  yield* fs.rename(from, to).pipe(
+  yield* Effect.andThen(beforeRename, fs.rename(from, to)).pipe(
     Effect.retry({
       times: 50,
       schedule: Schedule.spaced("200 millis"),
-      while: (error) => platform === "win32" && isWindowsRenameLock(error),
+      while: (error) =>
+        error._tag !== "MoveToT3Refusal" && platform === "win32" && isWindowsRenameLock(error),
     }),
     Effect.mapError((error) =>
-      refuse(
-        platform === "win32" && isWindowsRenameLock(error)
-          ? `Windows kept a file inside ${from} open, so it could not be renamed. This is usually antivirus, the search indexer or a program still closing. Wait a minute, then retry.`
-          : `Could not rename ${from} to ${to} (${error.message}).`,
-        [
-          platform === "win32" && isWindowsRenameLock(error)
-            ? "Switch: rename blocked by an open file"
-            : "Switch: rename failed",
-        ],
-      ),
+      error._tag === "MoveToT3Refusal"
+        ? error
+        : refuse(
+            platform === "win32" && isWindowsRenameLock(error)
+              ? `Windows kept a file inside ${from} open, so it could not be renamed. This is usually antivirus, the search indexer or a program still closing. Wait a minute, then retry.`
+              : `Could not rename ${from} to ${to} (${error.message}).`,
+            [
+              platform === "win32" && isWindowsRenameLock(error)
+                ? "Switch: rename blocked by an open file"
+                : "Switch: rename failed",
+            ],
+          ),
     ),
   );
   yield* durably("saving the rename", async () => {
@@ -573,18 +596,17 @@ export const switchIn = Effect.fn("moveToT3.switchIn")(function* (input: {
     yield* writeJournal(input.styalHome, journal);
     yield* input.step("switch-journaled");
   } else {
+    const folders = journal.folders;
     if (!resumableLayout(input.styalHome, journal))
       return yield* unknownLayout(paths, journal.folders);
     if (identity(paths.staged) !== undefined) {
       const digest = yield* verifyStage(journal.stageDir);
-      // Older journals carry only the completion marker and folder identities.
+      // For an older journal the marker check establishes this attempt's baseline.
       if (journal.stagedDatabaseSha256 !== undefined && digest !== journal.stagedDatabaseSha256)
-        return yield* refuse(
-          "The staging folder cannot be switched in because its database changed after verification.",
-          ["Stage not verified: database digest changed"],
-        );
+        return yield* databaseChanged();
+      journal = { ...journal, stagedDatabaseSha256: digest };
     }
-    yield* writeMarker(paths, journal, journal.folders);
+    yield* writeMarker(paths, journal, folders);
     for (const folder of [paths.staged, paths.setAside, paths.dest]) yield* refuseT3Running(folder);
     yield* input.checkT3;
   }
@@ -610,7 +632,7 @@ export const switchIn = Effect.fn("moveToT3.switchIn")(function* (input: {
       yield* renameFolder(paths.dest, paths.setAside, input.platform);
       yield* input.step("set-aside");
     } else {
-      yield* renameFolder(paths.staged, paths.dest, input.platform);
+      yield* renameFolder(paths.staged, paths.dest, input.platform, checkInstall(journal));
       yield* input.step("moved-in");
     }
   }
