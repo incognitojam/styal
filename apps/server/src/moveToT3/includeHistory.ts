@@ -429,6 +429,22 @@ export async function includeHistory(
                 try: () => readV2SourceProjection(reader, threadId, true),
                 catch: () => refusalFor("unsupported V2 record or turn item"),
               });
+              // The regular importer settles live work. Move must not present a partial reply as complete.
+              requireSafe(
+                p.messages.every((message) => !message.streaming) &&
+                  p.turnItems.every(
+                    (item) =>
+                      item.type !== "assistant_message" ||
+                      (!item.streaming &&
+                        ["completed", "cancelled", "failed", "interrupted"].includes(item.status)),
+                  ) &&
+                  !source
+                    .prepare(`SELECT 1 FROM orchestration_v2_projection_messages WHERE thread_id=? AND streaming IS NOT 0
+                  UNION ALL SELECT 1 FROM orchestration_v2_projection_turn_items WHERE thread_id=? AND type='assistant_message'
+                  AND status NOT IN ('completed','cancelled','failed','interrupted') LIMIT 1`)
+                    .get(threadId, threadId),
+                "unfinished V2 message or assistant reply",
+              );
               const row = source
                 .prepare("SELECT * FROM orchestration_v2_projection_threads WHERE thread_id=?")
                 .get(threadId);

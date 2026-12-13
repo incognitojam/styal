@@ -215,6 +215,7 @@ describe("stageMoveToT3", () => {
     "nested",
     "tools",
     "runless",
+    "matched streaming",
     "order",
     "provider",
     "identical",
@@ -281,6 +282,24 @@ describe("stageMoveToT3", () => {
           NodePath.join(home.userdata, "attachments"),
           { recursive: true },
         );
+      if (scenario === "matched streaming") {
+        const original = db
+          .prepare(
+            "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id='thread-completed'",
+          )
+          .get();
+        home.seed(
+          project("p1", "Existing") +
+            thread("thread-completed", "Existing", {
+              ...JSON.parse(String(original?.payload_json)),
+              projectId: "p1",
+              title: "Existing",
+              activeProviderThreadId: null,
+            }),
+        );
+        db.exec(`UPDATE orchestration_v2_projection_messages SET streaming=1,payload_json=json_set(payload_json,'$.streaming',json('true')) WHERE thread_id='thread-completed';
+        UPDATE orchestration_v2_projection_turn_items SET status='running',payload_json=json_set(payload_json,'$.streaming',json('true'),'$.status','running') WHERE thread_id='thread-completed' AND type='assistant_message'`);
+      }
       if (scenario === "runless")
         db.exec(
           "UPDATE orchestration_v2_projection_turn_items SET run_id=NULL,ordinal=ordinal-1000000,payload_json=json_set(payload_json,'$.runId',NULL,'$.ordinal',ordinal-1000000) WHERE thread_id='thread-completed' AND ordinal IN (1000001,1000002)",
@@ -352,7 +371,10 @@ describe("stageMoveToT3", () => {
         expect(treeDigest(dir)).toEqual(before);
       }
       const scan = previewHistory(home.userdata, home.t3Home);
-      expect(scan).toMatchObject({ threads: 8, projects: 2 });
+      expect(scan).toMatchObject({
+        threads: scenario === "matched streaming" ? 7 : 8,
+        projects: 2,
+      });
       const staged = yield* stage(home, { historyToken: scan.token });
       if (scenario === "runless") {
         const next = yield* Effect.gen(function* () {
@@ -432,7 +454,7 @@ describe("stageMoveToT3", () => {
             )
             .get()?.type,
         ).toBe("reasoning");
-      if (scenario === "revert") {
+      if (scenario === "revert" || scenario === "matched streaming") {
         expect(
           copy
             .prepare(
@@ -449,6 +471,12 @@ describe("stageMoveToT3", () => {
   );
   it.effect.each([
     "unfinished",
+    "unfinished message column",
+    "unfinished message payload",
+    "unfinished assistant streaming",
+    "unfinished assistant status",
+    "unfinished assistant column",
+
     "bad cursor",
     "legacy transfer",
     "message collision",
@@ -496,6 +524,26 @@ describe("stageMoveToT3", () => {
       using db = new NodeSqlite.DatabaseSync(file);
       db.exec(NodeFS.readFileSync(NodePath.join(dir, "state.sql"), "utf8"));
       db.exec("PRAGMA journal_mode=WAL;UPDATE projection_projects SET title='Sample'");
+      if (problem === "unfinished assistant column")
+        db.exec(
+          "UPDATE orchestration_v2_projection_turn_items SET status='waiting' WHERE thread_id='thread-completed' AND type='assistant_message'",
+        );
+      if (problem === "unfinished assistant status")
+        db.exec(
+          "UPDATE orchestration_v2_projection_turn_items SET payload_json=json_set(payload_json,'$.status','running') WHERE thread_id='thread-completed' AND type='assistant_message'",
+        );
+      if (problem === "unfinished assistant streaming")
+        db.exec(
+          "UPDATE orchestration_v2_projection_turn_items SET payload_json=json_set(payload_json,'$.streaming',json('true')) WHERE thread_id='thread-completed' AND type='assistant_message'",
+        );
+      if (problem === "unfinished message payload")
+        db.exec(
+          "UPDATE orchestration_v2_projection_messages SET payload_json=json_set(payload_json,'$.streaming',json('true')) WHERE thread_id='thread-completed' AND role='assistant'",
+        );
+      if (problem === "unfinished message column")
+        db.exec(
+          "UPDATE orchestration_v2_projection_messages SET streaming=1 WHERE thread_id='thread-completed' AND role='assistant'",
+        );
       if (problem === "unfinished")
         db.exec(
           "UPDATE projection_thread_messages SET is_streaming=1 WHERE thread_id='thread-settled' AND role='assistant';DELETE FROM orchestration_events WHERE sequence=62",
@@ -588,7 +636,7 @@ describe("stageMoveToT3", () => {
       expect(failure.message).toContain("Couldn’t safely include");
       if (problem === "provider link") expect(failure.message).toContain("providers");
       if (problem === "fork membership") expect(failure.message).toContain("fork");
-      if (problem === "unfinished") expect(failure.message).toContain("unfinished");
+      if (problem.startsWith("unfinished")) expect(failure.message).toContain("unfinished");
       if (problem === "provenance") expect(failure.message).toContain("legacy fork");
       if (problem === "unknown item") expect(failure.message).toContain("V2");
       if (problem === "bad cursor") expect(failure.message).toContain("continuation");
