@@ -19,7 +19,7 @@ import { forkMigrationManifest } from "../persistence/ForkMigrations.ts";
 import { migrationManifest } from "../persistence/Migrations.ts";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
 import { UNIMPORTED_THREADS, convertSnapshot, isInside, normalizeScriptIcons } from "./convert.ts";
-import { historySource, includeHistory, historyRefusal } from "./includeHistory.ts";
+import { historySource, includeHistory, historyRefusal, refusalFor } from "./includeHistory.ts";
 import { MoveToT3Refusal } from "./refusal.ts";
 
 export interface StageInput {
@@ -456,7 +456,7 @@ async function copyTree(
   to: string,
   platform: NodeJS.Platform,
   skipped: string[],
-  refuseLinks: boolean,
+  refuseLinks: "providers" | "attachments" | undefined,
   relative = "",
 ) {
   NodeFS.mkdirSync(to, { mode: 0o700 });
@@ -470,7 +470,7 @@ async function copyTree(
       const { atime, mtime } = NodeFS.statSync(source);
       NodeFS.utimesSync(target, atime, mtime);
     } else if (entry.isSymbolicLink()) {
-      if (refuseLinks) throw historyRefusal();
+      if (refuseLinks) throw refusalFor(`link in styal’s ${refuseLinks} folder`);
       const link = NodeFS.readlinkSync(source);
       // Windows needs the link's kind. A junction needs no privilege but only holds absolute targets.
       const directory = NodeFS.statSync(source, { throwIfNoEntry: false })?.isDirectory();
@@ -526,7 +526,9 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
   if (input.historyToken) {
     for (const file of [stateDir, linkedDb, settingsPath, providersDir, attachmentsDir, moveRoot]) {
       if (NodeFS.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink())
-        throw historyRefusal();
+        throw refusalFor(
+          file === providersDir ? "linked styal providers folder" : "linked styal data",
+        );
     }
   }
   if (
@@ -722,7 +724,7 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
           NodePath.join(userdataDir, stepName),
           input.platform,
           skipped,
-          !!input.historyToken,
+          input.historyToken ? stepName : undefined,
         );
     }
     for (const name of skipped) log(`  Skipped ${name}: not a file, folder or link.`);

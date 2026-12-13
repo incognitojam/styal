@@ -40,13 +40,13 @@ export function historyRefusal(cause?: unknown) {
       : "incomplete or unsupported history",
   );
 }
-function refusalFor(reason: string) {
+export function refusalFor(reason: string) {
   return new MoveToT3Refusal({
     detail:
       "Couldn’t safely include all selected T3 conversations (" +
       reason +
       "). Quit T3 Code and review the move again. If this continues, check disk space, missing attachments and unsupported history such as forks, or skip inclusion to keep the histories separate.",
-    report: ["T3 conversation inclusion failed: " + reason],
+    report: [reason],
   });
 }
 
@@ -206,8 +206,17 @@ export function historySource(dir: string) {
 
 // SQLite can create shared memory even on a read-only open. Recover WAL only on private copies.
 function openCopy(file: string, tmp: string) {
-  requireSafe(stat(file)?.isFile() && !stat(file + "-journal"));
-  if (stat(file + "-wal")?.size) {
+  const main = stat(file);
+  requireSafe(main && main.isFile() && !stat(file + "-journal"));
+  const wal = stat(file + "-wal");
+  if (wal?.size) {
+    requireSafe(wal.isFile());
+    const { bavail, bsize } = NodeFS.statfsSync(tmp, { bigint: true });
+    // Recovery can grow the main copy while the copied WAL still exists.
+    requireSafe(
+      bavail * bsize >= main.size + 2n * wal.size + 64n * 1024n * 1024n,
+      "not enough free space for a temporary database copy",
+    );
     const copy = NodePath.join(tmp, NodeFS.readdirSync(tmp).length + ".sqlite");
     for (const suffix of ["", "-wal"]) {
       requireSafe(stat(file + suffix)?.isFile());
@@ -420,12 +429,12 @@ export async function includeHistory(
                 try: () => readV2SourceProjection(reader, threadId, true),
                 catch: () => refusalFor("unsupported V2 record or turn item"),
               });
+              const row = source
+                .prepare("SELECT * FROM orchestration_v2_projection_threads WHERE thread_id=?")
+                .get(threadId);
+              requireSafe(row && row.fork_run_ids_json == null, "unsupported fork history");
               requireSafe(
-                source
-                  .prepare(
-                    "SELECT active_provider_thread_id FROM orchestration_v2_projection_threads WHERE thread_id=?",
-                  )
-                  .get(threadId)?.active_provider_thread_id === p.thread.activeProviderThreadId,
+                row.active_provider_thread_id === p.thread.activeProviderThreadId,
                 "inconsistent provider identity",
               );
               requireSafe(

@@ -141,10 +141,12 @@ process.stdin.resume();
         profile: baseDir,
         timeout: reason === "timeout" ? 1000 : 30000,
       });
-      const result = request.catch(() => undefined);
+      const result = request.catch((cause: unknown) => cause);
       const [dir] = await NodeEvents.EventEmitter.once(request.child.stderr!, "data");
       if (reason === "abort" || !String(dir).startsWith(baseDir)) controller.abort();
-      await result;
+      const error = await result;
+      if (reason === "timeout") assert.match(String(error), /timed out/i);
+      else assert.notMatch(String(error), /timed out/i);
       return String(dir);
     });
     assert.isTrue(dir.startsWith(baseDir));

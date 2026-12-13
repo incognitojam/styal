@@ -499,7 +499,7 @@ export const moveToT3Command = Command.make("move-to-t3", {
         const summary = yield* Effect.try({
           try: () => previewHistory(homes.stateDir, homes.t3Home),
           catch: historyRefusal,
-        });
+        }).pipe(Effect.catch((error) => Effect.succeed({ reason: error.report[0] })));
         return yield* Console.log(yield* encodeDesktopCheck(summary));
       }
       if (flags.desktopCheck || flags.desktopHistory) {

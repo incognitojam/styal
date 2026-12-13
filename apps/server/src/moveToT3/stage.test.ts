@@ -7,7 +7,7 @@ import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
 import { describe, it } from "@effect/vitest";
-import type { ManagedPolicyDocument } from "@t3tools/contracts";
+import { ThreadId, TurnItemId, type ManagedPolicyDocument } from "@t3tools/contracts";
 import { WindowsRegistry } from "@t3tools/shared/managedPolicyFile";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
@@ -15,6 +15,7 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { FetchHttpClient } from "effect/http";
@@ -22,6 +23,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { expect, vi } from "vite-plus/test";
 
 import { runMoveToT3Stage } from "../cli/moveToT3.ts";
+import * as Positions from "../orchestration-v2/TurnItemPositionStore.ts";
 import * as NodeServices from "../nodeServices.ts";
 import { runAllMigrations } from "../persistence/ForkMigrations.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -32,6 +34,8 @@ import { MoveToT3Failed, MoveToT3Refusal } from "./refusal.ts";
 import { previewHistory } from "./includeHistory.ts";
 import { checkStockHome } from "./gate.ts";
 import { desktopHistory, desktopMoveReadiness, stageMoveToT3 } from "./stage.ts";
+
+vi.mock("node:fs", async (importOriginal) => ({ ...(await importOriginal<typeof NodeFS>()) }));
 
 const at = "2026-01-01T00:00:00.000Z";
 const isRefusal = Schema.is(MoveToT3Refusal);
@@ -210,6 +214,7 @@ describe("stageMoveToT3", () => {
     "revert",
     "nested",
     "tools",
+    "runless",
     "order",
     "provider",
     "identical",
@@ -276,6 +281,10 @@ describe("stageMoveToT3", () => {
           NodePath.join(home.userdata, "attachments"),
           { recursive: true },
         );
+      if (scenario === "runless")
+        db.exec(
+          "UPDATE orchestration_v2_projection_turn_items SET run_id=NULL,ordinal=ordinal-1000000,payload_json=json_set(payload_json,'$.runId',NULL,'$.ordinal',ordinal-1000000) WHERE thread_id='thread-completed' AND ordinal IN (1000001,1000002)",
+        );
       if (scenario === "order")
         db.exec(
           "UPDATE orchestration_v2_projection_turn_items SET ordinal=1000000,payload_json=json_set(payload_json,'$.ordinal',1000000) WHERE thread_id='thread-completed' AND ordinal=1000002",
@@ -331,9 +340,41 @@ describe("stageMoveToT3", () => {
           "UPDATE orchestration_v2_projection_threads SET deleted_at=NULL WHERE thread_id='thread-archived'",
         );
       const before = treeDigest(dir);
+      if (fixture === "state-v2.sqlite") {
+        const original = NodeFS.statfsSync;
+        using _space = vi.spyOn(NodeFS, "statfsSync").mockImplementation((file) => {
+          const info = original(file, { bigint: true });
+          return NodePath.basename(String(file)).startsWith("move-history-")
+            ? { ...info, bavail: 0n }
+            : info;
+        });
+        expect(() => previewHistory(home.userdata, home.t3Home)).toThrow("free space");
+        expect(treeDigest(dir)).toEqual(before);
+      }
       const scan = previewHistory(home.userdata, home.t3Home);
       expect(scan).toMatchObject({ threads: 8, projects: 2 });
       const staged = yield* stage(home, { historyToken: scan.token });
+      if (scenario === "runless") {
+        const next = yield* Effect.gen(function* () {
+          const positions = yield* Positions.TurnItemPositionStoreV2;
+          return yield* positions.allocate({
+            threadId: ThreadId.make("thread-completed"),
+            turnItemId: TurnItemId.make("later"),
+            runId: null,
+          });
+        }).pipe(
+          Effect.provide(
+            Positions.layer.pipe(
+              Layer.provide(
+                NodeSqliteClient.layer({
+                  filename: NodePath.join(staged.userdataDir, "statev2.sqlite"),
+                }),
+              ),
+            ),
+          ),
+        );
+        expect(next).toBe(3);
+      }
       expect(treeDigest(dir)).toEqual(before);
       using copy = new NodeSqlite.DatabaseSync(NodePath.join(staged.userdataDir, "statev2.sqlite"));
       expect(
@@ -426,6 +467,8 @@ describe("stageMoveToT3", () => {
     "archive",
     "same size",
     "linked input",
+    "provider link",
+    "fork membership",
     "provenance",
   ])("refuses a %s problem without changing either history", (problem) =>
     Effect.gen(function* () {
@@ -498,6 +541,19 @@ describe("stageMoveToT3", () => {
         db.exec(
           "UPDATE orchestration_events SET payload_json=json_set(payload_json,'$.forkedFrom.threadId','other') WHERE event_type='thread.created'",
         );
+      if (problem === "fork membership")
+        db.exec(
+          "ALTER TABLE orchestration_v2_projection_threads ADD COLUMN fork_run_ids_json TEXT;UPDATE orchestration_v2_projection_threads SET fork_run_ids_json='[]' WHERE thread_id='thread-completed'",
+        );
+      if (problem === "provider link") {
+        const providers = NodePath.join(home.userdata, "providers");
+        NodeFS.mkdirSync(providers);
+        NodeFS.symlinkSync(
+          NodePath.join(dir, "attachments"),
+          NodePath.join(providers, "linked"),
+          "junction",
+        );
+      }
       if (problem === "linked input")
         NodeFS.symlinkSync(
           NodePath.join(dir, "attachments"),
@@ -530,6 +586,8 @@ describe("stageMoveToT3", () => {
       const originals = [treeDigest(home.userdata), treeDigest(dir)];
       const failure = yield* Effect.flip(stage(home, { historyToken: scan.token }));
       expect(failure.message).toContain("Couldn’t safely include");
+      if (problem === "provider link") expect(failure.message).toContain("providers");
+      if (problem === "fork membership") expect(failure.message).toContain("fork");
       if (problem === "unfinished") expect(failure.message).toContain("unfinished");
       if (problem === "provenance") expect(failure.message).toContain("legacy fork");
       if (problem === "unknown item") expect(failure.message).toContain("V2");

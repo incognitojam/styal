@@ -146,6 +146,10 @@ function comparisonDirectory(profile: string) {
   return dir;
 }
 
+const comparisonTimeout = new Error(
+  "The comparison timed out. Large histories can take several minutes.",
+);
+
 export function startHistory(
   home: Pick<Home, "backendEntryPath" | "baseDir">,
   signal: AbortSignal,
@@ -160,7 +164,7 @@ export function startHistory(
     {
       ...options,
       env: tmp ? { ...options.env, TMPDIR: tmp, TEMP: tmp, TMP: tmp } : options.env,
-      timeout: comparison ? (comparison.timeout ?? 30000) : 3000,
+      timeout: comparison ? 0 : 3000,
       killSignal: "SIGKILL",
     },
   );
@@ -173,12 +177,24 @@ export function startHistory(
   signal.addEventListener("abort", stop, { once: true });
   child.once("close", () => signal.removeEventListener("abort", stop));
   if (!tmp) return request;
-  const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
-  return Object.assign(
-    request.finally(async () => {
-      await closed;
-      NodeFS.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
+  const deadline = AbortSignal.timeout(comparison?.timeout ?? 300_000);
+  deadline.addEventListener("abort", stop, { once: true });
+  const closed = new Promise<void>((resolve) =>
+    child.once("close", () => {
+      deadline.removeEventListener("abort", stop);
+      resolve();
     }),
+  );
+  return Object.assign(
+    request
+      .catch((cause: unknown) => {
+        if (deadline.aborted && !signal.aborted) throw comparisonTimeout;
+        throw cause;
+      })
+      .finally(async () => {
+        await closed;
+        NodeFS.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
+      }),
     { child },
   );
 }
@@ -193,7 +209,9 @@ async function readMissing(home: Home, signal: AbortSignal) {
   const { stdout } = await startHistory(home, signal, {
     profile: Electron.app.getPath("userData"),
   });
-  const result: { threads: number; projects: number; token: string } = JSON.parse(stdout);
+  const result: { threads: number; projects: number; token: string } | { reason: string } =
+    JSON.parse(stdout);
+  if ("reason" in result) return { reason: `Comparison stopped (${result.reason}).` };
   if (
     !Number.isSafeInteger(result.threads) ||
     result.threads < 0 ||
@@ -582,7 +600,9 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
       }
       if (existing) {
         const scan = yield* Effect.promise((signal) =>
-          readMissing(home, signal).catch(() => null),
+          readMissing(home, signal).catch((cause: unknown) =>
+            cause === comparisonTimeout ? { reason: comparisonTimeout.message } : null,
+          ),
         ).pipe(
           Effect.raceFirst(
             show(
@@ -593,11 +613,11 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
           ),
         );
         if (scan === "cancel") return start();
-        if (!scan) {
+        if (!scan || "reason" in scan) {
           if (
             (yield* show(
               "Couldn’t compare conversations",
-              "Quit T3 Code and try again, or skip this step. If you skip, all existing T3 conversations stay in the folder set aside.",
+              `${scan?.reason ?? "The comparison stopped unexpectedly."}\n\nCancel to try again later. If you skip, all existing T3 conversations stay in the folder set aside.`,
               ["Cancel", "Skip"],
             )) !== "Skip"
           )
