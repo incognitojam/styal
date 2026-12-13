@@ -80,7 +80,7 @@ const steps = [
   "Finishing checks and switching to T3 Code",
 ];
 
-function moverArgs(home: Home) {
+function moverArgs(home: Pick<Home, "backendEntryPath" | "baseDir">) {
   return [home.backendEntryPath, "move-to-t3", "--base-dir", home.baseDir];
 }
 const moverOptions = () => ({
@@ -125,12 +125,29 @@ async function checkMove(home: Home, signal: AbortSignal) {
   return check;
 }
 
-async function readHistory(home: Home, signal: AbortSignal) {
-  const { stdout } = await NodeUtil.promisify(NodeChildProcess.execFile)(
+export function startHistory(
+  home: Pick<Home, "backendEntryPath" | "baseDir">,
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+  const request = NodeUtil.promisify(NodeChildProcess.execFile)(
     process.execPath,
     [...moverArgs(home), "--desktop-history"],
-    { ...moverOptions(), signal, timeout: 3000, killSignal: "SIGKILL" },
+    { ...moverOptions(), timeout: 3000, killSignal: "SIGKILL" },
   );
+  // execFile's signal option sends SIGTERM even with killSignal set. SQLite can block its handler.
+  const { child } = request;
+  const stop = () => {
+    if (child.exitCode === null && child.signalCode === null && !child.killed)
+      child.kill("SIGKILL");
+  };
+  signal.addEventListener("abort", stop, { once: true });
+  child.once("close", () => signal.removeEventListener("abort", stop));
+  return request;
+}
+
+async function readHistory(home: Home, signal: AbortSignal) {
+  const { stdout } = await startHistory(home, signal);
   const result: { history?: History } = JSON.parse(stdout);
   return result.history;
 }

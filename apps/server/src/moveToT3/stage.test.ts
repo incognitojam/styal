@@ -266,15 +266,21 @@ describe("stageMoveToT3", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("keeps imported history without claiming legacy prompts as personal turns", () =>
+  it.effect.each([
+    { origin: { historyOrigin: "v1_import" }, source: "server" },
+    {
+      origin: { forkHistoryMaterialized: true, lineage: { relationshipToParent: "fork" } },
+      source: "web",
+    },
+  ])("keeps imported $source history out of personal totals", ({ origin, source }) =>
     Effect.gen(function* () {
       const home = yield* makeHome((yield* tempRoot).path);
       home.seed(
         project("p1", "Sample") +
-          thread("t1", "Imported", { historyOrigin: "v1_import" }) +
+          thread("t1", "Imported", origin) +
           `
         INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json)
-        VALUES ('old','t1',NULL,'user',0,'2024-01-01','2024-01-01','{"createdBy":"user","creationSource":"server","legacyTurnId":"old"}');`,
+        VALUES ('old','t1',NULL,'user',0,'2024-01-01','2024-01-01','{"createdBy":"user","creationSource":"${source}","legacyTurnId":"old"}');`,
       );
       expect(desktopHistory(home.userdata)).toEqual({
         projects: 1,

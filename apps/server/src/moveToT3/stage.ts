@@ -312,7 +312,9 @@ export function desktopHistory(stateDir: string) {
               WHERE json_extract(payload_json, '$.lineage.relationshipToParent') IS NOT 'subagent'
                 AND json_extract(payload_json, '$.lineage.sideChat') IS NOT 1
                 AND json_extract(payload_json, '$.delegatedFrom') IS NULL) AS threads,
-             EXISTS(SELECT 1 FROM threads WHERE json_extract(payload_json, '$.historyOrigin') = 'v1_import') AS legacy,
+             EXISTS(SELECT 1 FROM threads
+                    WHERE json_extract(payload_json, '$.historyOrigin') = 'v1_import'
+                       OR json_extract(payload_json, '$.forkHistoryMaterialized') = 1) AS legacy,
              count(*) AS turns, min(m.created_at) AS first
       FROM orchestration_v2_projection_runs r
       JOIN threads USING(thread_id)
@@ -331,7 +333,7 @@ export function desktopHistory(stateDir: string) {
     `)
       .get();
     if (!row?.threads) return undefined;
-    // V1 recorded the user role for automation too, without recording the sender.
+    // Imported messages without runs cannot establish the first personal turn.
     if (row.legacy) return { ...row, first: null };
     return row.turns ? row : undefined;
   } catch {

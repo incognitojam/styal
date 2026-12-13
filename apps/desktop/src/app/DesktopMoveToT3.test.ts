@@ -1,10 +1,12 @@
+// @effect-diagnostics nodeBuiltinImport:off - Observe the history subprocess exit.
+import * as NodeEvents from "node:events";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
-import { farewellPages, moveMode, moveLaunch } from "./DesktopMoveToT3.ts";
+import { startHistory, farewellPages, moveMode, moveLaunch } from "./DesktopMoveToT3.ts";
 
 it.effect("offers only the opted-in local backend and waits for old homes to start once", () =>
   Effect.gen(function* () {
@@ -77,4 +79,40 @@ it.effect(
       yield* fs.writeFileString(journal, "{");
       assert.equal(moveLaunch(home).kind, "recover");
     }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("stops the optional history child even when it handles SIGTERM", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const baseDir = yield* fs.makeTempDirectoryScoped();
+    const backendEntryPath = path.join(baseDir, "history.mjs");
+    yield* fs.writeFileString(
+      backendEntryPath,
+      `
+      process.on("SIGTERM", () => process.exit(42));
+      process.stdin.resume();
+      process.stderr.write("ready");
+    `,
+    );
+    yield* Effect.promise(async () => {
+      const controller = new AbortController();
+      const request = startHistory({ baseDir, backendEntryPath }, controller.signal);
+      const result = request.catch(() => undefined);
+      await NodeEvents.EventEmitter.once(request.child.stderr!, "data");
+      controller.abort();
+      await result;
+      assert.isNull(request.child.exitCode);
+      assert.equal(request.child.signalCode, "SIGKILL");
+      assert.throws(() => startHistory({ baseDir, backendEntryPath }, controller.signal), /abort/i);
+
+      const completed = new AbortController();
+      const finished = startHistory({ baseDir, backendEntryPath }, completed.signal);
+      finished.child.stdin!.end();
+      await finished;
+      assert.isEmpty(NodeEvents.EventEmitter.getEventListeners(completed.signal, "abort"));
+      completed.abort();
+      assert.equal(finished.child.exitCode, 0);
+    });
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
