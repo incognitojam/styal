@@ -235,6 +235,7 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
   readonly t3Home: Option.Option<string>;
   readonly undo: boolean;
   readonly setAsideT3Data: boolean;
+  readonly desktopMove: boolean;
   /** Checks and fetches what staging needs while styal runs; the result stages into a folder. */
   readonly prepare: (
     homes: Homes,
@@ -348,6 +349,7 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
             journal: existing,
             platform,
             setAsideT3Data: input.setAsideT3Data,
+            desktopMove: input.desktopMove,
             checkT3: checkT3(t3Home),
             step,
           });
@@ -381,7 +383,7 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
   yield* refuseT3Running(path.join(t3Home, "userdata"));
   yield* refuseUpdateTrial(styalHome, "styal");
   yield* checkT3(t3Home);
-  yield* checkExistingT3Data(t3Home, input.setAsideT3Data);
+  yield* checkExistingT3Data(t3Home, input.setAsideT3Data, input.desktopMove);
   const stage = yield* input.prepare(homes);
   const serviceFound = yield* service.snapshot.pipe(Effect.mapError(serviceRefusal("check")));
   let journal: Journal = {
@@ -408,6 +410,7 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
           journal,
           platform,
           setAsideT3Data: input.setAsideT3Data,
+          desktopMove: input.desktopMove,
           checkT3: checkT3(t3Home),
           step,
         });
@@ -420,7 +423,9 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
     [
       `Moved. T3 Code's data in ${paths.dest} is now your styal projects and threads.`,
       ...(journal.folders?.original
-        ? [`T3 Code's earlier data (${switched.holds}) is kept in ${paths.setAside}.`]
+        ? [
+            `T3 Code's earlier data (${switched.holds ?? "no threads"}) is kept in ${paths.setAside}.`,
+          ]
         : []),
       `styal keeps its app data in ${styalHome} for Undo. The app and its background service stay off.`,
       `Open T3 Code. ${undoGuidance(styalHome)}`,
@@ -431,6 +436,7 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
 
 export const moveToT3Command = Command.make("move-to-t3", {
   baseDir: baseDirFlag,
+  desktopMove: Flag.Boolean("desktop-move").pipe(Flag.withHidden, Flag.withDefault(false)),
   desktopCheck: Flag.Boolean("desktop-check").pipe(Flag.withHidden, Flag.withDefault(false)),
   stageOnly: Flag.Boolean("stage-only").pipe(
     Flag.withDescription(
@@ -474,15 +480,12 @@ export const moveToT3Command = Command.make("move-to-t3", {
       if (flags.desktopCheck) {
         const homes = yield* resolveHomes(flags);
         const readiness = desktopMoveReadiness(homes.stateDir);
-        const userdata = NodePath.join(homes.t3Home, "userdata");
         const existing =
           readiness === "upgrade" ||
           readiness === "unavailable" ||
-          homes.environment.T3CODE_HOME?.trim() ||
-          !NodeFS.existsSync(userdata) ||
-          !NodeFS.readdirSync(userdata).length
+          homes.environment.T3CODE_HOME?.trim()
             ? undefined
-            : yield* checkExistingT3Data(homes.t3Home, true);
+            : yield* checkExistingT3Data(homes.t3Home, true, true);
         return yield* Console.log(yield* encodeDesktopCheck({ readiness, existing }));
       }
       if (flags.stageOnly) {
@@ -496,7 +499,7 @@ export const moveToT3Command = Command.make("move-to-t3", {
         );
       }
       const homes = yield* resolveHomes(flags);
-      yield* Console.warn(undoScope);
+      if (!flags.desktopMove) yield* Console.warn(undoScope);
       yield* runMoveToT3({
         ...flags,
         prepare: (homes) => prepareStage(homes, { ...flags, obtainEngine }),

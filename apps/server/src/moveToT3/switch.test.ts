@@ -15,6 +15,7 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as TestClock from "effect/testing/TestClock";
 import * as TestConsole from "effect/testing/TestConsole";
 import { expect } from "vite-plus/test";
 
@@ -156,6 +157,7 @@ const move = (
   service: Service,
   options: {
     readonly undo?: boolean;
+    readonly desktopMove?: boolean;
     readonly setAsideT3Data?: boolean;
     /** Stops the run after this step as a kill would: no rollback, only open files close. */
     readonly killAfter?: MoveStep;
@@ -168,6 +170,7 @@ const move = (
     baseDir: Option.some(homes.styalHome),
     t3Home: Option.fromNullishOr(options.t3Home),
     undo: options.undo ?? false,
+    desktopMove: options.desktopMove ?? false,
     setAsideT3Data: options.setAsideT3Data ?? false,
     prepare: () => Effect.succeed(options.stage ?? ((stageDir) => stageInto(stageDir))),
     step: (step) => (step === options.killAfter ? Effect.interrupt : Effect.void),
@@ -270,12 +273,52 @@ describe("runMoveToT3", () => {
       const homes = yield* makeHomes();
       const service = fakeService(false);
       const before = snapshot(homes);
-      expect(failure(yield* move(homes, service))).toBe("");
+      expect(failure(yield* move(homes, service, { desktopMove: true }))).toBe("");
       expectMoved(homes, before);
       expect(journalOf(homes)?.folders.original).toBeNull();
       expect(failure(yield* move(homes, service, { undo: true }))).toBe("");
       expect(snapshot(homes)).toEqual(before);
       expect(service.state).toEqual({ on: false, calls: [] });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("requires desktop consent for zero-thread data at preflight and after staging", () =>
+    Effect.gen(function* () {
+      const homes = yield* makeHomes();
+      const service = fakeService();
+      NodeFS.mkdirSync(homes.dest);
+      const settings = NodePath.join(homes.dest, "settings.json");
+      const late = yield* move(homes, service, {
+        desktopMove: true,
+        stage: (dir) =>
+          Effect.gen(function* () {
+            yield* stageInto(dir);
+            NodeFS.writeFileSync(settings, '{"theme":"dark"}');
+          }),
+      });
+      expect(failure(late)).toContain("T3 Code");
+      expect(NodeFS.readFileSync(settings, "utf8")).toBe('{"theme":"dark"}');
+      expect(service.state.calls).toEqual(["suspend", "resume"]);
+      expect(journalOf(homes)).toBeUndefined();
+      expect(marked(homes)).toBe(false);
+
+      NodeFS.unlinkSync(settings);
+      writeDb(
+        NodePath.join(homes.dest, "statev2.sqlite"),
+        threadsTable(0) +
+          "CREATE TABLE projection_projects (project_id TEXT); INSERT INTO projection_projects VALUES ('p');",
+      );
+      const before = snapshot(homes);
+      expect(failure(yield* move(homes, service, { desktopMove: true }))).toContain("T3 Code");
+      expectAsBefore(homes, before, service);
+      expect(service.state.calls).toEqual(["suspend", "resume"]);
+      yield* TestClock.adjust("1 second");
+      expect(
+        failure(yield* move(homes, service, { desktopMove: true, setAsideT3Data: true })),
+      ).toBe("");
+      expectMoved(homes, before);
+      expect(failure(yield* move(homes, service, { undo: true, desktopMove: true }))).toBe("");
+      expectAsBefore(homes, before, service);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 

@@ -292,13 +292,26 @@ const existingT3Data = (userdata: string): ExistingT3Data | undefined => {
 };
 
 /**
- * Refuses unless setting `userdata` aside was confirmed or loses no threads. Says what is there.
+ * Desktop requires consent for any saved data. The CLI requires it for threads or uncertain history.
  */
 export const checkExistingT3Data = Effect.fn("moveToT3.checkExistingT3Data")(function* (
   t3Home: string,
   confirmed: boolean,
+  desktopMove = false,
 ) {
   const userdata = NodePath.join(t3Home, "userdata");
+  if (desktopMove) {
+    const occupied = yield* attempt(
+      "checking T3 Code’s data folder",
+      () => identity(userdata) !== undefined && NodeFS.readdirSync(userdata).length > 0,
+    );
+    if (!occupied) return undefined;
+    if (!confirmed)
+      return yield* refuse(
+        "T3 Code data appeared after the move window opened. Your T3 Code folder is still in place. Quit T3 Code, reopen styal and choose Move now to review the data before setting it aside.",
+        ["Desktop move needs confirmation to set aside T3 Code data"],
+      );
+  }
   const existing = yield* attempt("reading T3 Code's existing data", () =>
     existingT3Data(userdata),
   );
@@ -496,6 +509,7 @@ export const switchIn = Effect.fn("moveToT3.switchIn")(function* (input: {
   readonly journal: Journal;
   readonly platform: NodeJS.Platform;
   readonly setAsideT3Data: boolean;
+  readonly desktopMove: boolean;
   /** Refuses while an update on trial in T3 Code's home could restore an older database. */
   readonly checkT3: Effect.Effect<void, MoveToT3Refusal>;
   readonly step: StepHook;
@@ -538,7 +552,7 @@ export const switchIn = Effect.fn("moveToT3.switchIn")(function* (input: {
     yield* refuseT3Running(paths.dest);
     yield* refuseT3Running(paths.staged);
     yield* input.checkT3;
-    holds = yield* checkExistingT3Data(journal.t3Home, input.setAsideT3Data);
+    holds = yield* checkExistingT3Data(journal.t3Home, input.setAsideT3Data, input.desktopMove);
     const folders = { staged, original: identity(paths.dest) ?? null, setAside: paths.setAside };
     // Marked first, so styal cannot reopen its home once a switch may resume.
     yield* writeMarker(paths, journal, folders);
@@ -560,6 +574,8 @@ export const switchIn = Effect.fn("moveToT3.switchIn")(function* (input: {
     if (layout === "moved") break;
     if (layout === undefined) return yield* unknownLayout(paths, folders);
     if (layout === "before" && folders.original !== null) {
+      if (input.desktopMove && !input.setAsideT3Data)
+        yield* checkExistingT3Data(journal.t3Home, false, true);
       yield* renameFolder(paths.dest, paths.setAside, input.platform);
       yield* input.step("set-aside");
     } else {

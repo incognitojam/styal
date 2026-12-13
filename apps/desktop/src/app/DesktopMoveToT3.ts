@@ -109,7 +109,11 @@ async function runMover(
   const error = await new Promise<string>((resolve) => {
     const child = NodeChildProcess.spawn(
       process.execPath,
-      [...moverArgs(home), ...(undo ? ["--undo"] : consent ? ["--set-aside-t3-data"] : [])],
+      [
+        ...moverArgs(home),
+        "--desktop-move",
+        ...(undo ? ["--undo"] : consent ? ["--set-aside-t3-data"] : []),
+      ],
       {
         ...moverOptions(),
         stdio: ["ignore", "pipe", "pipe"],
@@ -277,9 +281,8 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
   const target = customHome
     ? `Your configured T3 Code folder is ${destination}.`
     : `Moving writes to your real T3 Code folder (${destination}).`;
+  const alt = (yield* HostProcess.Platform) === "darwin" ? "" : " Press Alt if the menu is hidden.";
   if (state.kind === "upgrade") {
-    const alt =
-      (yield* HostProcess.Platform) === "darwin" ? "" : " Press Alt if the menu is hidden.";
     yield* show(
       preview ? "Finish preparing the preview" : "Open styal to finish updating",
       (preview
@@ -349,7 +352,7 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
       const answer = yield* show(
         "Move to T3 Code",
         setup
-          ? `This preview has its own history. Your regular styal projects stay separate. There’s no preview project to move yet.\n\nOpen the preview and choose Add project → Local folder to add a test folder. You can start without an agent. Then reopen the preview or choose Help → ${moveMenuLabel}\n\n${target} Use a separate test account.`
+          ? `This preview has its own history. Your regular styal projects stay separate. There’s no preview project to move yet.\n\nOpen the preview and choose Add project → Local folder to add a test folder. You can start without an agent. Then reopen the preview or choose Help → ${moveMenuLabel}${alt}\n\n${target} Use a separate test account.`
           : `${intro}\n\n${undoScope}\n\nSave drafts, finish work and quit T3 Code. styal’s service will stop. Move remote and WSL homes separately first. You’ll lose access here until Undo.`,
         setup
           ? ["What changes", "Quit", "Open preview"]
