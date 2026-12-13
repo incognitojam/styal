@@ -272,7 +272,18 @@ function pathsIntoStyal(settings: JsonRecord, homes: ReadonlyArray<string>) {
   return found;
 }
 
-function needsSettingsFold(original: JsonRecord, hasProjects: boolean) {
+// A first project can exist before the next startup sets projectSettingsFolded.
+function hasLegacyProjectDefaults(db: NodeSqlite.DatabaseSync) {
+  return !!db
+    .prepare(`SELECT 1 FROM projection_projects
+    WHERE deleted_at IS NULL AND (
+      default_model_selection_json != 'null' OR default_thread_env_mode IN ('local', 'worktree')
+      OR auto_pull = 1 OR scripts_json NOT IN ('', '[]')
+    ) LIMIT 1`)
+    .get();
+}
+
+function needsSettingsFold(original: JsonRecord, hasDefaults: boolean) {
   const legacyMaps = [
     "projectScriptOverrides",
     "projectAutoPullOverrides",
@@ -280,7 +291,7 @@ function needsSettingsFold(original: JsonRecord, hasProjects: boolean) {
   ];
   return (
     !original.projectSettingsFolded &&
-    (hasProjects || legacyMaps.some((key) => Object.keys(record(original[key])).length > 0))
+    (hasDefaults || legacyMaps.some((key) => Object.keys(record(original[key])).length > 0))
   );
 }
 
@@ -313,7 +324,8 @@ export function desktopMoveReadiness(stateDir: string) {
     const hasProjects = !!db
       .prepare("SELECT 1 FROM projection_projects WHERE deleted_at IS NULL LIMIT 1")
       .get();
-    if (isRecord(settings) && needsSettingsFold(settings, hasProjects)) return "upgrade";
+    if (isRecord(settings) && needsSettingsFold(settings, hasLegacyProjectDefaults(db)))
+      return "upgrade";
     return hasProjects ? "ready" : "empty";
   } finally {
     db.close();
@@ -549,10 +561,11 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
 
     // Everything decided before converting, so a refusal here costs no second copy.
     step = "history";
-    const { projects, unfinished, unrecorded, misnamed } = (() => {
+    const { projects, hasDefaults, unfinished, unrecorded, misnamed } = (() => {
       const db = new NodeSqlite.DatabaseSync(snapshot, { readOnly: true });
       try {
         return {
+          hasDefaults: hasLegacyProjectDefaults(db),
           projects: db
             .prepare("SELECT project_id, title FROM projection_projects WHERE deleted_at IS NULL")
             .all()
@@ -593,7 +606,7 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
         throw refuse("styal's settings.json does not have the shape styal writes.");
       original = parsed;
     }
-    if (needsSettingsFold(original, projects.length > 0))
+    if (needsSettingsFold(original, hasDefaults))
       throw refuse(
         "styal has not yet moved project defaults into its settings. Start styal once and quit it, then retry.",
       );

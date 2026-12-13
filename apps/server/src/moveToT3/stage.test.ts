@@ -203,9 +203,11 @@ describe("stageMoveToT3", () => {
     Effect.gen(function* () {
       const root = yield* tempRoot;
       const home = yield* makeHome(root.path);
+      home.writeSettings({});
       expect(desktopMoveReadiness(home.userdata)).toBe("empty");
       home.seed(project("p1", "Sample"));
       expect(desktopMoveReadiness(home.userdata)).toBe("ready");
+      yield* stage(home);
       home.seed("UPDATE projection_projects SET deleted_at = '2026-01-01'");
       expect(desktopMoveReadiness(home.userdata)).toBe("empty");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
@@ -748,6 +750,7 @@ describe("stageMoveToT3", () => {
     },
     {
       name: "settings file not yet folded",
+      seed: "UPDATE projection_projects SET auto_pull = 1;",
       needsStartup: true,
       settings: () => ({}),
       step: "settings",
