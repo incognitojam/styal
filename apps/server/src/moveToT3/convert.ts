@@ -11,6 +11,9 @@ import { copyFileBytesPromise } from "../fileCopy.ts";
 import { forEachStockRecoveryQuery } from "./recovery.ts";
 import { MoveToT3Refusal } from "./refusal.ts";
 
+export const UNIMPORTED_THREADS = `SELECT t.thread_id,t.title AS detail FROM projection_threads t LEFT JOIN orchestration_v2_legacy_imports i USING(thread_id)
+      WHERE i.transcript_imported_at IS NULL`;
+
 type Row = Record<string, NodeSqlite.SQLOutputValue>;
 
 // ProjectScriptIcon in the stock v0.1.14 contract. Leave unrelated script validation to the decoder.
@@ -223,12 +226,7 @@ export async function convertSnapshot(input: ConvertInput): Promise<ReadonlyArra
             "; moving requires complete ledgers 1–86 and 1–16. Update styal, start it once, quit it, then retry.",
         );
     }
-    forbid(
-      "Unimported V1 thread",
-      `SELECT t.thread_id,t.title AS detail FROM projection_threads t LEFT JOIN orchestration_v2_legacy_imports i USING(thread_id)
-      WHERE i.transcript_imported_at IS NULL`,
-      "Complete the legacy transcript import.",
-    );
+    forbid("Unimported V1 thread", UNIMPORTED_THREADS, "Complete the legacy transcript import.");
     check(
       "orchestration_v2_legacy_imports",
       "transcript_imported_at IS NULL",

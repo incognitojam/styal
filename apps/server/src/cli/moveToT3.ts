@@ -27,9 +27,10 @@ import {
   obtainStockEngine,
 } from "../moveToT3/engine.ts";
 import { findStockManagedPolicy, firstBootStock } from "../moveToT3/firstBoot.ts";
-import { MOVED_MARKER_FILE } from "../moveToT3/marker.ts";
+import { MOVED_MARKER_FILE, undoScope } from "../moveToT3/marker.ts";
 import { MoveToT3Failed, MoveToT3Refusal } from "../moveToT3/refusal.ts";
-import { stageMoveToT3 } from "../moveToT3/stage.ts";
+import { previewHistory, historyRefusal } from "../moveToT3/includeHistory.ts";
+import { desktopHistory, desktopMoveReadiness, stageMoveToT3 } from "../moveToT3/stage.ts";
 import {
   type Journal,
   type StepHook,
@@ -51,6 +52,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import { baseDirFlag } from "./config.ts";
 
+const encodeDesktopCheck = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const isRefusal = Schema.is(MoveToT3Refusal);
 
 /** Where stock T3 Code v0.1.14 reads a managed policy from. */
@@ -126,6 +128,7 @@ const lockStyalHome = (homes: Homes) => {
 const prepareStage = Effect.fn("cli.moveToT3.prepareStage")(function* (
   homes: Homes,
   input: {
+    readonly historyToken?: string;
     readonly allowSettleScripts: boolean;
     readonly rehearsal: boolean;
     readonly obtainEngine: ObtainEngine;
@@ -167,6 +170,7 @@ const prepareStage = Effect.fn("cli.moveToT3.prepareStage")(function* (
           t3Home,
           allowSettleScripts: input.allowSettleScripts,
           rehearsal: input.rehearsal,
+          ...(input.historyToken ? { historyToken: input.historyToken } : {}),
           attempt: path.basename(stageDir),
           platform,
           // Progress for a long, mostly synchronous run that has no Effect runtime of its own.
@@ -196,6 +200,9 @@ const newStageDir = Effect.fn("cli.moveToT3.newStageDir")(function* (homes: Home
   return path.join(homes.moveRoot, attempt);
 });
 
+const undoGuidance = (styalHome: string) =>
+  `To go back, use the move-to-t3 subcommand with --undo. The move record identifies the T3 Code home. Set --base-dir to the original styal home:\n${styalHome}`;
+
 export const runMoveToT3Stage = Effect.fn("cli.moveToT3.stageOnly")(function* (input: {
   readonly baseDir: Option.Option<string>;
   readonly t3Home: Option.Option<string>;
@@ -210,7 +217,7 @@ export const runMoveToT3Stage = Effect.fn("cli.moveToT3.stageOnly")(function* (i
     NodeFS.existsSync(NodePath.join(homes.stateDir, MOVED_MARKER_FILE))
   )
     return yield* refusal(
-      `This styal home is being moved, or was moved, to T3 Code, so it is not staged again. To go back to styal first, run \`styal move-to-t3 --undo\`.`,
+      `This styal home is being moved, or was moved, to T3 Code, so it is not staged again. ${undoGuidance(homes.styalHome)}`,
     );
   // Preflight: the engine is fetched and checked while styal may still be running.
   const stage = yield* prepareStage(homes, input);
@@ -231,6 +238,8 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
   readonly t3Home: Option.Option<string>;
   readonly undo: boolean;
   readonly setAsideT3Data: boolean;
+  readonly desktopMove: boolean;
+  readonly historyToken?: string;
   /** Checks and fetches what staging needs while styal runs; the result stages into a folder. */
   readonly prepare: (
     homes: Homes,
@@ -248,13 +257,15 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
     (environment[BOOT_SERVICE_UNIT_ENV] ?? "") !== ""
   )
     return yield* refusal(
-      "Run `styal move-to-t3` from a terminal of your own, not from a styal thread: it stops styal, which would stop this command too. Nothing changed.",
+      "Start the move in a separate terminal, not from a styal thread. The move stops styal, which would stop this command too. Nothing changed. Specify the original styal and T3 Code homes with --base-dir and --t3-home.",
     );
+  const existing = yield* readJournal(styalHome);
+  const t3Home = existing?.t3Home ?? homes.t3Home;
+  const retryHomes = `--base-dir: ${styalHome}\n--t3-home: ${t3Home}`;
   const resume = (journal: Journal) =>
     journal.service === null
       ? Effect.void
       : service.resume(journal.service).pipe(Effect.mapError(serviceRefusal("turn back on")));
-  const keptAt = (journal: Journal) => homePaths(styalHome, journal).staged;
   // A failed update trial in T3 Code's home would put back an older database over the move.
   const checkT3 = (t3Home: string) => refuseUpdateTrial(t3Home, "T3 Code");
   const switchBack = (journal: Journal) =>
@@ -270,15 +281,15 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
     journal.service === null
       ? ""
       : journal.service.running
-        ? " and its background service is running again"
-        : " and its background service is set up as it was, not running";
+        ? " and styal’s background service is running again"
+        : " and styal’s background service is set up as it was, not running";
   /** A kill leaves the journal for the next run; any other failure rolls back now. */
   const orRollBack = <A, E2, R2>(run: Effect.Effect<A, E2, R2>) =>
     run.pipe(
       Effect.catchCause((cause) =>
         Cause.hasInterruptsOnly(cause)
           ? Console.error(
-              "Interrupted. Run `styal move-to-t3` again to finish or roll back what was started.",
+              `Interrupted. Retry the move with the same homes to finish or roll back.\n${retryHomes}`,
             ).pipe(Effect.andThen(Effect.failCause(cause)))
           : readJournal(styalHome).pipe(
               Effect.flatMap((current) =>
@@ -287,14 +298,14 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
                   : switchBack(current).pipe(
                       Effect.andThen(
                         Console.error(
-                          `Nothing was switched: styal is as it was${afterRollBack(current)}.`,
+                          `The original app data folders are in place${afterRollBack(current)}.`,
                         ),
                       ),
                     ),
               ),
               Effect.catchCause((rollback) =>
                 Console.error(
-                  `The move could not roll itself back (${Cause.pretty(rollback)}). Run \`styal move-to-t3 --undo\` to finish rolling back.`,
+                  `The move could not roll itself back (${Cause.pretty(rollback)}). ${undoGuidance(styalHome)}`,
                 ),
               ),
               Effect.andThen(Effect.failCause(cause)),
@@ -302,8 +313,6 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
       ),
     );
 
-  const existing = yield* readJournal(styalHome);
-  const t3Home = existing?.t3Home ?? homes.t3Home;
   if (Option.isSome(input.t3Home) && homes.t3Home !== t3Home)
     return yield* refusal(
       `This styal home's move went to ${t3Home}, not ${input.t3Home.value}. Rerun without --t3-home.`,
@@ -328,7 +337,7 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
   if (existing !== undefined) {
     if (existing.phase === "moved" && !input.undo)
       return yield* refusal(
-        `This styal home was already moved to T3 Code in ${existing.t3Home}. To go back to styal, run \`styal move-to-t3 --undo\`.`,
+        `This styal home was already moved to T3 Code in ${existing.t3Home}. ${undoGuidance(styalHome)}`,
       );
     const layout =
       existing.phase === "switching" && !input.undo
@@ -344,6 +353,7 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
             journal: existing,
             platform,
             setAsideT3Data: input.setAsideT3Data,
+            desktopMove: input.desktopMove,
             checkT3: checkT3(t3Home),
             step,
           });
@@ -352,17 +362,19 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
       // Once moved in, T3 Code may have saved new work. Only an explicit undo may move it out.
       yield* layout === "moved" ? finish : orRollBack(finish);
       return yield* Console.log(
-        `An interrupted move was finished. styal's data is now T3 Code's in ${existing.t3Home}; styal's own copy is unchanged. To go back, run \`styal move-to-t3 --undo\`.`,
+        `An interrupted move was finished. T3 Code now uses the moved app data in ${existing.t3Home}. ${undoGuidance(styalHome)}`,
       );
     }
-    yield* switchBack(existing);
+    const keptAt = yield* switchBack(existing);
+    if (!input.undo && existing.phase !== "undoing")
+      return yield* Console.log(
+        `An interrupted move was rolled back. The original app data folders are in place${afterRollBack(existing)}. To move, retry with the same homes.\n${retryHomes}`,
+      );
     return yield* Console.log(
-      existing.phase === "stopping" || (existing.phase === "switching" && !input.undo)
-        ? `An interrupted move was rolled back. styal is as it was${afterRollBack(existing)}. Run \`styal move-to-t3\` again to move.`
-        : [
-            `Undone. T3 Code's data in ${existing.t3Home} is as it was before the move, and styal is as it was${afterRollBack(existing)}.`,
-            `What was moved, including anything done in T3 Code since, is kept in ${keptAt(existing)}.`,
-          ].join("\n"),
+      `Your previous app data folders are restored${afterRollBack(existing)}.` +
+        (keptAt
+          ? `\n\nT3 Code’s app data was kept separately and wasn’t merged into styal. You’ll find it here:\n${keptAt}`
+          : ""),
     );
   }
   if (input.undo) return yield* refusal("Nothing to undo: this styal home has not been moved.");
@@ -375,11 +387,12 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
   yield* refuseT3Running(path.join(t3Home, "userdata"));
   yield* refuseUpdateTrial(styalHome, "styal");
   yield* checkT3(t3Home);
-  yield* checkExistingT3Data(t3Home, input.setAsideT3Data);
+  yield* checkExistingT3Data(t3Home, input.setAsideT3Data, input.desktopMove);
   const stage = yield* input.prepare(homes);
   const serviceFound = yield* service.snapshot.pipe(Effect.mapError(serviceRefusal("check")));
   let journal: Journal = {
     phase: "stopping",
+    ...(input.historyToken ? { historyStamp: input.historyToken } : {}),
     t3Home,
     stageDir: yield* newStageDir(homes),
     service: serviceFound ?? null,
@@ -394,14 +407,16 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
           yield* service.suspend(journal.service).pipe(Effect.mapError(serviceRefusal("stop")));
         yield* step("service-suspended");
         yield* lockStyalHome(homes);
+        yield* refuseUpdateTrial(styalHome, "styal");
         yield* stage(journal.stageDir);
         yield* step("staged");
-        yield* verifyStage(journal.stageDir);
+        const stagedDatabaseSha256 = yield* verifyStage(journal.stageDir);
         return yield* switchIn({
           styalHome,
-          journal,
+          journal: { ...journal, stagedDatabaseSha256 },
           platform,
           setAsideT3Data: input.setAsideT3Data,
+          desktopMove: input.desktopMove,
           checkT3: checkT3(t3Home),
           step,
         });
@@ -414,10 +429,12 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
     [
       `Moved. T3 Code's data in ${paths.dest} is now your styal projects and threads.`,
       ...(journal.folders?.original
-        ? [`T3 Code's earlier data (${switched.holds}) is kept in ${paths.setAside}.`]
+        ? [
+            `T3 Code's earlier data (${switched.holds ?? "no threads"}) is kept in ${paths.setAside}.`,
+          ]
         : []),
-      `styal's own copy in ${styalHome} is unchanged and styal will not open it while moved; its background service stays off.`,
-      "Open T3 Code to continue. To go back to styal, run `styal move-to-t3 --undo`.",
+      `styal keeps its app data in ${styalHome} for Undo. The app and its background service stay off.`,
+      `Open T3 Code. ${undoGuidance(styalHome)}`,
     ].join("\n"),
   );
   return journal;
@@ -425,23 +442,25 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
 
 export const moveToT3Command = Command.make("move-to-t3", {
   baseDir: baseDirFlag,
+  desktopMove: Flag.Boolean("desktop-move").pipe(Flag.withHidden, Flag.withDefault(false)),
+  desktopMissing: Flag.Boolean("desktop-missing").pipe(Flag.withHidden, Flag.withDefault(false)),
+  historyToken: Flag.String("history-token").pipe(Flag.withHidden, Flag.withDefault("")),
+  desktopHistory: Flag.Boolean("desktop-history").pipe(Flag.withHidden, Flag.withDefault(false)),
+  desktopCheck: Flag.Boolean("desktop-check").pipe(Flag.withHidden, Flag.withDefault(false)),
   stageOnly: Flag.Boolean("stage-only").pipe(
     Flag.withDescription(
       "Build and verify the T3 Code home in a staging folder and change nothing else.",
     ),
     Flag.withDefault(false),
   ),
-  undo: Flag.Boolean("undo").pipe(
-    Flag.withDescription("Put T3 Code's data and styal back as they were before the move."),
-    Flag.withDefault(false),
-  ),
+  undo: Flag.Boolean("undo").pipe(Flag.withDescription(undoScope), Flag.withDefault(false)),
   t3Home: Flag.String("t3-home").pipe(
     Flag.withDescription("T3 Code home to move into (default ~/.t3)."),
     Flag.optional,
   ),
   setAsideT3Data: Flag.Boolean("set-aside-t3-data").pipe(
     Flag.withDescription(
-      "Set aside T3 Code's existing threads (kept, not merged) and use styal's instead.",
+      "Keep T3 Code’s existing app data separately and use styal’s instead. Histories won’t merge.",
     ),
     Flag.withDefault(false),
   ),
@@ -467,6 +486,38 @@ export const moveToT3Command = Command.make("move-to-t3", {
           // @effect-diagnostics-next-line globalConsole:off
           log: (line) => console.log(line),
         });
+      if (
+        flags.historyToken &&
+        (!flags.desktopMove ||
+          !flags.setAsideT3Data ||
+          flags.undo ||
+          flags.stageOnly ||
+          !/^[a-f0-9]{192}$/.test(flags.historyToken))
+      )
+        return yield* historyRefusal();
+      if (flags.desktopMissing) {
+        const homes = yield* resolveHomes(flags);
+        const summary = yield* Effect.try({
+          try: () => previewHistory(homes.stateDir, homes.t3Home),
+          catch: historyRefusal,
+        }).pipe(Effect.catch((error) => Effect.succeed({ reason: error.report[0] })));
+        return yield* Console.log(yield* encodeDesktopCheck(summary));
+      }
+      if (flags.desktopCheck || flags.desktopHistory) {
+        const homes = yield* resolveHomes(flags);
+        if (flags.desktopHistory)
+          return yield* Console.log(
+            yield* encodeDesktopCheck({ history: desktopHistory(homes.stateDir) }),
+          );
+        const readiness = desktopMoveReadiness(homes.stateDir);
+        const existing =
+          readiness === "upgrade" ||
+          readiness === "unavailable" ||
+          homes.environment.T3CODE_HOME?.trim()
+            ? undefined
+            : yield* checkExistingT3Data(homes.t3Home, true, true);
+        return yield* Console.log(yield* encodeDesktopCheck({ readiness, existing }));
+      }
       if (flags.stageOnly) {
         if (flags.undo) return yield* refusal("--stage-only and --undo cannot be combined.");
         const result = yield* runMoveToT3Stage({ ...flags, obtainEngine });
@@ -478,6 +529,7 @@ export const moveToT3Command = Command.make("move-to-t3", {
         );
       }
       const homes = yield* resolveHomes(flags);
+      if (!flags.desktopMove) yield* Console.warn(undoScope);
       yield* runMoveToT3({
         ...flags,
         prepare: (homes) => prepareStage(homes, { ...flags, obtainEngine }),
@@ -498,6 +550,7 @@ export const moveToT3Command = Command.make("move-to-t3", {
       ]),
       Effect.catchTags({
         ManagedPolicyFileError: (error) => Effect.fail(refusal(error.message)),
+        MoveToT3Failed: (error) => Effect.fail(refusal(error.message)),
       }),
       // A refusal is an answer, not a crash: print it without a stack trace.
       Effect.catchTags({

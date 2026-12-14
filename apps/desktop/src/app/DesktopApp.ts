@@ -17,6 +17,7 @@ import * as DesktopAppActivation from "./DesktopAppActivation.ts";
 import * as DesktopAppIdentity from "./DesktopAppIdentity.ts";
 import * as DesktopAppLinks from "./DesktopAppLinks.ts";
 import * as DesktopCliCommand from "./DesktopCliCommand.ts";
+import { moveMode, offerMove } from "./DesktopMoveToT3.ts";
 import * as DesktopApplicationMenu from "../window/DesktopApplicationMenu.ts";
 import * as DesktopWindow from "../window/DesktopWindow.ts";
 import * as PreviewPasskeys from "../preview/Passkeys.ts";
@@ -40,6 +41,9 @@ import * as DesktopSnapShot from "../snapShot/DesktopSnapShot.ts";
 import * as DesktopWslBackend from "../wsl/DesktopWslBackend.ts";
 import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+
+declare const __STYAL_MOVE_RELEASE__: false | "nightly" | "recovery";
+declare const __STYAL_MOVE_PREVIEW__: boolean;
 
 const DEFAULT_DESKTOP_BACKEND_PORT = 3773;
 const MAX_TCP_PORT = 65_535;
@@ -208,6 +212,7 @@ const bootstrap = Effect.gen(function* () {
       : { assetDirectory: environment.clientAssetsDir }),
   });
   yield* installDesktopIpcHandlers();
+  state.startup = "ready";
   yield* logBootstrapInfo("bootstrap ipc handlers registered");
 
   yield* snapShot.initialize;
@@ -387,7 +392,29 @@ const startup = Effect.gen(function* () {
   }
   yield* appIdentity.configure;
   yield* previewPasskeys.configure;
-  yield* applicationMenu.configure;
+  let restartForMove: (() => void) | undefined;
+  const mode = moveMode(
+    (yield* HostProcess.Environment).STYAL_MOVE_TO_T3,
+    environment,
+    yield* desktopSettings.get,
+    typeof __STYAL_MOVE_PREVIEW__ !== "undefined" && __STYAL_MOVE_PREVIEW__,
+    typeof __STYAL_MOVE_RELEASE__ !== "undefined" && __STYAL_MOVE_RELEASE__,
+  );
+  if (mode !== "off") {
+    const start = yield* offerMove(environment, mode).pipe(
+      Effect.catchCause((cause) => fatalStartupCause("move", cause)),
+    );
+    if (!start) return yield* electronApp.quit;
+    if (mode === "local") {
+      const run = Effect.runForkWith(
+        yield* Effect.context<DesktopLifecycle.DesktopLifecycleRuntimeServices>(),
+      );
+      restartForMove = () => {
+        run(lifecycle.relaunch("move-to-t3", { continueThreads: false }));
+      };
+    }
+  }
+  yield* applicationMenu.configure(restartForMove);
   yield* updates.configure;
   yield* DesktopRemoteUpdates.listen;
   yield* DesktopStartupRecovery.listen;

@@ -10,13 +10,20 @@ import { isSecretReference } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 import { copyFileBytesPromise } from "../fileCopy.ts";
+import {
+  recordedMigrations,
+  BUILD_MIGRATION_HEAD,
+  BUILD_FORK_MIGRATION_HEAD,
+} from "../persistence/databaseMigrationHead.ts";
 import { forkMigrationManifest } from "../persistence/ForkMigrations.ts";
 import { migrationManifest } from "../persistence/Migrations.ts";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
-import { convertSnapshot, isInside, normalizeScriptIcons } from "./convert.ts";
+import { UNIMPORTED_THREADS, convertSnapshot, isInside, normalizeScriptIcons } from "./convert.ts";
+import { historySource, includeHistory, historyRefusal, refusalFor } from "./includeHistory.ts";
 import { MoveToT3Refusal } from "./refusal.ts";
 
 export interface StageInput {
+  readonly historyToken?: string;
   /** The styal home (`~/.styal`); only read. Its ownership lock must already be held. */
   readonly styalHome: string;
   /** Other paths that are styal homes, which the staging folder must stay outside. */
@@ -267,18 +274,128 @@ function pathsIntoStyal(settings: JsonRecord, homes: ReadonlyArray<string>) {
   return found;
 }
 
-/** Old-history passes that have not finished, and ledger ids that differ from this build's. */
-function historyAndLedgerProblems(db: NodeSqlite.DatabaseSync) {
+// A first project can exist before the next startup sets projectSettingsFolded.
+function hasLegacyProjectDefaults(db: NodeSqlite.DatabaseSync) {
+  return !!db
+    .prepare(`SELECT 1 FROM projection_projects
+    WHERE deleted_at IS NULL AND (
+      default_model_selection_json != 'null' OR default_thread_env_mode IN ('local', 'worktree')
+      OR auto_pull = 1 OR scripts_json NOT IN ('', '[]')
+    ) LIMIT 1`)
+    .get();
+}
+
+function needsSettingsFold(original: JsonRecord, hasDefaults: boolean) {
+  const legacyMaps = [
+    "projectScriptOverrides",
+    "projectAutoPullOverrides",
+    "projectAgentBrowserAccessOverrides",
+  ];
+  return (
+    !original.projectSettingsFolded &&
+    (hasDefaults || legacyMaps.some((key) => Object.keys(record(original[key])).length > 0))
+  );
+}
+
+export function desktopHistory(stateDir: string) {
+  try {
+    using db = new NodeSqlite.DatabaseSync(NodePath.join(stateDir, "statev2.sqlite"), {
+      readOnly: true,
+    });
+    const row = db
+      .prepare(`
+      WITH projects AS (SELECT project_id FROM projection_projects WHERE deleted_at IS NULL),
+      threads AS (
+        SELECT thread_id, payload_json FROM orchestration_v2_projection_threads JOIN projects USING(project_id)
+        WHERE deleted_at IS NULL
+      )
+      SELECT (SELECT count(*) FROM projects) AS projects,
+             (SELECT count(*) FROM threads
+              WHERE json_extract(payload_json, '$.lineage.relationshipToParent') IS NOT 'subagent'
+                AND json_extract(payload_json, '$.lineage.sideChat') IS NOT 1
+                AND json_extract(payload_json, '$.delegatedFrom') IS NULL) AS threads,
+             EXISTS(SELECT 1 FROM threads
+                    WHERE json_extract(payload_json, '$.historyOrigin') = 'v1_import'
+                       OR json_extract(payload_json, '$.forkHistoryMaterialized') = 1) AS legacy,
+             count(*) AS turns, min(m.created_at) AS first
+      FROM orchestration_v2_projection_runs r
+      JOIN threads USING(thread_id)
+      JOIN orchestration_v2_projection_messages m
+        ON m.message_id = json_extract(r.payload_json, '$.userMessageId')
+       AND m.thread_id = r.thread_id AND m.run_id = r.run_id
+      WHERE m.role = 'user'
+        AND json_extract(m.payload_json, '$.createdBy') = 'user'
+        AND json_extract(m.payload_json, '$.creationSource') IN ('web','mobile')
+        AND json_extract(m.payload_json, '$.context.guest') IS NULL
+        AND json_extract(m.payload_json, '$.scheduledTaskId') IS NULL
+        AND (r.status = 'completed' OR json_extract(r.payload_json, '$.startedAt') IS NOT NULL)
+        AND json_extract(m.payload_json, '$.idleCompaction') IS NULL
+        AND json_extract(r.payload_json, '$.restartContinuationOfRunId') IS NULL
+        AND json_extract(r.payload_json, '$.usageLimitContinuationOfRunId') IS NULL
+    `)
+      .get();
+    if (!row?.threads) return undefined;
+    // Imported messages without runs cannot establish the first personal turn.
+    if (row.legacy) return { ...row, first: null };
+    return row.turns ? row : undefined;
+  } catch {
+    // Optional history must never change readiness.
+    return undefined;
+  }
+}
+
+// The desktop checks before downloading the engine or stopping a service. Staging still checks its snapshot.
+export function desktopMoveReadiness(stateDir: string) {
+  const file = NodePath.join(stateDir, "statev2.sqlite");
+  const recorded = recordedMigrations(file);
+  if (!recorded) return "unavailable";
+  if (
+    (recorded.upstream.at(-1)?.id ?? 0) < BUILD_MIGRATION_HEAD ||
+    (recorded.fork.at(-1)?.id ?? 0) < BUILD_FORK_MIGRATION_HEAD
+  )
+    return "upgrade";
+  const db = new NodeSqlite.DatabaseSync(file, { readOnly: true });
+  try {
+    if (
+      unfinishedHistory(db).length ||
+      db.prepare(UNIMPORTED_THREADS + " LIMIT 1").get() ||
+      db
+        .prepare(
+          "SELECT 1 FROM orchestration_v2_legacy_imports WHERE transcript_imported_at IS NULL LIMIT 1",
+        )
+        .get()
+    )
+      return "upgrade";
+    const settingsPath = NodePath.join(stateDir, "settings.json");
+    const settings: unknown = NodeFS.existsSync(settingsPath)
+      ? JSON.parse(NodeFS.readFileSync(settingsPath, "utf8"))
+      : {};
+    const hasProjects = !!db
+      .prepare("SELECT 1 FROM projection_projects WHERE deleted_at IS NULL LIMIT 1")
+      .get();
+    if (isRecord(settings) && needsSettingsFold(settings, hasLegacyProjectDefaults(db)))
+      return "upgrade";
+    return hasProjects ? "ready" : "empty";
+  } finally {
+    db.close();
+  }
+}
+
+function unfinishedHistory(db: NodeSqlite.DatabaseSync) {
   const markers = new Set(
     db
       .prepare("SELECT projection_name FROM orchestration_v2_projection_metadata")
       .all()
       .map((row) => String(row.projection_name)),
   );
-  const unfinished = [
+  return [
     ...HISTORY_PASSES.filter((name) => !markers.has(name)),
     ...HISTORY_FENCES.filter((name) => markers.has(name)),
   ];
+}
+
+function historyAndLedgerProblems(db: NodeSqlite.DatabaseSync) {
+  const unfinished = unfinishedHistory(db);
   // Every id must be recorded. Names are checked where styal's own runner checks them: upstream
   // ids from 55, where its V2 schema starts, and every fork id; older upstream names only warn.
   const ledgers = [
@@ -312,7 +429,12 @@ function historyAndLedgerProblems(db: NodeSqlite.DatabaseSync) {
 
 const fileStamp = (path: string) => {
   const info = NodeFS.lstatSync(path, { bigint: true, throwIfNoEntry: false });
-  return info === undefined ? "absent" : `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}`;
+  return info === undefined
+    ? undefined
+    : {
+        size: info.size,
+        stamp: `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`,
+      };
 };
 
 function treeBytes(path: string): number {
@@ -334,6 +456,7 @@ async function copyTree(
   to: string,
   platform: NodeJS.Platform,
   skipped: string[],
+  refuseLinks: "providers" | "attachments" | undefined,
   relative = "",
 ) {
   NodeFS.mkdirSync(to, { mode: 0o700 });
@@ -341,12 +464,13 @@ async function copyTree(
     const source = NodePath.join(from, entry.name);
     const target = NodePath.join(to, entry.name);
     const name = relative ? `${relative}/${entry.name}` : entry.name;
-    if (entry.isDirectory()) await copyTree(source, target, platform, skipped, name);
+    if (entry.isDirectory()) await copyTree(source, target, platform, skipped, refuseLinks, name);
     else if (entry.isFile()) {
       await copyFileBytesPromise(source, target, { flags: "wx" });
       const { atime, mtime } = NodeFS.statSync(source);
       NodeFS.utimesSync(target, atime, mtime);
     } else if (entry.isSymbolicLink()) {
+      if (refuseLinks) throw refusalFor(`link in styal’s ${refuseLinks} folder`);
       const link = NodeFS.readlinkSync(source);
       // Windows needs the link's kind. A junction needs no privilege but only holds absolute targets.
       const directory = NodeFS.statSync(source, { throwIfNoEntry: false })?.isDirectory();
@@ -397,6 +521,16 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
   const dbPath = NodeFS.realpathSync.native(linkedDb);
   const names = [...new Set([dbPath, linkedDb])];
   const sidecars = names.flatMap((name) => [`${name}-wal`, `${name}-journal`]);
+  const sources = [dbPath, ...sidecars, settingsPath];
+  const before = new Map(sources.map((file) => [file, fileStamp(file)]));
+  if (input.historyToken) {
+    for (const file of [stateDir, linkedDb, settingsPath, providersDir, attachmentsDir, moveRoot]) {
+      if (NodeFS.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink())
+        throw refusalFor(
+          file === providersDir ? "linked styal providers folder" : "linked styal data",
+        );
+    }
+  }
   if (
     sidecars.some((path) => NodeFS.lstatSync(path, { throwIfNoEntry: false })?.isFile() === false)
   )
@@ -405,9 +539,7 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
     throw refuse(
       "styal's database has an unfinished rollback journal. Start styal once and quit it, then retry.",
     );
-  const wals = names
-    .map((name) => `${name}-wal`)
-    .filter((path) => (NodeFS.statSync(path, { throwIfNoEntry: false })?.size ?? 0) > 0);
+  const wals = names.map((name) => name + "-wal").filter((file) => before.get(file)?.size);
   if (wals.length > 1)
     throw refuse("styal's database has a write-ahead log beside both its link and its target.");
   const walPath = wals[0];
@@ -421,8 +553,13 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
     NodeFS.existsSync(path) ? NodeFS.realpathSync.native(path) : undefined,
   );
   const databaseBytes = treeBytes(dbPath) + (walPath ? treeBytes(walPath) : 0);
+  const historyDir = NodePath.join(input.t3Home, "userdata");
   const needed = Math.ceil(
     2 * databaseBytes +
+      (input.historyToken
+        ? 4 * (historySource(historyDir)?.bytes ?? 0) +
+          treeBytes(NodePath.join(historyDir, "attachments"))
+        : 0) +
       // The conversion's own write-ahead log.
       Math.max(1024 ** 3, 0.2 * databaseBytes) +
       carried.reduce((sum, path) => sum + (path ? treeBytes(path) : 0), 0),
@@ -453,11 +590,10 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
     const snapshotDir = NodePath.join(stageDir, "snapshot");
     const snapshot = NodePath.join(snapshotDir, "statev2.sqlite");
     NodeFS.mkdirSync(snapshotDir, { mode: 0o700 });
-    const sources = [dbPath, ...sidecars, settingsPath];
-    const before = sources.map(fileStamp);
+
     // A journal that appeared after the first check and stayed would stamp the same both times.
     const unchanged = () =>
-      sources.map(fileStamp).every((stamp, index) => stamp === before[index]) &&
+      sources.every((file) => fileStamp(file)?.stamp === before.get(file)?.stamp) &&
       !names.some((name) => NodeFS.existsSync(`${name}-journal`));
     const changed =
       "styal's data changed while it was copied. Quit styal, including its background service, then retry.";
@@ -493,10 +629,11 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
 
     // Everything decided before converting, so a refusal here costs no second copy.
     step = "history";
-    const { projects, unfinished, unrecorded, misnamed } = (() => {
+    const { projects, hasDefaults, unfinished, unrecorded, misnamed } = (() => {
       const db = new NodeSqlite.DatabaseSync(snapshot, { readOnly: true });
       try {
         return {
+          hasDefaults: hasLegacyProjectDefaults(db),
           projects: db
             .prepare("SELECT project_id, title FROM projection_projects WHERE deleted_at IS NULL")
             .all()
@@ -537,17 +674,7 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
         throw refuse("styal's settings.json does not have the shape styal writes.");
       original = parsed;
     }
-    // styal folds per-project defaults out of project rows on its next start.
-    const legacyMaps = [
-      "projectScriptOverrides",
-      "projectAutoPullOverrides",
-      "projectAgentBrowserAccessOverrides",
-    ];
-    if (
-      !original.projectSettingsFolded &&
-      (projects.length > 0 ||
-        legacyMaps.some((key) => Object.keys(record(original[key])).length > 0))
-    )
+    if (needsSettingsFold(original, hasDefaults))
       throw refuse(
         "styal has not yet moved project defaults into its settings. Start styal once and quit it, then retry.",
       );
@@ -558,7 +685,7 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
       throw refuse(
         "T3 Code runs these scripts by itself when it settles finished threads on its first start:\n" +
           settle.map((entry) => `  ${entry.project}: ${entry.script}`).join("\n") +
-          "\nReview them, then rerun with --allow-settle-scripts.",
+          "\nIn styal, open Settings → Projects and select each listed project. Under Actions, edit the action and turn off “Run in the thread's worktree when the thread settles”. Save and reopen styal to move.",
         settle.map((entry) => `Unconfirmed settle script at ${entry.path}`),
       );
     const intoStyal = pathsIntoStyal(settings, styalHomes);
@@ -583,9 +710,38 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
         missing.map(([, slot]) => `Missing protected value at ${slot.indexed}`),
       );
 
-    step = "convert";
     const userdataDir = NodePath.join(stageDir, "userdata");
     NodeFS.mkdirSync(userdataDir, { mode: 0o700 });
+    const skipped: string[] = [];
+    for (const [stepName, source] of [
+      ["attachments", carried[0]],
+      ["providers", carried[1]],
+    ] as const) {
+      step = stepName;
+      if (source)
+        await copyTree(
+          source,
+          NodePath.join(userdataDir, stepName),
+          input.platform,
+          skipped,
+          input.historyToken ? stepName : undefined,
+        );
+    }
+    for (const name of skipped) log(`  Skipped ${name}: not a file, folder or link.`);
+    if (input.historyToken) {
+      step = "including T3 history";
+      try {
+        const fresh = await includeHistory(snapshot, input.t3Home, input.historyToken, userdataDir);
+        const overrides = record(settings.projectSettingsOverrides);
+        for (const id of fresh) {
+          if (Object.hasOwn(overrides, id)) throw historyRefusal();
+          overrides[id] = { defaultProjectScripts: [] };
+        }
+      } catch (cause) {
+        throw historyRefusal(cause);
+      }
+    }
+    step = "convert";
     const staged = NodePath.join(userdataDir, "statev2.sqlite");
     const changes = await convertSnapshot({
       source: snapshot,
@@ -608,16 +764,6 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
       throw refuse("The staged database lost projects, threads, messages or turn items.");
     log(`Converted: ${counts[1]}`);
 
-    const skipped: string[] = [];
-    for (const [stepName, source] of [
-      ["attachments", carried[0]],
-      ["providers", carried[1]],
-    ] as const) {
-      step = stepName;
-      if (source)
-        await copyTree(source, NodePath.join(userdataDir, stepName), input.platform, skipped);
-    }
-    for (const name of skipped) log(`  Skipped ${name}: not a file, folder or link.`);
     step = "settings";
     NodeFS.writeFileSync(
       NodePath.join(userdataDir, "settings.json"),

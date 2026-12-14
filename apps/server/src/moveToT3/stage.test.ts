@@ -7,7 +7,7 @@ import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
 import { describe, it } from "@effect/vitest";
-import type { ManagedPolicyDocument } from "@t3tools/contracts";
+import { ThreadId, TurnItemId, type ManagedPolicyDocument } from "@t3tools/contracts";
 import { WindowsRegistry } from "@t3tools/shared/managedPolicyFile";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
@@ -15,6 +15,7 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { FetchHttpClient } from "effect/http";
@@ -22,6 +23,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { expect, vi } from "vite-plus/test";
 
 import { runMoveToT3Stage } from "../cli/moveToT3.ts";
+import * as Positions from "../orchestration-v2/TurnItemPositionStore.ts";
 import * as NodeServices from "../nodeServices.ts";
 import { runAllMigrations } from "../persistence/ForkMigrations.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -29,8 +31,11 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
 import { MoveToT3Failed, MoveToT3Refusal } from "./refusal.ts";
+import { previewHistory } from "./includeHistory.ts";
 import { checkStockHome } from "./gate.ts";
-import { stageMoveToT3 } from "./stage.ts";
+import { desktopHistory, desktopMoveReadiness, stageMoveToT3 } from "./stage.ts";
+
+vi.mock("node:fs", async (importOriginal) => ({ ...(await importOriginal<typeof NodeFS>()) }));
 
 const at = "2026-01-01T00:00:00.000Z";
 const isRefusal = Schema.is(MoveToT3Refusal);
@@ -147,6 +152,7 @@ function treeDigest(root: string) {
 const stage = (
   home: Home,
   options: {
+    readonly historyToken?: string;
     readonly allowSettleScripts?: boolean;
     readonly t3Home?: string;
     readonly log?: (line: string) => void;
@@ -156,6 +162,7 @@ const stage = (
     Effect.tryPromise({
       try: () =>
         stageMoveToT3({
+          ...(options.historyToken ? { historyToken: options.historyToken } : {}),
           styalHome: home.styalHome,
           otherStyalHomes: [],
           t3Home: options.t3Home ?? home.t3Home,
@@ -199,6 +206,760 @@ const killedWriter = (dbPath: string, statement: string) => {
 };
 
 describe("stageMoveToT3", () => {
+  it.effect.each([
+    "t3-code",
+    "t3-code-v1",
+    "legacy JPEG",
+    "state-v2.sqlite",
+    "system",
+    "revert",
+    "nested",
+    "tools",
+    "runless",
+    "matched streaming",
+    "order",
+    "provider",
+    "identical",
+    "settings",
+  ])("adds only missing %s conversations to the copy", (scenario) =>
+    Effect.gen(function* () {
+      const fixture = ["system", "revert", "settings", "legacy JPEG"].includes(scenario)
+        ? "t3-code-v1"
+        : scenario === "state-v2.sqlite" || scenario === "t3-code-v1"
+          ? scenario
+          : "t3-code";
+      const home = yield* makeHome((yield* tempRoot).path);
+      const dir = NodePath.join(home.t3Home, "userdata");
+      NodeFS.cpSync(
+        NodePath.join(
+          import.meta.dirname,
+          "../dataImport/testFixtures",
+          fixture === "state-v2.sqlite" ? "t3-code" : fixture,
+        ),
+        dir,
+        { recursive: true },
+      );
+      const db = new NodeSqlite.DatabaseSync(
+        NodePath.join(
+          dir,
+          fixture === "state-v2.sqlite"
+            ? fixture
+            : fixture === "t3-code"
+              ? "statev2.sqlite"
+              : "state.sqlite",
+        ),
+      );
+      db.exec(NodeFS.readFileSync(NodePath.join(dir, "state.sql"), "utf8"));
+      if (fixture === "t3-code-v1")
+        db.exec(
+          "DROP TABLE pull_request_files_viewed; ALTER TABLE projection_threads DROP COLUMN auto_settle_disabled_at; DELETE FROM effect_sql_migrations WHERE migration_id>52",
+        );
+      if (fixture === "state-v2.sqlite") {
+        db.exec(
+          "PRAGMA journal_mode=WAL;UPDATE orchestration_v2_projection_threads SET deleted_at='hidden' WHERE thread_id='thread-archived'",
+        );
+      }
+      if (scenario === "t3-code-v1")
+        db.exec(
+          "UPDATE projection_threads SET title='Renamed work' WHERE thread_id='thread-archived'; UPDATE projection_threads SET title='   ' WHERE thread_id='thread-empty'",
+        );
+      if (scenario === "system")
+        db.exec(`UPDATE orchestration_events SET payload_json=json_set(payload_json,'$.role','system') WHERE json_extract(payload_json,'$.messageId')='fixture-message-12' AND event_type='thread.message-sent';
+          UPDATE projection_thread_messages SET role='system' WHERE message_id='fixture-message-12';
+          UPDATE projection_thread_messages SET created_at='${at}' WHERE thread_id='thread-settled';
+          UPDATE orchestration_events SET payload_json=json_set(payload_json,'$.createdAt','${at}') WHERE stream_id='thread-settled' AND event_type='thread.message-sent';
+          UPDATE orchestration_events SET sequence=-sequence WHERE sequence IN (57,60);
+          UPDATE orchestration_events SET sequence=117+sequence WHERE sequence<0`);
+      if (scenario === "revert") {
+        db.exec(`INSERT INTO orchestration_events SELECT NULL,'revert',aggregate_kind,stream_id,stream_version+1,'thread.reverted',occurred_at,NULL,NULL,NULL,actor_kind,'{"threadId":"thread-completed","turnCount":0}','{}' FROM orchestration_events WHERE stream_id='thread-completed' ORDER BY sequence DESC LIMIT 1;
+          DELETE FROM projection_thread_messages WHERE thread_id='thread-completed'`);
+        const folder = NodePath.join(dir, "attachments");
+        for (const name of NodeFS.readdirSync(folder))
+          NodeFS.unlinkSync(NodePath.join(folder, name));
+      }
+      if (scenario === "settings")
+        db.exec(
+          "UPDATE projection_projects SET scripts_json='[42]';DELETE FROM orchestration_events WHERE aggregate_kind='project'",
+        );
+      if (scenario === "identical")
+        NodeFS.cpSync(
+          NodePath.join(dir, "attachments"),
+          NodePath.join(home.userdata, "attachments"),
+          { recursive: true },
+        );
+      if (scenario === "matched streaming") {
+        const original = db
+          .prepare(
+            "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id='thread-completed'",
+          )
+          .get();
+        home.seed(
+          project("p1", "Existing") +
+            thread("thread-completed", "Existing", {
+              ...JSON.parse(String(original?.payload_json)),
+              projectId: "p1",
+              title: "Existing",
+              activeProviderThreadId: null,
+            }),
+        );
+        db.exec(`UPDATE orchestration_v2_projection_messages SET streaming=1,payload_json=json_set(payload_json,'$.streaming',json('true')) WHERE thread_id='thread-completed';
+        UPDATE orchestration_v2_projection_turn_items SET status='running',payload_json=json_set(payload_json,'$.streaming',json('true'),'$.status','running') WHERE thread_id='thread-completed' AND type='assistant_message'`);
+      }
+      if (scenario === "runless")
+        db.exec(
+          "UPDATE orchestration_v2_projection_turn_items SET run_id=NULL,ordinal=ordinal-1000000,payload_json=json_set(payload_json,'$.runId',NULL,'$.ordinal',ordinal-1000000) WHERE thread_id='thread-completed' AND ordinal IN (1000001,1000002)",
+        );
+      if (scenario === "order")
+        db.exec(
+          "UPDATE orchestration_v2_projection_turn_items SET ordinal=1000000,payload_json=json_set(payload_json,'$.ordinal',1000000) WHERE thread_id='thread-completed' AND ordinal=1000002",
+        );
+      if (scenario === "provider")
+        db.exec(
+          `INSERT INTO orchestration_v2_projection_provider_threads SELECT 'other',thread_id,owner_node_id,provider,provider_session_id,status,first_run_ordinal,last_run_ordinal,updated_at,json_set(payload_json,'$.id','other'),driver,provider_instance_id FROM orchestration_v2_projection_provider_threads WHERE thread_id='thread-completed'`,
+        );
+      if (scenario === "tools") {
+        for (const [index, toolName, ext] of [
+          [1, "html_render", "html"],
+          [2, "weather.get_weather", "html"],
+          [3, "preview_recording_stop", "mp4"],
+        ] as const) {
+          const attachmentId = `thread-completed-00000000-0000-4000-a000-00000000000${index}-${ext}`;
+          const output =
+            index === 1
+              ? { htmlRender: { attachmentId, title: "Chart", height: 420 } }
+              : index === 2
+                ? {
+                    t3McpApp: {
+                      attachmentId,
+                      server: "weather",
+                      tool: "get_weather",
+                      resourceUri: "ui://weather/dashboard",
+                    },
+                    result: { content: [] },
+                  }
+                : { id: attachmentId };
+          db.prepare(
+            `UPDATE orchestration_v2_projection_turn_items SET type='dynamic_tool',payload_json=json_set(json_remove(payload_json,'$.messageId','$.text','$.attachments','$.inputIntent','$.createdBy','$.creationSource','$.streaming','$.exitCode','$.outputIndicatesFailure'),'$.type','dynamic_tool','$.input',json('{}'),'$.toolName',?,'$.output',json(?)) WHERE thread_id='thread-completed' AND ordinal=?`,
+          ).run(toolName, JSON.stringify(output), 1000000 + index);
+          NodeFS.writeFileSync(
+            NodePath.join(dir, "attachments", attachmentId + "." + ext),
+            toolName,
+          );
+        }
+      }
+      if (scenario === "nested") {
+        db.exec(
+          `UPDATE orchestration_v2_projection_turn_items SET type='user_input_request',payload_json=json_set(json_remove(payload_json,'$.messageId','$.text','$.attachments','$.inputIntent','$.createdBy','$.creationSource'),'$.type','user_input_request','$.questions',json('[]'),'$.requestId','q','$.questionAnswer',json_object('requestId','q','answers',json('{}'),'attachmentsByQuestionId',json_object('q',json_set((SELECT json_extract(payload_json,'$.attachments') FROM orchestration_v2_projection_messages WHERE json_array_length(payload_json,'$.attachments')>0 LIMIT 1),'$[0].id','nested')))) WHERE turn_item_id='turn-item:message:fixture-message-4'`,
+        );
+        const folder = NodePath.join(dir, "attachments");
+        NodeFS.copyFileSync(
+          NodePath.join(folder, NodeFS.readdirSync(folder)[0]!),
+          NodePath.join(folder, "nested.png"),
+        );
+      }
+      const media = NodePath.join(dir, "attachments");
+      const jpeg = scenario === "legacy JPEG";
+      if (jpeg) {
+        db.exec(`UPDATE projection_thread_messages SET attachments_json=replace(replace(attachments_json,'pixel.png','photo.jpeg'),'image/png','image/jpeg') WHERE message_id='fixture-message-9';
+        UPDATE orchestration_events SET payload_json=replace(replace(payload_json,'pixel.png','photo.jpeg'),'image/png','image/jpeg') WHERE event_type='thread.message-sent' AND json_extract(payload_json,'$.messageId')='fixture-message-9'`);
+        const image = NodePath.join(media, NodeFS.readdirSync(media)[0]!);
+        NodeFS.renameSync(image, image.replace(/\.png$/, ".jpg"));
+      }
+      db.close();
+      if (fixture === "state-v2.sqlite")
+        killedWriter(
+          NodePath.join(dir, fixture),
+          "UPDATE orchestration_v2_projection_threads SET deleted_at=NULL WHERE thread_id='thread-archived'",
+        );
+      const expectedMedia = treeDigest(media);
+      if (scenario === "t3-code-v1" || scenario === "tools" || jpeg) {
+        const tool = scenario === "tools";
+        const flat = NodeFS.readdirSync(media).find((n) =>
+          n.endsWith(tool ? ".mp4" : jpeg ? ".jpg" : ".png"),
+        )!;
+        const folder = NodePath.join(media, NodePath.parse(flat).name);
+        NodeFS.mkdirSync(folder);
+        NodeFS.renameSync(
+          NodePath.join(media, flat),
+          NodePath.join(folder, tool ? "clip.mp4" : jpeg ? "photo.jpg" : "pixel.png"),
+        );
+      }
+      const before = treeDigest(dir);
+      if (fixture === "state-v2.sqlite") {
+        const original = NodeFS.statfsSync;
+        using _space = vi.spyOn(NodeFS, "statfsSync").mockImplementation((file) => {
+          const info = original(file, { bigint: true });
+          return NodePath.basename(String(file)).startsWith("move-history-")
+            ? { ...info, bavail: 0n }
+            : info;
+        });
+        expect(() => previewHistory(home.userdata, home.t3Home)).toThrow("free space");
+        expect(treeDigest(dir)).toEqual(before);
+      }
+      const scan = previewHistory(home.userdata, home.t3Home);
+      expect(scan).toMatchObject({
+        threads: scenario === "matched streaming" ? 7 : 8,
+        projects: 2,
+      });
+      const staged = yield* stage(home, { historyToken: scan.token });
+      if (scenario === "runless") {
+        const next = yield* Effect.gen(function* () {
+          const positions = yield* Positions.TurnItemPositionStoreV2;
+          return yield* positions.allocate({
+            threadId: ThreadId.make("thread-completed"),
+            turnItemId: TurnItemId.make("later"),
+            runId: null,
+          });
+        }).pipe(
+          Effect.provide(
+            Positions.layer.pipe(
+              Layer.provide(
+                NodeSqliteClient.layer({
+                  filename: NodePath.join(staged.userdataDir, "statev2.sqlite"),
+                }),
+              ),
+            ),
+          ),
+        );
+        expect(next).toBe(3);
+      }
+      expect(treeDigest(dir)).toEqual(before);
+      using copy = new NodeSqlite.DatabaseSync(NodePath.join(staged.userdataDir, "statev2.sqlite"));
+      expect(
+        copy
+          .prepare("SELECT thread_id FROM orchestration_v2_projection_threads ORDER BY thread_id")
+          .all()
+          .map((row) => row.thread_id),
+      ).toEqual([
+        "thread-archived",
+        "thread-beta",
+        "thread-completed",
+        "thread-empty",
+        "thread-failed",
+        "thread-settled",
+        "thread-unsettled",
+        "thread-worktree",
+      ]);
+      expect(
+        copy
+          .prepare(
+            "SELECT thread_id FROM orchestration_v2_projection_threads WHERE archived_at IS NOT NULL",
+          )
+          .get()?.thread_id,
+      ).toBe("thread-archived");
+      if (scenario === "t3-code-v1")
+        expect(
+          copy
+            .prepare(
+              "SELECT title,json_extract(payload_json,'$.title') AS payload FROM orchestration_v2_projection_threads WHERE thread_id IN ('thread-archived','thread-empty') ORDER BY thread_id",
+            )
+            .all(),
+        ).toEqual([
+          { title: "Renamed work", payload: "Renamed work" },
+          { title: "Untitled thread", payload: "Untitled thread" },
+        ]);
+      if (fixture === "t3-code-v1")
+        expect(
+          copy
+            .prepare(
+              "SELECT count(*) n FROM orchestration_v2_projection_threads t JOIN orchestration_v2_projection_provider_threads p ON p.provider_thread_id=t.active_provider_thread_id AND p.thread_id=t.thread_id WHERE json_extract(p.payload_json,'$.nativeThreadRef.nativeId') IS NOT NULL",
+            )
+            .get()?.n,
+        ).toBe(7);
+      if (scenario === "system")
+        expect(
+          copy
+            .prepare(
+              "SELECT type FROM orchestration_v2_projection_turn_items WHERE thread_id='thread-settled' AND type IN ('assistant_message','system_notice','reasoning') ORDER BY ordinal",
+            )
+            .all()
+            .map((r) => r.type),
+        ).toEqual(["assistant_message", "system_notice", "reasoning"]);
+      if (scenario === "provider")
+        expect(
+          copy
+            .prepare(
+              "SELECT active_provider_thread_id AS id FROM orchestration_v2_projection_threads WHERE thread_id='thread-completed'",
+            )
+            .get()?.id,
+        ).toContain("thread-completed");
+      if (scenario === "order")
+        expect(
+          copy
+            .prepare(
+              "SELECT type FROM orchestration_v2_projection_turn_items WHERE thread_id='thread-completed' ORDER BY ordinal LIMIT 1",
+            )
+            .get()?.type,
+        ).toBe("reasoning");
+      if (scenario === "revert" || scenario === "matched streaming") {
+        expect(
+          copy
+            .prepare(
+              "SELECT * FROM orchestration_v2_projection_messages WHERE thread_id='thread-completed'",
+            )
+            .get(),
+        ).toBeUndefined();
+        return;
+      }
+      expect(treeDigest(NodePath.join(staged.userdataDir, "attachments"))).toEqual(expectedMedia);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+  it.effect.each([
+    "unfinished",
+    "unfinished message column",
+    "unfinished message payload",
+    "unfinished assistant streaming",
+    "unfinished assistant status",
+    "unfinished assistant column",
+    "orphan run",
+    "orphan run column",
+    "orphan run payload",
+    "bad cursor",
+    "legacy transfer",
+    "message collision",
+    "stale provider",
+    "unknown item",
+    "unknown field",
+    "owner",
+    "wal",
+    "attachment",
+    "collision",
+    "fork",
+    "missing message",
+    "text",
+    "reasoning",
+    "refs",
+    "archive",
+    "same size",
+    "named change",
+    "named sibling",
+    "named link",
+    "named mismatch",
+    "named extension",
+    "named size",
+    "named directory link",
+    "named hardlink",
+    "named duplicate",
+    "ambiguous source",
+    "shadowed destination",
+    "linked input",
+    "provider link",
+    "fork membership",
+    "provenance",
+  ])("refuses a %s problem without changing either history", (problem) =>
+    Effect.gen(function* () {
+      const home = yield* makeHome((yield* tempRoot).path);
+      const dir = NodePath.join(home.t3Home, "userdata");
+      const fixture =
+        [
+          "unfinished",
+          "bad cursor",
+          "legacy transfer",
+          "missing message",
+          "text",
+          "reasoning",
+          "refs",
+          "archive",
+          "provenance",
+          "ambiguous source",
+          "shadowed destination",
+        ].includes(problem) || problem.startsWith("named ")
+          ? "t3-code-v1"
+          : "t3-code";
+      NodeFS.cpSync(
+        NodePath.join(import.meta.dirname, "../dataImport/testFixtures", fixture),
+        dir,
+        { recursive: true },
+      );
+      const file = NodePath.join(dir, fixture === "t3-code" ? "statev2.sqlite" : "state.sqlite");
+      using db = new NodeSqlite.DatabaseSync(file);
+      db.exec(NodeFS.readFileSync(NodePath.join(dir, "state.sql"), "utf8"));
+      db.exec("PRAGMA journal_mode=WAL;UPDATE projection_projects SET title='Sample'");
+      if (problem === "orphan run" || problem === "orphan run column")
+        db.exec(
+          "UPDATE orchestration_v2_projection_turn_items SET run_id='missing' WHERE thread_id='thread-completed' AND ordinal=1000001",
+        );
+      if (problem === "orphan run" || problem === "orphan run payload")
+        db.exec(
+          "UPDATE orchestration_v2_projection_turn_items SET payload_json=json_set(payload_json,'$.runId','missing') WHERE thread_id='thread-completed' AND ordinal=1000001",
+        );
+      if (problem === "unfinished assistant column")
+        db.exec(
+          "UPDATE orchestration_v2_projection_turn_items SET status='waiting' WHERE thread_id='thread-completed' AND type='assistant_message'",
+        );
+      if (problem === "unfinished assistant status")
+        db.exec(
+          "UPDATE orchestration_v2_projection_turn_items SET payload_json=json_set(payload_json,'$.status','running') WHERE thread_id='thread-completed' AND type='assistant_message'",
+        );
+      if (problem === "unfinished assistant streaming")
+        db.exec(
+          "UPDATE orchestration_v2_projection_turn_items SET payload_json=json_set(payload_json,'$.streaming',json('true')) WHERE thread_id='thread-completed' AND type='assistant_message'",
+        );
+      if (problem === "unfinished message payload")
+        db.exec(
+          "UPDATE orchestration_v2_projection_messages SET payload_json=json_set(payload_json,'$.streaming',json('true')) WHERE thread_id='thread-completed' AND role='assistant'",
+        );
+      if (problem === "unfinished message column")
+        db.exec(
+          "UPDATE orchestration_v2_projection_messages SET streaming=1 WHERE thread_id='thread-completed' AND role='assistant'",
+        );
+      if (problem === "unfinished")
+        db.exec(
+          "UPDATE projection_thread_messages SET is_streaming=1 WHERE thread_id='thread-settled' AND role='assistant';DELETE FROM orchestration_events WHERE sequence=62",
+        );
+      if (problem === "bad cursor")
+        db.exec("UPDATE provider_session_runtime SET resume_cursor_json='{}'");
+      if (problem === "legacy transfer")
+        db.exec(
+          "ALTER TABLE projection_threads ADD COLUMN source_thread_id TEXT; UPDATE projection_threads SET source_thread_id='original'",
+        );
+      if (problem === "stale provider")
+        db.exec(
+          "UPDATE orchestration_v2_projection_threads SET active_provider_thread_id=NULL WHERE thread_id='thread-completed'",
+        );
+      if (problem === "message collision")
+        home.seed(
+          project("p1", "Original") +
+            thread("original", "Original") +
+            `INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,role,streaming,created_at,updated_at,payload_json) VALUES ('fixture-message-4','original','user',0,'${at}','${at}','{}')`,
+        );
+      if (problem === "unknown item")
+        db.exec(
+          "UPDATE orchestration_v2_projection_turn_items SET type='future',payload_json=json_set(payload_json,'$.type','future')",
+        );
+      if (problem === "unknown field")
+        db.exec(
+          "UPDATE orchestration_v2_projection_turn_items SET payload_json=json_set(payload_json,'$.future',42)",
+        );
+      if (problem === "owner")
+        db.exec(
+          "UPDATE orchestration_v2_projection_provider_threads SET payload_json=json_set(payload_json,'$.appThreadId','another')",
+        );
+      if (problem === "missing message")
+        db.exec("DELETE FROM orchestration_events WHERE event_type='thread.message-sent'");
+      if (problem === "text" || problem === "reasoning")
+        db.prepare("UPDATE projection_thread_messages SET text='different' WHERE role=?").run(
+          problem === "text" ? "user" : "reasoning",
+        );
+      if (problem === "archive") db.exec("UPDATE projection_threads SET archived_at=NULL");
+      if (problem === "refs")
+        db.exec("UPDATE projection_thread_messages SET attachments_json='[]'");
+      if (problem === "provenance")
+        db.exec(
+          "UPDATE orchestration_events SET payload_json=json_set(payload_json,'$.forkedFrom.threadId','other') WHERE event_type='thread.created'",
+        );
+      if (problem === "fork membership")
+        db.exec(
+          "ALTER TABLE orchestration_v2_projection_threads ADD COLUMN fork_run_ids_json TEXT;UPDATE orchestration_v2_projection_threads SET fork_run_ids_json='[]' WHERE thread_id='thread-completed'",
+        );
+      if (problem === "provider link") {
+        const providers = NodePath.join(home.userdata, "providers");
+        NodeFS.mkdirSync(providers);
+        NodeFS.symlinkSync(
+          NodePath.join(dir, "attachments"),
+          NodePath.join(providers, "linked"),
+          "junction",
+        );
+      }
+      if (problem === "linked input")
+        NodeFS.symlinkSync(
+          NodePath.join(dir, "attachments"),
+          NodePath.join(home.userdata, "attachments"),
+          "junction",
+        );
+      if (problem === "fork")
+        db.exec(
+          "UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.forkHistoryMaterialized',json('true'))",
+        );
+      const attachments = NodePath.join(dir, "attachments");
+
+      if (problem.startsWith("named ")) {
+        const flat = NodePath.join(attachments, NodeFS.readdirSync(attachments)[0]!);
+        const folder = flat.slice(0, -4);
+        const nested = NodePath.join(folder, "pixel.png");
+        const outside = NodePath.join(dir, "outside");
+        NodeFS.mkdirSync(folder);
+        NodeFS.renameSync(flat, nested);
+        if (problem === "named sibling")
+          NodeFS.writeFileSync(NodePath.join(folder, "other.png"), "other");
+        if (problem === "named duplicate") NodeFS.copyFileSync(nested, flat);
+        if (problem === "named mismatch")
+          NodeFS.renameSync(nested, NodePath.join(folder, "other.png"));
+        if (problem === "named extension") {
+          const name = "pixel.jpg";
+          db.prepare(
+            "UPDATE projection_thread_messages SET attachments_json=json_set(attachments_json,'$[0].name',?) WHERE message_id='fixture-message-9'",
+          ).run(name);
+          NodeFS.renameSync(nested, NodePath.join(folder, name));
+        }
+        if (problem === "named size") NodeFS.appendFileSync(nested, "!");
+        if (problem === "named hardlink") NodeFS.linkSync(nested, outside);
+        if (problem === "named link" || problem === "named directory link") {
+          const path = problem === "named link" ? nested : folder;
+          NodeFS.renameSync(path, outside);
+          NodeFS.symlinkSync(outside, path, problem === "named link" ? "file" : "junction");
+        }
+        if (problem !== "named change") {
+          expect(() => previewHistory(home.userdata, home.t3Home)).toThrow(/attachment/);
+          return;
+        }
+        const token = previewHistory(home.userdata, home.t3Home).token;
+        NodeFS.writeFileSync(nested, Buffer.alloc(NodeFS.statSync(nested).size));
+        expect((yield* Effect.flip(stage(home, { historyToken: token }))).message).toContain(
+          "attachments changed",
+        );
+        return;
+      }
+      if (problem === "ambiguous source" || problem === "shadowed destination") {
+        const folder =
+          problem === "ambiguous source"
+            ? attachments
+            : NodePath.join(home.userdata, "attachments");
+        NodeFS.mkdirSync(folder, { recursive: true });
+        const name = NodeFS.readdirSync(attachments)[0]!;
+        NodeFS.writeFileSync(
+          NodePath.join(folder, name.replace(/\.png$/, ".jpg")),
+          Buffer.alloc(NodeFS.statSync(NodePath.join(attachments, name)).size, 1),
+        );
+        if (problem === "ambiguous source") {
+          const originals = [treeDigest(home.userdata), treeDigest(dir)];
+          expect(() => previewHistory(home.userdata, home.t3Home)).toThrow(/ambiguous attachment/);
+          expect([treeDigest(home.userdata), treeDigest(dir)]).toEqual(originals);
+          return;
+        }
+      }
+      if (problem === "collision")
+        NodeFS.cpSync(attachments, NodePath.join(home.userdata, "attachments"), {
+          recursive: true,
+        });
+      const scan = previewHistory(home.userdata, home.t3Home);
+      expect(scan.threads).toBe(8);
+      if (problem === "collision")
+        NodeFS.writeFileSync(
+          NodePath.join(home.userdata, "attachments", NodeFS.readdirSync(attachments)[0]!),
+          "other",
+        );
+      if (problem === "attachment") NodeFS.renameSync(attachments, attachments + "-missing");
+      if (problem === "same size") {
+        const image = NodePath.join(attachments, NodeFS.readdirSync(attachments)[0]!);
+        NodeFS.writeFileSync(image, Buffer.alloc(NodeFS.statSync(image).size));
+      }
+      if (problem === "wal") db.exec("UPDATE projection_projects SET title='Changed'");
+      const originals = [treeDigest(home.userdata), treeDigest(dir)];
+      const failure = yield* Effect.flip(stage(home, { historyToken: scan.token }));
+      expect(failure.message).toContain("Couldn’t safely include");
+      if (problem === "provider link") expect(failure.message).toContain("providers");
+      if (problem === "fork membership") expect(failure.message).toContain("fork");
+      if (problem.startsWith("orphan run")) expect(failure.message).toContain("run ownership");
+      if (problem.startsWith("unfinished")) expect(failure.message).toContain("unfinished");
+      if (problem === "provenance") expect(failure.message).toContain("legacy fork");
+      if (problem === "unknown item") expect(failure.message).toContain("V2");
+      if (problem === "bad cursor") expect(failure.message).toContain("continuation");
+      expect([treeDigest(home.userdata), treeDigest(dir)]).toEqual(originals);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+  it.effect(
+    "counts neither matching IDs nor deleted destination IDs and keeps inclusion off by default",
+    () =>
+      Effect.gen(function* () {
+        const home = yield* makeHome((yield* tempRoot).path);
+        const dir = NodePath.join(home.t3Home, "userdata");
+        NodeFS.mkdirSync(dir, { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(dir, "settings.json"), "{}");
+        expect(previewHistory(home.userdata, home.t3Home).threads).toBe(0);
+        const file = NodePath.join(dir, "state.sqlite");
+        using db = new NodeSqlite.DatabaseSync(file);
+        db.exec(
+          NodeFS.readFileSync(
+            NodePath.join(import.meta.dirname, "../dataImport/testFixtures/t3-code-v1/state.sql"),
+            "utf8",
+          ),
+        );
+        home.seed(
+          project("p1", "Existing") +
+            thread("thread-completed", "Existing") +
+            thread("thread-beta", "Deleted") +
+            "UPDATE orchestration_v2_projection_threads SET deleted_at='gone' WHERE thread_id='thread-beta'",
+        );
+        const prepare = NodeSqlite.DatabaseSync.prototype.prepare;
+        {
+          using _change = vi
+            .spyOn(NodeSqlite.DatabaseSync.prototype, "prepare")
+            .mockImplementation(function (this: NodeSqlite.DatabaseSync, query: string) {
+              if (query.startsWith("SELECT project_id,workspace_root,deleted_at"))
+                killedWriter(home.dbPath, project("late", "Late"));
+              return prepare.call(this, query);
+            });
+          expect(() => previewHistory(home.userdata, home.t3Home)).toThrow(
+            "Couldn’t safely include",
+          );
+        }
+        expect(previewHistory(home.userdata, home.t3Home)).toMatchObject({
+          threads: 6,
+          projects: 1,
+        });
+        home.seed("DELETE FROM orchestration_v2_projection_threads");
+        const staged = yield* stage(home);
+        using copy = new NodeSqlite.DatabaseSync(
+          NodePath.join(staged.userdataDir, "statev2.sqlite"),
+        );
+        expect(
+          copy.prepare("SELECT count(*) AS n FROM orchestration_v2_projection_threads").get()?.n,
+        ).toBe(0);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+  it.effect("counts archived conversations and only user-initiated runs in retained projects", () =>
+    Effect.gen(function* () {
+      const home = yield* makeHome((yield* tempRoot).path);
+      expect(desktopHistory(home.userdata)).toBeUndefined();
+      home.seed(
+        project("p1", "Sample") +
+          thread("t1", "Archive") +
+          thread("t2", "Fork", { lineage: { relationshipToParent: "fork" }, delegatedFrom: null }) +
+          thread("side", "Side", { lineage: { sideChat: true } }) +
+          thread("sub", "Subagent", { lineage: { relationshipToParent: "subagent" } }) +
+          thread("task", "Task", {
+            delegatedFrom: { environmentId: "other", threadId: "parent", title: "Task" },
+          }) +
+          run("r1", "t1", "completed") +
+          `
+        UPDATE orchestration_v2_projection_threads SET archived_at='${at}';
+        INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json)
+        VALUES ('m1','t1','r1','user',0,'${at}','${at}','{"createdBy":"user","creationSource":"mobile"}');`,
+      );
+      const totals = { projects: 1, threads: 2, turns: 1, first: at, legacy: 0 };
+      expect(desktopHistory(home.userdata)).toEqual(totals);
+      home.seed(
+        "UPDATE orchestration_v2_projection_threads SET deleted_at='gone' WHERE thread_id='t2'",
+      );
+      expect(desktopHistory(home.userdata)).toEqual({ ...totals, threads: 1 });
+      for (const patch of [
+        { scheduledTaskId: "s" },
+        { createdBy: "agent" },
+        { creationSource: "server" },
+        { idleCompaction: {} },
+      ]) {
+        home.seed(
+          `UPDATE orchestration_v2_projection_messages SET payload_json='${json({ createdBy: "user", creationSource: "web", ...patch })}'`,
+        );
+        expect(desktopHistory(home.userdata)).toBeUndefined();
+      }
+      home.seed(`UPDATE orchestration_v2_projection_messages SET payload_json='{"createdBy":"user","creationSource":"web"}';
+        UPDATE projection_projects SET deleted_at='gone';`);
+      expect(desktopHistory(home.userdata)).toBeUndefined();
+      home.seed("DROP TABLE orchestration_v2_projection_messages");
+      expect(desktopHistory(home.userdata)).toBeUndefined();
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("excludes guest posts and cancelled queue entries while retaining started turns", () =>
+    Effect.gen(function* () {
+      const home = yield* makeHome((yield* tempRoot).path);
+      home.seed(
+        project("p1", "Sample") +
+          thread("t1", "Sample") +
+          run("r1", "t1", "cancelled") +
+          `
+        INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json)
+        VALUES ('m1','t1','r1','user',0,'${at}','${at}','{"createdBy":"user","creationSource":"web"}');`,
+      );
+      expect(desktopHistory(home.userdata)).toBeUndefined();
+      home.seed(
+        `UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.startedAt','${at}')`,
+      );
+      expect(desktopHistory(home.userdata)).toMatchObject({ turns: 1 });
+      home.seed(
+        `UPDATE orchestration_v2_projection_messages SET payload_json=json_set(payload_json,'$.context.guest.guestMessageId','guest')`,
+      );
+      expect(desktopHistory(home.userdata)).toBeUndefined();
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each([
+    { origin: { historyOrigin: "v1_import" }, source: "server" },
+    {
+      origin: { forkHistoryMaterialized: true, lineage: { relationshipToParent: "fork" } },
+      source: "web",
+    },
+  ])("keeps imported $source history out of personal totals", ({ origin, source }) =>
+    Effect.gen(function* () {
+      const home = yield* makeHome((yield* tempRoot).path);
+      home.seed(
+        project("p1", "Sample") +
+          thread("t1", "Imported", origin) +
+          `
+        INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json)
+        VALUES ('old','t1',NULL,'user',0,'2024-01-01','2024-01-01','{"createdBy":"user","creationSource":"${source}","legacyTurnId":"old"}');`,
+      );
+      expect(desktopHistory(home.userdata)).toEqual({
+        projects: 1,
+        threads: 1,
+        turns: 0,
+        first: null,
+        legacy: 1,
+      });
+      home.seed(
+        run("r1", "t1", "completed") +
+          `
+        INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json)
+        VALUES ('m1','t1','r1','user',0,'${at}','${at}','{"createdBy":"user","creationSource":"web"}');`,
+      );
+      expect(desktopHistory(home.userdata)).toEqual({
+        projects: 1,
+        threads: 1,
+        turns: 1,
+        first: null,
+        legacy: 1,
+      });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("counts the human follow-up in a delegated thread, not the agent’s opening run", () =>
+    Effect.gen(function* () {
+      const home = yield* makeHome((yield* tempRoot).path);
+      home.seed(
+        project("p1", "Sample") +
+          thread("parent", "Parent") +
+          thread("t1", "Delegate", {
+            lineage: {
+              parentThreadId: "parent",
+              relationshipToParent: "subagent",
+              rootThreadId: "parent",
+            },
+          }) +
+          run("r1", "t1", "completed") +
+          `
+        UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.delegatedTaskId','task1');
+        INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,status,requested_at,payload_json)
+        VALUES ('r2','t1',2,'codex','completed','${at}','{"delegatedTaskId":"task2","userMessageId":"m2"}');
+        INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json)
+        VALUES ('m1','t1','r1','user',0,'${at}','${at}','{"createdBy":"agent","creationSource":"mcp"}'),
+               ('m2','t1','r2','user',0,'${at}','${at}','{"createdBy":"user","creationSource":"mobile"}');`,
+      );
+      expect(desktopHistory(home.userdata)).toEqual({
+        projects: 1,
+        threads: 1,
+        turns: 1,
+        first: at,
+        legacy: 0,
+      });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("requires a saved project before offering a preview move", () =>
+    Effect.gen(function* () {
+      const root = yield* tempRoot;
+      const home = yield* makeHome(root.path);
+      home.writeSettings({});
+      expect(desktopMoveReadiness(home.userdata)).toBe("empty");
+      home.seed(project("p1", "Sample"));
+      expect(desktopMoveReadiness(home.userdata)).toBe("ready");
+      yield* stage(home);
+      home.seed("UPDATE projection_projects SET deleted_at = '2026-01-01'");
+      expect(desktopMoveReadiness(home.userdata)).toBe("empty");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect(
     "stages a converted home with settings, secrets and files, leaving styal untouched",
     () =>
@@ -541,7 +1302,15 @@ describe("stageMoveToT3", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.effect.each([
+  it.effect.each<{
+    name: string;
+    seed?: string;
+    settings?: (home: Home) => unknown;
+    step: string;
+    label: string;
+    notAdvised?: string;
+    needsStartup?: boolean;
+  }>([
     {
       name: "invalid default runtime mode",
       settings: () => ({ projectSettingsFolded: true, defaultRuntimeMode: "not-a-mode" }),
@@ -684,6 +1453,7 @@ describe("stageMoveToT3", () => {
     },
     {
       name: "unfinished history import",
+      needsStartup: true,
       seed: `INSERT INTO projection_threads(thread_id,project_id,title,created_at,updated_at)
         VALUES ('v1','p1','Busy thread','${at}','${at}');`,
       step: "convert",
@@ -698,6 +1468,7 @@ describe("stageMoveToT3", () => {
     },
     {
       name: "migration ledger missing an id",
+      needsStartup: true,
       seed: "DELETE FROM effect_sql_migrations WHERE migration_id=86;",
       step: "history",
       label: "Migration ledger effect_sql_migrations at ids 86",
@@ -712,18 +1483,22 @@ describe("stageMoveToT3", () => {
     },
     {
       name: "later old-history pass not finished",
+      needsStartup: true,
       seed: "DELETE FROM orchestration_v2_projection_metadata WHERE projection_name='legacy-tool-items-rederived';",
       step: "history",
       label: "Unfinished history pass: legacy-tool-items-rederived",
     },
     {
       name: "old-history fence still pending",
+      needsStartup: true,
       seed: marker("legacy-plans-reasoning-fence-pending"),
       step: "history",
       label: "Unfinished history pass: legacy-plans-reasoning-fence-pending",
     },
     {
       name: "settings file not yet folded",
+      seed: "UPDATE projection_projects SET auto_pull = 1;",
+      needsStartup: true,
       settings: () => ({}),
       step: "settings",
       label: "styal has not yet moved project defaults into its settings",
@@ -750,12 +1525,13 @@ describe("stageMoveToT3", () => {
     },
   ])(
     "refuses a $name and writes a value-free report",
-    ({ seed, settings, step, label, notAdvised }) =>
+    ({ seed, settings, step, label, notAdvised, needsStartup }) =>
       Effect.gen(function* () {
         const root = yield* tempRoot;
         const home = yield* makeHome(root.path);
         home.seed(project("p1", "Fixture project") + (seed ?? ""));
         if (settings) home.writeSettings(settings(home));
+        expect(desktopMoveReadiness(home.userdata)).toBe(needsStartup ? "upgrade" : "ready");
         const before = treeDigest(home.styalHome);
 
         const error = yield* refusal(stage(home));
@@ -932,6 +1708,19 @@ describe("stageMoveToT3", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("refuses a new WAL between discovery and copying", () =>
+    Effect.gen(function* () {
+      const home = yield* makeHome((yield* tempRoot).path);
+      const error = yield* refusal(
+        stage(home, {
+          log: (line) => {
+            if (line.startsWith("Staging in")) killedWriter(home.dbPath, project("late", "Late"));
+          },
+        }),
+      );
+      expect(error.detail).toContain("changed while it was copied");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
   it.effect("keeps committed rows that exist only in the WAL of a killed server", () =>
     Effect.gen(function* () {
       const root = yield* tempRoot;
@@ -1002,6 +1791,15 @@ describe("stageMoveToT3", () => {
 
       NodeFS.rmSync(stageDir(home), { recursive: true });
       yield* stage(home, { allowSettleScripts: true });
+      NodeFS.rmSync(stageDir(home), { recursive: true });
+      home.writeSettings({
+        projectSettingsFolded: true,
+        defaultProjectScripts: [clean],
+        projectSettingsOverrides: {
+          p1: { defaultProjectScripts: [{ ...clean, runOnSettle: false }] },
+        },
+      });
+      yield* stage(home);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 

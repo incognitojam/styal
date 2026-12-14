@@ -6,6 +6,7 @@ import * as Schema from "effect/Schema";
 
 import * as Electron from "electron";
 
+import { moveMenuLabel } from "../app/DesktopMoveToT3.ts";
 import { makeComponentLogger } from "../app/DesktopObservability.ts";
 import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import * as ElectronMenu from "../electron/ElectronMenu.ts";
@@ -28,7 +29,7 @@ export class DesktopApplicationMenuActionError extends Schema.TaggedError<Deskto
 export class DesktopApplicationMenu extends Context.Service<
   DesktopApplicationMenu,
   {
-    readonly configure: Effect.Effect<void>;
+    readonly configure: (restartForMove?: () => void) => Effect.Effect<void>;
   }
 >()("@t3tools/desktop/window/DesktopApplicationMenu") {}
 
@@ -135,7 +136,7 @@ export const make = Effect.gen(function* () {
     );
   };
 
-  const configure = Effect.gen(function* () {
+  const configure = Effect.fn("desktop.menu.configure")(function* (restartForMove?: () => void) {
     const checkForUpdatesClick = () => {
       runMenuEffect("check-for-updates", handleCheckForUpdatesMenuClick);
     };
@@ -320,6 +321,7 @@ export const make = Effect.gen(function* () {
       {
         role: "help",
         submenu: [
+          ...(restartForMove ? [{ label: moveMenuLabel, click: restartForMove }] : []),
           {
             label: "Keyboard Shortcuts",
             click: shortcutsOverviewClick,
@@ -333,7 +335,7 @@ export const make = Effect.gen(function* () {
     );
 
     yield* electronMenu.setApplicationMenu(template);
-  }).pipe(Effect.withSpan("desktop.menu.configure"));
+  });
 
   return DesktopApplicationMenu.of({
     configure,

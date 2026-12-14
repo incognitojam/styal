@@ -15,6 +15,7 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as TestClock from "effect/testing/TestClock";
 import * as TestConsole from "effect/testing/TestConsole";
 import { expect } from "vite-plus/test";
 
@@ -24,6 +25,7 @@ import { copyFileBytesPromise } from "../fileCopy.ts";
 import * as NodeServices from "../nodeServices.ts";
 import { STOCK_ENGINE_VERSION } from "./engine.ts";
 import { STAGE_COMPLETE_FILE } from "./firstBoot.ts";
+import { historySource } from "./includeHistory.ts";
 import { MOVED_MARKER_FILE } from "./marker.ts";
 import { JOURNAL_FILE, type MoveStep } from "./switch.ts";
 
@@ -60,8 +62,8 @@ const stageInto = (
        CREATE TABLE projection_projects (project_id TEXT);
        INSERT INTO projection_projects VALUES ('p');
        ${threadsTable(2)}
-       CREATE TABLE orchestration_v2_projection_messages (message_id TEXT);
-       INSERT INTO orchestration_v2_projection_messages VALUES ('m1'), ('m2'), ('m3');
+       CREATE TABLE orchestration_v2_projection_messages (message_id TEXT, text TEXT DEFAULT 'first');
+       INSERT INTO orchestration_v2_projection_messages(message_id) VALUES ('m1'), ('m2'), ('m3');
        CREATE TABLE orchestration_v2_projection_turn_items (turn_item_id TEXT);
        INSERT INTO orchestration_v2_projection_turn_items VALUES ('i1'), ('i2'), ('i3'), ('i4');`,
     );
@@ -155,10 +157,14 @@ const move = (
   homes: Homes,
   service: Service,
   options: {
+    readonly historyToken?: string;
     readonly undo?: boolean;
+    readonly desktopMove?: boolean;
     readonly setAsideT3Data?: boolean;
     /** Stops the run after this step as a kill would: no rollback, only open files close. */
     readonly killAfter?: MoveStep;
+    readonly duringPrepare?: () => void;
+    readonly afterSetAside?: () => void;
     readonly stage?: (stageDir: string) => Effect.Effect<void>;
     readonly environment?: Record<string, string>;
     readonly t3Home?: string;
@@ -167,10 +173,21 @@ const move = (
   runMoveToT3({
     baseDir: Option.some(homes.styalHome),
     t3Home: Option.fromNullishOr(options.t3Home),
+    ...(options.historyToken ? { historyToken: options.historyToken } : {}),
     undo: options.undo ?? false,
+    desktopMove: options.desktopMove ?? false,
     setAsideT3Data: options.setAsideT3Data ?? false,
-    prepare: () => Effect.succeed(options.stage ?? ((stageDir) => stageInto(stageDir))),
-    step: (step) => (step === options.killAfter ? Effect.interrupt : Effect.void),
+    prepare: () =>
+      Effect.sync(() => {
+        options.duringPrepare?.();
+        return options.stage ?? ((stageDir: string) => stageInto(stageDir));
+      }),
+    step: (step) =>
+      step === options.killAfter
+        ? Effect.interrupt
+        : step === "set-aside" && options.afterSetAside
+          ? Effect.sync(options.afterSetAside)
+          : Effect.void,
   }).pipe(
     Effect.provide(service.layer),
     Effect.provideService(HostProcess.HomeDirectory, homes.root),
@@ -270,12 +287,242 @@ describe("runMoveToT3", () => {
       const homes = yield* makeHomes();
       const service = fakeService(false);
       const before = snapshot(homes);
-      expect(failure(yield* move(homes, service))).toBe("");
+      expect(failure(yield* move(homes, service, { desktopMove: true }))).toBe("");
       expectMoved(homes, before);
       expect(journalOf(homes)?.folders.original).toBeNull();
       expect(failure(yield* move(homes, service, { undo: true }))).toBe("");
       expect(snapshot(homes)).toEqual(before);
       expect(service.state).toEqual({ on: false, calls: [] });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "restores service and clears the marker if included T3 data changes during verification",
+    () =>
+      Effect.gen(function* () {
+        const homes = yield* makeHomes(2);
+        const service = fakeService();
+        const info = historySource(homes.dest)!;
+        const result = yield* move(homes, service, {
+          desktopMove: true,
+          setAsideT3Data: true,
+          historyToken: info.stamp,
+          stage: (dir) =>
+            Effect.gen(function* () {
+              yield* stageInto(dir);
+              writeDb(
+                info.file,
+                "INSERT INTO orchestration_v2_projection_threads VALUES ('late',NULL)",
+              );
+            }),
+        });
+        expect(failure(result)).toContain("Couldn’t safely include");
+        expect(service.state.calls).toEqual(["suspend", "resume"]);
+        expect(journalOf(homes)).toBeUndefined();
+        expect(marked(homes)).toBe(false);
+        using db = new NodeSqlite.DatabaseSync(info.file, { readOnly: true });
+        expect(
+          db
+            .prepare(
+              "SELECT thread_id FROM orchestration_v2_projection_threads WHERE thread_id='late'",
+            )
+            .get()?.thread_id,
+        ).toBe("late");
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+  it.effect.each(["database", "wal"])("rolls back a live %s change between renames", (problem) =>
+    Effect.gen(function* () {
+      const homes = yield* makeHomes(1);
+      const before = snapshot(homes);
+      const service = fakeService();
+      using handles = new DisposableStack();
+      const result = yield* move(homes, service, {
+        setAsideT3Data: true,
+        stage: (dir) =>
+          Effect.gen(function* () {
+            yield* stageInto(dir);
+            if (problem === "wal")
+              writeDb(NodePath.join(dir, "userdata", "statev2.sqlite"), "PRAGMA journal_mode=WAL");
+          }),
+        afterSetAside: () => {
+          const db = NodePath.join(stageDirOf(homes), "userdata", "statev2.sqlite");
+          const edit =
+            "UPDATE orchestration_v2_projection_messages SET text='other' WHERE message_id='m1'";
+          if (problem === "database") writeDb(db, edit);
+          else {
+            const main = NodeFS.readFileSync(db);
+            const writer = handles.use(new NodeSqlite.DatabaseSync(db));
+            writer.exec(edit);
+            expect(NodeFS.statSync(db + "-wal").size).toBeGreaterThan(0);
+            expect(NodeFS.readFileSync(db)).toEqual(main);
+          }
+        },
+      });
+      expect(failure(result)).toContain("cannot be switched in");
+      expect(service.state.calls).toEqual(["suspend", "resume"]);
+      expectAsBefore(homes, before, service);
+      expect(marked(homes)).toBe(false);
+      expect(journalOf(homes)).toBeUndefined();
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+  const interruptedCases = [
+    "database",
+    "wal",
+    "old journal",
+    "source",
+    "staged",
+    "nested edit",
+    "nested extra",
+    "nested unchanged",
+    "shadow",
+    "missing",
+    "restart",
+    "unchanged",
+    "before",
+  ] as const;
+  it.effect.each(interruptedCases)(
+    "rechecks the staged database, included attachments and locks across renames (%s)",
+    (problem) =>
+      Effect.gen(function* () {
+        const homes = yield* makeHomes(1);
+        const service = fakeService();
+        const makeFile = (folder: string) => {
+          const dir = NodePath.join(folder, "attachments");
+          NodeFS.mkdirSync(dir);
+          NodeFS.writeFileSync(NodePath.join(dir, "image.png"), "original");
+        };
+        makeFile(homes.dest);
+        const hash = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
+        const nested = problem.startsWith("nested ");
+        const source = nested ? "image/pixel.png" : "image.png";
+        if (nested) {
+          const media = NodePath.join(homes.dest, "attachments");
+          NodeFS.mkdirSync(NodePath.join(media, "image"));
+          NodeFS.renameSync(NodePath.join(media, "image.png"), NodePath.join(media, source));
+        }
+        const manifest = JSON.stringify([
+          ["image.png", hash("original"), ...(nested ? ["pixel.png"] : [])],
+        ]);
+        const token = historySource(homes.dest)!.stamp + "0".repeat(64) + hash(manifest);
+        const interrupted = yield* move(homes, service, {
+          setAsideT3Data: true,
+          historyToken: token,
+          ...(problem === "before" ? {} : { killAfter: "set-aside" as const }),
+          stage: (dir) =>
+            Effect.gen(function* () {
+              yield* stageInto(dir);
+              makeFile(NodePath.join(dir, "userdata"));
+              NodeFS.writeFileSync(NodePath.join(dir, "included-files.json"), manifest);
+              if (problem === "before")
+                NodeFS.writeFileSync(
+                  NodePath.join(dir, "userdata", "attachments", "image.png"),
+                  "modified",
+                );
+            }),
+        });
+        expect(Exit.isFailure(interrupted)).toBe(true);
+        if (problem !== "before") {
+          const journal = journalOf(homes);
+          const database = NodePath.join(journal.stageDir, "userdata", "statev2.sqlite");
+          const edit =
+            "UPDATE orchestration_v2_projection_messages SET text='other' WHERE message_id='m1'";
+          if (problem === "database") writeDb(database, edit);
+          if (problem === "old journal") {
+            delete journal.stagedDatabaseSha256;
+            NodeFS.writeFileSync(
+              NodePath.join(homes.styalHome, JOURNAL_FILE),
+              JSON.stringify(journal),
+            );
+          }
+          using writer = problem === "wal" ? new NodeSqlite.DatabaseSync(database) : undefined;
+          writer?.exec("PRAGMA journal_mode=WAL;" + edit);
+          const file = NodePath.join(
+            problem === "source"
+              ? journal.folders.setAside
+              : NodePath.join(journal.stageDir, "userdata"),
+            "attachments",
+            "image.png",
+          );
+          if (problem === "nested edit" || problem === "nested extra")
+            NodeFS.writeFileSync(
+              NodePath.join(
+                journal.folders.setAside,
+                "attachments",
+                problem === "nested edit" ? source : "image/other.png",
+              ),
+              "modified",
+            );
+          if (problem === "shadow")
+            NodeFS.writeFileSync(NodePath.join(NodePath.dirname(file), "image.jpg"), "modified");
+          if (problem === "missing") NodeFS.unlinkSync(file);
+          if (problem === "source" || problem === "staged") NodeFS.writeFileSync(file, "modified");
+          if (problem === "restart") {
+            using lock = new NodeSqlite.DatabaseSync(
+              NodePath.join(journal.folders.setAside, "server-owner.sqlite"),
+            );
+            lock.exec("BEGIN EXCLUSIVE");
+            expect(failure(yield* move(homes, service))).toContain("T3 Code is running");
+          }
+          const result = yield* move(homes, service, { undo: problem === "restart" });
+          if (
+            problem === "unchanged" ||
+            problem === "nested unchanged" ||
+            problem === "old journal"
+          ) {
+            expect(failure(result)).toBe("");
+            expect(marked(homes)).toBe(true);
+            return;
+          }
+          if (problem === "restart") expect(failure(result)).toBe("");
+          else if (problem === "database" || problem === "wal")
+            expect(failure(result)).toContain("cannot be switched in");
+          else expect(failure(result)).toContain("safely include");
+        }
+        expect(service.state.calls).toEqual(["suspend", "resume"]);
+        expect(marked(homes)).toBe(false);
+        expect(journalOf(homes)).toBeUndefined();
+        expect(NodeFS.readFileSync(NodePath.join(homes.dest, "attachments", source), "utf8")).toBe(
+          problem === "source" || problem === "nested edit" ? "modified" : "original",
+        );
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+  it.effect("requires desktop consent for zero-thread data at preflight and after staging", () =>
+    Effect.gen(function* () {
+      const homes = yield* makeHomes();
+      const service = fakeService();
+      NodeFS.mkdirSync(homes.dest);
+      const settings = NodePath.join(homes.dest, "settings.json");
+      const late = yield* move(homes, service, {
+        desktopMove: true,
+        stage: (dir) =>
+          Effect.gen(function* () {
+            yield* stageInto(dir);
+            NodeFS.writeFileSync(settings, '{"theme":"dark"}');
+          }),
+      });
+      expect(failure(late)).toContain("T3 Code");
+      expect(NodeFS.readFileSync(settings, "utf8")).toBe('{"theme":"dark"}');
+      expect(service.state.calls).toEqual(["suspend", "resume"]);
+      expect(journalOf(homes)).toBeUndefined();
+      expect(marked(homes)).toBe(false);
+
+      NodeFS.unlinkSync(settings);
+      writeDb(
+        NodePath.join(homes.dest, "statev2.sqlite"),
+        threadsTable(0) +
+          "CREATE TABLE projection_projects (project_id TEXT); INSERT INTO projection_projects VALUES ('p');",
+      );
+      const before = snapshot(homes);
+      expect(failure(yield* move(homes, service, { desktopMove: true }))).toContain("T3 Code");
+      expectAsBefore(homes, before, service);
+      expect(service.state.calls).toEqual(["suspend", "resume"]);
+      yield* TestClock.adjust("1 second");
+      expect(
+        failure(yield* move(homes, service, { desktopMove: true, setAsideT3Data: true })),
+      ).toBe("");
+      expectMoved(homes, before);
+      expect(failure(yield* move(homes, service, { undo: true, desktopMove: true }))).toBe("");
+      expectAsBefore(homes, before, service);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
@@ -360,14 +607,23 @@ describe("runMoveToT3", () => {
       const homes = yield* makeHomes(0);
       const service = fakeService();
       NodeFS.mkdirSync(NodePath.join(homes.styalHome, "runtime"));
-      NodeFS.writeFileSync(
-        NodePath.join(homes.styalHome, "runtime", "service-state.json"),
-        JSON.stringify({ activeVersion: "1.0.0", update: { status: "pending" } }),
-      );
+      const statePath = NodePath.join(homes.styalHome, "runtime", "service-state.json");
+      const startTrial = () =>
+        NodeFS.writeFileSync(
+          statePath,
+          JSON.stringify({ activeVersion: "1.0.0", update: { status: "pending" } }),
+        );
+      startTrial();
       const before = snapshot(homes);
       expect(failure(yield* move(homes, service))).toContain("puts back an older copy");
       expectAsBefore(homes, before, service);
       expect(service.state.calls).toEqual([]);
+
+      NodeFS.unlinkSync(statePath);
+      const late = yield* move(homes, service, { duringPrepare: startTrial });
+      expect(failure(late)).toContain("puts back an older copy");
+      expectAsBefore(homes, before, service);
+      expect(service.state.calls).toEqual(["suspend", "resume"]);
       expect(NodeFS.readdirSync(NodePath.join(homes.t3Home, ".styal-move"))).toEqual([
         "mover.lock",
       ]);
@@ -418,6 +674,10 @@ describe("runMoveToT3", () => {
           if (killAfter === "moved-in") {
             const work = NodePath.join(homes.dest, "new-work.txt");
             NodeFS.writeFileSync(work, "new work");
+            writeDb(
+              NodePath.join(homes.dest, "statev2.sqlite"),
+              "UPDATE orchestration_v2_projection_messages SET text='new work'",
+            );
             const lock = new NodeSqlite.DatabaseSync(
               NodePath.join(homes.styalHome, "userdata", "server-owner.sqlite"),
             );
@@ -431,7 +691,10 @@ describe("runMoveToT3", () => {
             expect(NodeFS.readFileSync(work, "utf8")).toBe("new work");
           }
           if (recovery === "undo") {
+            const saved = NodePath.join(journalOf(homes).stageDir, "userdata");
             expect(failure(yield* move(homes, service, { undo: true }))).toBe("");
+            const output = (yield* TestConsole.logLines).join("\n");
+            expect(output.includes(saved)).toBe(killAfter === "moved-in");
             expectAsBefore(homes, before, service);
             continue;
           }
@@ -442,6 +705,16 @@ describe("runMoveToT3", () => {
             continue;
           }
           expectMoved(homes, before);
+          if (killAfter === "moved-in") {
+            using installed = new NodeSqlite.DatabaseSync(
+              NodePath.join(homes.dest, "statev2.sqlite"),
+              { readOnly: true },
+            );
+            expect(
+              installed.prepare("SELECT text FROM orchestration_v2_projection_messages").get()
+                ?.text,
+            ).toBe("new work");
+          }
           expect(service.state.on).toBe(false);
           expect(failure(yield* move(homes, service, { undo: true }))).toBe("");
           expectAsBefore(homes, before, service);
@@ -560,6 +833,9 @@ describe("runMoveToT3", () => {
       expectAsBefore(homes, before, service);
       expect(NodeFS.existsSync(NodePath.join(stageDir, "userdata", "statev2.sqlite"))).toBe(true);
       expect(NodeFS.existsSync(NodePath.join(stageDir, "returned-from-t3.json"))).toBe(true);
+      expect((yield* TestConsole.logLines).join("\n")).toContain(
+        NodePath.join(stageDir, "userdata"),
+      );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 

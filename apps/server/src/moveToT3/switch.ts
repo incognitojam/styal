@@ -19,6 +19,7 @@ import { replaceFileDurably, syncDirectory } from "../serviceLauncher.ts";
 import { STOCK_ENGINE_VERSION } from "./engine.ts";
 import { STAGE_COMPLETE_FILE } from "./firstBoot.ts";
 import { MOVED_MARKER_FILE, MovedMarker } from "./marker.ts";
+import { fileHash, verifyIncludedFiles, historyRefusal } from "./includeHistory.ts";
 import { MoveToT3Refusal } from "./refusal.ts";
 
 /** In the styal home from before styal is stopped until the move or its undo has finished. */
@@ -31,6 +32,8 @@ export const JOURNAL_FILE = "move-to-t3-journal.json";
  * - `undoing`: the renames back are under way.
  */
 export const Journal = Schema.Struct({
+  historyStamp: Schema.optional(Schema.String),
+  stagedDatabaseSha256: Schema.optional(Schema.String),
   phase: Schema.Literals(["stopping", "switching", "moved", "undoing"]),
   t3Home: Schema.String,
   stageDir: Schema.String,
@@ -292,13 +295,27 @@ const existingT3Data = (userdata: string): ExistingT3Data | undefined => {
 };
 
 /**
- * Refuses unless setting `userdata` aside was confirmed or loses no threads. Says what is there.
+ * Desktop requires consent for any saved data. The CLI requires it for threads or uncertain history.
  */
 export const checkExistingT3Data = Effect.fn("moveToT3.checkExistingT3Data")(function* (
   t3Home: string,
   confirmed: boolean,
+  desktopMove = false,
 ) {
   const userdata = NodePath.join(t3Home, "userdata");
+  if (desktopMove) {
+    const occupied = yield* attempt(
+      "checking T3 Code’s data folder",
+      () => identity(userdata) !== undefined && NodeFS.readdirSync(userdata).length > 0,
+    );
+    if (!occupied) return undefined;
+    if (!confirmed)
+      return yield* refuse(
+        "T3 Code data appeared after the move window opened. Your T3 Code folder is still in place. Quit T3 Code, reopen styal and choose Move now to review the data before setting it aside.",
+        ["Desktop move needs confirmation to set aside T3 Code data"],
+      );
+  }
+  if (desktopMove) return "saved app data";
   const existing = yield* attempt("reading T3 Code's existing data", () =>
     existingT3Data(userdata),
   );
@@ -313,10 +330,36 @@ export const checkExistingT3Data = Effect.fn("moveToT3.checkExistingT3Data")(fun
           : undefined;
   if (holds !== undefined && !confirmed)
     return yield* refuse(
-      `T3 Code already has ${holds} in ${userdata}. The move does not merge: it renames that folder aside, keeps it, and Undo brings it back. To keep using those threads in T3 Code instead, first bring them into styal with Settings → Import data. Rerun with --set-aside-t3-data to set them aside. Nothing changed.`,
+      `T3 Code already has ${holds} in ${userdata}. T3 Code will show styal’s threads and settings instead. Undo restores the previous app data folder. The two histories stay separate. Rerun with --set-aside-t3-data to set them aside. Nothing changed.`,
       ["T3 Code already has threads; setting them aside was not confirmed"],
     );
   return holds ?? "no threads";
+});
+
+function hasDatabaseJournal(dbPath: string) {
+  const wal = NodeFS.lstatSync(dbPath + "-wal", { throwIfNoEntry: false });
+  return (
+    NodeFS.lstatSync(dbPath + "-journal", { throwIfNoEntry: false }) !== undefined ||
+    (wal !== undefined && (!wal.isFile() || wal.size > 0))
+  );
+}
+
+const databaseChanged = () =>
+  refuse(
+    "The staging folder cannot be switched in because its database changed after verification.",
+    ["Stage not verified: database digest or journal changed"],
+  );
+
+const checkInstall = Effect.fn("moveToT3.checkInstall")(function* (journal: Journal) {
+  const dbPath = NodePath.join(journal.stageDir, "userdata", "statev2.sqlite");
+  const valid = yield* attempt(
+    "checking the closed staging database",
+    () =>
+      !hasDatabaseJournal(dbPath) &&
+      fileHash(dbPath) === journal.stagedDatabaseSha256 &&
+      !hasDatabaseJournal(dbPath),
+  );
+  if (!valid) return yield* databaseChanged();
 });
 
 /** Verifies the staging folder's completion marker against the staged database. */
@@ -336,12 +379,9 @@ export const verifyStage = Effect.fn("moveToT3.verifyStage")(function* (stageDir
     return yield* notVerified(`it was checked with T3 Code ${marker.value.engine}`);
   const dbPath = NodePath.join(stageDir, "userdata", "statev2.sqlite");
   const found = yield* attempt("reading the staged database", () => {
-    if (!NodeFS.statSync(dbPath, { throwIfNoEntry: false })?.isFile()) return undefined;
-    if (
-      NodeFS.existsSync(`${dbPath}-journal`) ||
-      (NodeFS.statSync(`${dbPath}-wal`, { throwIfNoEntry: false })?.size ?? 0) > 0
-    )
-      return "open";
+    const file = NodeFS.lstatSync(dbPath, { throwIfNoEntry: false });
+    if (!file?.isFile() || file.nlink !== 1) return undefined;
+    if (hasDatabaseJournal(dbPath)) return "open";
     // Read-write so closing removes the WAL and index files a reader leaves; nothing is written.
     const db = new NodeSqlite.DatabaseSync(dbPath);
     try {
@@ -366,7 +406,11 @@ export const verifyStage = Effect.fn("moveToT3.verifyStage")(function* (stageDir
     Object.entries(marker.value.counts).some(([name, n]) => found.counts[name] !== n)
   )
     return yield* notVerified("its database changed after it was checked");
-  return marker.value;
+  // Hash only after closing SQLite. A recovery must never open or hash an installed home.
+  const digest = yield* attempt("checking the closed staging database", () => fileHash(dbPath));
+  if (yield* attempt("checking the staging journal", () => hasDatabaseJournal(dbPath)))
+    return yield* notVerified("its database was opened after it was checked");
+  return digest;
 });
 
 /**
@@ -377,25 +421,29 @@ const renameFolder = Effect.fn("moveToT3.renameFolder")(function* (
   from: string,
   to: string,
   platform: NodeJS.Platform,
+  beforeRename: Effect.Effect<void, MoveToT3Refusal> = Effect.void,
 ) {
   const fs = yield* FileSystem.FileSystem;
-  yield* fs.rename(from, to).pipe(
+  yield* Effect.andThen(beforeRename, fs.rename(from, to)).pipe(
     Effect.retry({
       times: 50,
       schedule: Schedule.spaced("200 millis"),
-      while: (error) => platform === "win32" && isWindowsRenameLock(error),
+      while: (error) =>
+        error._tag !== "MoveToT3Refusal" && platform === "win32" && isWindowsRenameLock(error),
     }),
     Effect.mapError((error) =>
-      refuse(
-        platform === "win32" && isWindowsRenameLock(error)
-          ? `Windows kept a file inside ${from} open, so it could not be renamed. This is usually antivirus, the search indexer or a program still closing. Wait a minute, then retry.`
-          : `Could not rename ${from} to ${to} (${error.message}).`,
-        [
-          platform === "win32" && isWindowsRenameLock(error)
-            ? "Switch: rename blocked by an open file"
-            : "Switch: rename failed",
-        ],
-      ),
+      error._tag === "MoveToT3Refusal"
+        ? error
+        : refuse(
+            platform === "win32" && isWindowsRenameLock(error)
+              ? `Windows kept a file inside ${from} open, so it could not be renamed. This is usually antivirus, the search indexer or a program still closing. Wait a minute, then retry.`
+              : `Could not rename ${from} to ${to} (${error.message}).`,
+            [
+              platform === "win32" && isWindowsRenameLock(error)
+                ? "Switch: rename blocked by an open file"
+                : "Switch: rename failed",
+            ],
+          ),
     ),
   );
   yield* durably("saving the rename", async () => {
@@ -496,6 +544,7 @@ export const switchIn = Effect.fn("moveToT3.switchIn")(function* (input: {
   readonly journal: Journal;
   readonly platform: NodeJS.Platform;
   readonly setAsideT3Data: boolean;
+  readonly desktopMove: boolean;
   /** Refuses while an update on trial in T3 Code's home could restore an older database. */
   readonly checkT3: Effect.Effect<void, MoveToT3Refusal>;
   readonly step: StepHook;
@@ -538,7 +587,7 @@ export const switchIn = Effect.fn("moveToT3.switchIn")(function* (input: {
     yield* refuseT3Running(paths.dest);
     yield* refuseT3Running(paths.staged);
     yield* input.checkT3;
-    holds = yield* checkExistingT3Data(journal.t3Home, input.setAsideT3Data);
+    holds = yield* checkExistingT3Data(journal.t3Home, input.setAsideT3Data, input.desktopMove);
     const folders = { staged, original: identity(paths.dest) ?? null, setAside: paths.setAside };
     // Marked first, so styal cannot reopen its home once a switch may resume.
     yield* writeMarker(paths, journal, folders);
@@ -547,10 +596,17 @@ export const switchIn = Effect.fn("moveToT3.switchIn")(function* (input: {
     yield* writeJournal(input.styalHome, journal);
     yield* input.step("switch-journaled");
   } else {
+    const folders = journal.folders;
     if (!resumableLayout(input.styalHome, journal))
       return yield* unknownLayout(paths, journal.folders);
-    if (identity(paths.staged) !== undefined) yield* verifyStage(journal.stageDir);
-    yield* writeMarker(paths, journal, journal.folders);
+    if (identity(paths.staged) !== undefined) {
+      const digest = yield* verifyStage(journal.stageDir);
+      // For an older journal the marker check establishes this attempt's baseline.
+      if (journal.stagedDatabaseSha256 !== undefined && digest !== journal.stagedDatabaseSha256)
+        return yield* databaseChanged();
+      journal = { ...journal, stagedDatabaseSha256: digest };
+    }
+    yield* writeMarker(paths, journal, folders);
     for (const folder of [paths.staged, paths.setAside, paths.dest]) yield* refuseT3Running(folder);
     yield* input.checkT3;
   }
@@ -559,11 +615,24 @@ export const switchIn = Effect.fn("moveToT3.switchIn")(function* (input: {
     const layout = layoutOf(paths, folders);
     if (layout === "moved") break;
     if (layout === undefined) return yield* unknownLayout(paths, folders);
+    if (journal.historyStamp) {
+      const dir = layout === "before" ? paths.dest : paths.setAside;
+      yield* refuseT3Running(dir);
+      const token = journal.historyStamp;
+      yield* Effect.try({
+        try: () => verifyIncludedFiles(dir, paths.staged, journal.stageDir, token),
+        catch: historyRefusal,
+      });
+      yield* refuseT3Running(dir);
+      yield* refuseT3Running(paths.staged);
+    }
     if (layout === "before" && folders.original !== null) {
+      if (input.desktopMove && !input.setAsideT3Data)
+        yield* checkExistingT3Data(journal.t3Home, false, true);
       yield* renameFolder(paths.dest, paths.setAside, input.platform);
       yield* input.step("set-aside");
     } else {
-      yield* renameFolder(paths.staged, paths.dest, input.platform);
+      yield* renameFolder(paths.staged, paths.dest, input.platform, checkInstall(journal));
       yield* input.step("moved-in");
     }
   }
@@ -617,7 +686,7 @@ export const switchOut = Effect.fn("moveToT3.switchOut")(function* (input: {
               {
                 userdata: paths.staged,
                 from: paths.dest,
-                note: "T3 Code's data while the move was in place, put back by undoing the move. It may hold work done in T3 Code after the move.",
+                note: "T3 Code’s app data at the time of Undo. This folder was kept separate from styal.",
               },
               null,
               2,
@@ -641,4 +710,8 @@ export const switchOut = Effect.fn("moveToT3.switchOut")(function* (input: {
     yield* input.step("service-resumed");
   }
   yield* removeFile("removing its journal", paths.journal);
+  return NodeFS.existsSync(NodePath.join(journal.stageDir, RETURNED_FILE)) &&
+    NodeFS.existsSync(paths.staged)
+    ? paths.staged
+    : undefined;
 });
