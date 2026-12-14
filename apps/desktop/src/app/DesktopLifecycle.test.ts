@@ -579,6 +579,17 @@ describe("DesktopLifecycle", () => {
               prevented += 1;
             },
           } as Electron.Event;
+          const state = yield* DesktopState.DesktopState;
+          state.startup = "moving";
+          appListeners.get("before-quit")?.(event);
+          yield* TestClock.adjust("11 seconds");
+          appListeners.get("before-quit")?.(event);
+          assert.isFalse(yield* Ref.get(state.quitting));
+          assert.equal(state.startup, "quitAfterMove");
+          assert.deepEqual(exitCodes, []);
+
+          state.startup = "starting";
+          prevented = 0;
           appListeners.get("before-quit")?.(event);
           // Nothing marks this shutdown complete, so it stays pending.
           yield* shutdown.awaitRequest;
@@ -602,7 +613,7 @@ describe("DesktopLifecycle", () => {
     }),
   );
 
-  it.effect("ignores app activation while quitting", () =>
+  it.effect("only activates a bootstrapped app that is not quitting", () =>
     Effect.gen(function* () {
       const appListeners = new Map<string, (...args: readonly unknown[]) => void>();
       let activationCount = 0;
@@ -630,12 +641,14 @@ describe("DesktopLifecycle", () => {
           const lifecycle = yield* DesktopLifecycle.DesktopLifecycle;
           const state = yield* DesktopState.DesktopState;
           yield* lifecycle.register;
-          yield* Ref.set(state.quitting, true);
-
           appListeners.get("activate")?.();
-          yield* Effect.yieldNow;
-
           assert.equal(activationCount, 0);
+          state.startup = "ready";
+          appListeners.get("activate")?.();
+          assert.equal(activationCount, 1);
+          yield* Ref.set(state.quitting, true);
+          appListeners.get("activate")?.();
+          assert.equal(activationCount, 1);
         }),
       ).pipe(
         Effect.provide(

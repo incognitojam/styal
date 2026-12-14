@@ -35,6 +35,7 @@ import {
   SERVICE_LAUNCHER_LOCK_FILE,
   SERVICE_LAUNCHER_CONTEXT_ENV,
   SERVICE_LAUNCHER_PROTOCOL,
+  MOVED_MARKER_FILE,
   SERVICE_STATE_FILE,
   SERVICE_RECOVERY_PAUSE_FILE,
   serviceRecoveryPause,
@@ -300,7 +301,7 @@ async function syncFile(filePath: string): Promise<void> {
 }
 
 // Fsync makes renames durable; Windows returns EPERM and NTFS journals them itself.
-async function syncDirectory(directory: string): Promise<void> {
+export async function syncDirectory(directory: string): Promise<void> {
   const handle = await NodeFSP.open(directory, "r");
   try {
     await handle.sync();
@@ -628,7 +629,7 @@ export async function writeServiceState(filePath: string, state: ServiceState): 
   await replaceFileDurably(filePath, `${JSON.stringify(state, null, 2)}\n`);
 }
 
-async function replaceFileDurably(filePath: string, contents: string): Promise<void> {
+export async function replaceFileDurably(filePath: string, contents: string): Promise<void> {
   const directory = NodePath.dirname(filePath);
   const tempPath = NodePath.join(
     directory,
@@ -853,6 +854,7 @@ export class Launcher {
   readonly #serviceUnit: ServiceUnit | undefined;
   readonly #environment: Readonly<NodeJS.ProcessEnv>;
   readonly #stateDirOwnerPollMs: number;
+  #idlingMoved = false;
   #stateDirFreeProbes = 0;
   readonly #output: number | undefined;
   readonly #lockPath: string | undefined;
@@ -1016,6 +1018,21 @@ export class Launcher {
   }
 
   async #recover(): Promise<void> {
+    // Before any restore, backup or child: a home moved to T3 Code is kept unchanged for Undo.
+    if (await pathExists(NodePath.join(this.#baseDir, "userdata", MOVED_MARKER_FILE))) {
+      this.#clearTimer();
+      if (!this.#idlingMoved)
+        this.#log(
+          "[service-launcher] This styal home was moved by `styal move-to-t3`, so the service does nothing until the move is undone.\n",
+        );
+      this.#idlingMoved = true;
+      this.#timer = setInterval(
+        () => this.#enqueue(() => this.#recover()),
+        this.#stateDirOwnerPollMs,
+      );
+      return;
+    }
+    this.#idlingMoved = false;
     // Clear old stop markers to preserve future tunnels; clear restart-pending only for the awaited version to avoid CLI races.
     await NodeFSP.rm(stopMarkerPath(this.#baseDir), { force: true }).catch(() => undefined);
     const restartPending = restartPendingPath(this.#baseDir);

@@ -207,12 +207,11 @@ const make = Effect.gen(function* () {
 
 // A single-executable server resolves packages on disk only through `require`.
 const requireForFfi = NodeModule.createRequire(import.meta.url);
-
-export const layer = Layer.effect(ManagedPolicy, make).pipe(
-  Layer.provide(
-    layerWindowsRegistry(async () => requireForFfi("ffi-rs") as typeof import("ffi-rs")),
-  ),
+export const windowsRegistryLayer = layerWindowsRegistry(
+  async () => requireForFfi("ffi-rs") as typeof import("ffi-rs"),
 );
+
+export const layer = Layer.effect(ManagedPolicy, make).pipe(Layer.provide(windowsRegistryLayer));
 
 /** A policy for tests; `undefined` means unmanaged. */
 export const layerTest = (document?: ManagedPolicyDocument) =>

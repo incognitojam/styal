@@ -47,7 +47,8 @@
       // The `@styal/cli` npm package's files: copied into the package, never imported.
       // knip-schemas.test.ts writes a throwaway project to .knip-test-*, which a
       // knip run beside it in check:changed must not report.
-      "ignore": ["npm-launcher/**", ".knip-test-*/**"],
+      // rebuild.sh compiles the decoder inside a checkout of stock contracts.
+      "ignore": ["npm-launcher/**", ".knip-test-*/**", "move-to-t3/decoder.mjs"],
     },
     "e2e": {
       "entry": [

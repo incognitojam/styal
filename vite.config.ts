@@ -189,6 +189,7 @@ export default defineConfig({
     ignorePatterns: [
       ".repos/**",
       "infra/task-cache/vendor/**",
+      "apps/server/src/moveToT3/stock.generated.mjs",
       // Macroscope requires one glob per line; Markdown formatting corrupts it.
       ".macroscope/ignore.md",
       ".alchemy",
@@ -225,6 +226,7 @@ export default defineConfig({
       ".repos",
       ".repos/**",
       "infra/task-cache/vendor/**",
+      "apps/server/src/moveToT3/stock.generated.mjs",
       "dist",
       "dist-electron",
       "node_modules",
