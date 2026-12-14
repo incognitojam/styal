@@ -97,8 +97,15 @@ function attachmentIndex(dir: string, side: "source" | "destination") {
       const names = NodeFS.readdirSync(sub);
       requireSafe(names.length === 1, "ambiguous attachment");
       nested = names[0]!;
+      // The legacy image writer kept the display name but stored JPEGs with a .jpg suffix.
+      const legacyJpeg =
+        expected === id + ".jpg" &&
+        recorded !== undefined &&
+        /\.jpeg$/i.test(recorded) &&
+        nested === recorded.slice(0, -5) + ".jpg" &&
+        Buffer.byteLength(nested) <= 180;
       requireSafe(
-        (recorded === undefined || nested === recorded) &&
+        (recorded === undefined || nested === recorded || legacyJpeg) &&
           !/[<>:"/\\|?*\p{Cc}]/u.test(nested) &&
           !reserved.test(nested) &&
           !/^[. ]|[. ]$/.test(nested),

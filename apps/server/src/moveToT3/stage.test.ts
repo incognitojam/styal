@@ -209,6 +209,7 @@ describe("stageMoveToT3", () => {
   it.effect.each([
     "t3-code",
     "t3-code-v1",
+    "legacy JPEG",
     "state-v2.sqlite",
     "system",
     "revert",
@@ -222,7 +223,7 @@ describe("stageMoveToT3", () => {
     "settings",
   ])("adds only missing %s conversations to the copy", (scenario) =>
     Effect.gen(function* () {
-      const fixture = ["system", "revert", "settings"].includes(scenario)
+      const fixture = ["system", "revert", "settings", "legacy JPEG"].includes(scenario)
         ? "t3-code-v1"
         : scenario === "state-v2.sqlite" || scenario === "t3-code-v1"
           ? scenario
@@ -356,22 +357,31 @@ describe("stageMoveToT3", () => {
           NodePath.join(folder, "nested.png"),
         );
       }
+      const media = NodePath.join(dir, "attachments");
+      const jpeg = scenario === "legacy JPEG";
+      if (jpeg) {
+        db.exec(`UPDATE projection_thread_messages SET attachments_json=replace(replace(attachments_json,'pixel.png','photo.jpeg'),'image/png','image/jpeg') WHERE message_id='fixture-message-9';
+        UPDATE orchestration_events SET payload_json=replace(replace(payload_json,'pixel.png','photo.jpeg'),'image/png','image/jpeg') WHERE event_type='thread.message-sent' AND json_extract(payload_json,'$.messageId')='fixture-message-9'`);
+        const image = NodePath.join(media, NodeFS.readdirSync(media)[0]!);
+        NodeFS.renameSync(image, image.replace(/\.png$/, ".jpg"));
+      }
       db.close();
       if (fixture === "state-v2.sqlite")
         killedWriter(
           NodePath.join(dir, fixture),
           "UPDATE orchestration_v2_projection_threads SET deleted_at=NULL WHERE thread_id='thread-archived'",
         );
-      const media = NodePath.join(dir, "attachments");
       const expectedMedia = treeDigest(media);
-      if (scenario === "t3-code-v1" || scenario === "tools") {
+      if (scenario === "t3-code-v1" || scenario === "tools" || jpeg) {
         const tool = scenario === "tools";
-        const flat = NodeFS.readdirSync(media).find((n) => n.endsWith(tool ? ".mp4" : ".png"))!;
+        const flat = NodeFS.readdirSync(media).find((n) =>
+          n.endsWith(tool ? ".mp4" : jpeg ? ".jpg" : ".png"),
+        )!;
         const folder = NodePath.join(media, NodePath.parse(flat).name);
         NodeFS.mkdirSync(folder);
         NodeFS.renameSync(
           NodePath.join(media, flat),
-          NodePath.join(folder, tool ? "clip.mp4" : "pixel.png"),
+          NodePath.join(folder, tool ? "clip.mp4" : jpeg ? "photo.jpg" : "pixel.png"),
         );
       }
       const before = treeDigest(dir);
