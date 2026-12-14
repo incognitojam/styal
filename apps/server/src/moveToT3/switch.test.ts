@@ -163,6 +163,7 @@ const move = (
     readonly setAsideT3Data?: boolean;
     /** Stops the run after this step as a kill would: no rollback, only open files close. */
     readonly killAfter?: MoveStep;
+    readonly duringPrepare?: () => void;
     readonly afterSetAside?: () => void;
     readonly stage?: (stageDir: string) => Effect.Effect<void>;
     readonly environment?: Record<string, string>;
@@ -176,7 +177,11 @@ const move = (
     undo: options.undo ?? false,
     desktopMove: options.desktopMove ?? false,
     setAsideT3Data: options.setAsideT3Data ?? false,
-    prepare: () => Effect.succeed(options.stage ?? ((stageDir) => stageInto(stageDir))),
+    prepare: () =>
+      Effect.sync(() => {
+        options.duringPrepare?.();
+        return options.stage ?? ((stageDir: string) => stageInto(stageDir));
+      }),
     step: (step) =>
       step === options.killAfter
         ? Effect.interrupt
@@ -574,14 +579,23 @@ describe("runMoveToT3", () => {
       const homes = yield* makeHomes(0);
       const service = fakeService();
       NodeFS.mkdirSync(NodePath.join(homes.styalHome, "runtime"));
-      NodeFS.writeFileSync(
-        NodePath.join(homes.styalHome, "runtime", "service-state.json"),
-        JSON.stringify({ activeVersion: "1.0.0", update: { status: "pending" } }),
-      );
+      const statePath = NodePath.join(homes.styalHome, "runtime", "service-state.json");
+      const startTrial = () =>
+        NodeFS.writeFileSync(
+          statePath,
+          JSON.stringify({ activeVersion: "1.0.0", update: { status: "pending" } }),
+        );
+      startTrial();
       const before = snapshot(homes);
       expect(failure(yield* move(homes, service))).toContain("puts back an older copy");
       expectAsBefore(homes, before, service);
       expect(service.state.calls).toEqual([]);
+
+      NodeFS.unlinkSync(statePath);
+      const late = yield* move(homes, service, { duringPrepare: startTrial });
+      expect(failure(late)).toContain("puts back an older copy");
+      expectAsBefore(homes, before, service);
+      expect(service.state.calls).toEqual(["suspend", "resume"]);
       expect(NodeFS.readdirSync(NodePath.join(homes.t3Home, ".styal-move"))).toEqual([
         "mover.lock",
       ]);

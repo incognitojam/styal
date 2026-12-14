@@ -407,6 +407,7 @@ export const runMoveToT3 = Effect.fn("cli.moveToT3.move")(function* <E, R, SE, S
           yield* service.suspend(journal.service).pipe(Effect.mapError(serviceRefusal("stop")));
         yield* step("service-suspended");
         yield* lockStyalHome(homes);
+        yield* refuseUpdateTrial(styalHome, "styal");
         yield* stage(journal.stageDir);
         yield* step("staged");
         const stagedDatabaseSha256 = yield* verifyStage(journal.stageDir);
