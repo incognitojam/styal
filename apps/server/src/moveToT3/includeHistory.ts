@@ -8,6 +8,7 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 import { ChatAttachment, ProjectId, ThreadId } from "@t3tools/contracts";
 import * as Sqlite from "@t3tools/shared/nodeSqliteClient";
+import { getPhysicalFileSystem } from "@t3tools/shared/physicalFileSystemNode";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Layer from "effect/Layer";
@@ -341,7 +342,7 @@ export function previewHistory(stateDir: string, t3Home: string) {
     requireSafe(historySource(dir)?.stamp === info.stamp);
     return summary;
   } finally {
-    NodeFS.rmSync(tmp, { recursive: true, force: true });
+    getPhysicalFileSystem().rmSync(tmp, { recursive: true, force: true });
   }
 }
 
@@ -683,6 +684,6 @@ export async function includeHistory(
     );
     return fresh;
   } finally {
-    NodeFS.rmSync(tmp, { recursive: true, force: true });
+    getPhysicalFileSystem().rmSync(tmp, { recursive: true, force: true });
   }
 }

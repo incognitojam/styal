@@ -142,6 +142,8 @@ it.live.each(["abort", "timeout"])("removes comparison copies on %s", (reason) =
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const baseDir = yield* fs.makeTempDirectoryScoped();
+    const sibling = path.join(baseDir, "sibling");
+    yield* fs.writeFileString(sibling, "untouched");
     const backendEntryPath = path.join(baseDir, "scan.mjs");
     yield* fs.writeFileString(
       backendEntryPath,
@@ -171,5 +173,6 @@ process.stdin.resume();
     });
     assert.isTrue(dir.startsWith(baseDir));
     assert.isFalse(yield* fs.exists(dir));
+    assert.equal(yield* fs.readFileString(sibling), "untouched");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
