@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as Electron from "electron";
 
 import { ElectronWindow } from "../electron/ElectronWindow.ts";
+import { isNightlyDesktopVersion } from "../updates/updateChannels.ts";
 import { DesktopState } from "./DesktopState.ts";
 import { DesktopShutdown } from "./DesktopShutdown.ts";
 import type { DesktopEnvironment } from "./DesktopEnvironment.ts";
@@ -20,15 +21,21 @@ type Home = Pick<
 
 export function moveMode(
   flag: string | undefined,
-  home: Pick<Home, "baseDir" | "stateDir" | "installVariant"> & { isPackaged: boolean },
+  home: Pick<
+    DesktopEnvironment["Service"],
+    "baseDir" | "stateDir" | "installVariant" | "isPackaged" | "appVersion"
+  >,
   settings: { localEnvironmentEnabled: boolean; wslOnly: boolean; wslBackendEnabled: boolean },
   previewBuild = false,
-  releaseBuild = false,
+  releaseBuild: false | "nightly" | "recovery" = false,
 ) {
-  const enabled =
-    (previewBuild && home.installVariant === "preview") ||
-    (releaseBuild && home.isPackaged && home.installVariant === "production");
-  if (flag === undefined ? !enabled : flag !== "1") return "off";
+  if (flag === undefined) {
+    if (releaseBuild && home.isPackaged && home.installVariant === "production") {
+      // Stable shares nightly’s home and must still handle Undo and interrupted moves.
+      if (releaseBuild === "recovery" || !isNightlyDesktopVersion(home.appVersion))
+        return "recovery";
+    } else if (!previewBuild || home.installVariant !== "preview") return "off";
+  } else if (flag !== "1") return "off";
   if (!settings.localEnvironmentEnabled || (settings.wslOnly && settings.wslBackendEnabled))
     return "other";
   return NodePath.isAbsolute(home.baseDir) &&
@@ -39,7 +46,7 @@ export function moveMode(
 
 export function moveLaunch(
   home: Pick<Home, "baseDir" | "stateDir" | "installVariant">,
-  mode: "local" | "other" = "local",
+  mode: "local" | "other" | "recovery" = "local",
 ) {
   const journal = NodePath.join(home.baseDir, "move-to-t3-journal.json");
   const marked = NodeFS.existsSync(NodePath.join(home.stateDir, "moved-to-t3.json"));
@@ -54,6 +61,7 @@ export function moveLaunch(
     return { kind: "recover" } as const;
   }
   if (marked) return { kind: "recover" } as const;
+  if (mode === "recovery") return { kind: "start" } as const;
   if (mode === "other") return { kind: "other" } as const;
   if (!NodeFS.existsSync(NodePath.join(home.stateDir, "statev2.sqlite"))) {
     if (NodeFS.existsSync(NodePath.join(home.stateDir, "state.sqlite")))
@@ -277,7 +285,7 @@ async function runMover(
 
 export const offerMove = Effect.fn("desktop.offerMove")(function* (
   home: Home,
-  mode: "local" | "other",
+  mode: "local" | "other" | "recovery",
 ) {
   const state = moveLaunch(home, mode);
   if (state.kind === "start") return true;

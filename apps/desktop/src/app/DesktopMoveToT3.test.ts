@@ -14,13 +14,23 @@ it.effect("gates Move by build and waits for older homes to upgrade", () =>
     const path = yield* Path.Path;
     const baseDir = yield* fs.makeTempDirectoryScoped();
     const stateDir = path.join(baseDir, "userdata");
-    const home = { baseDir, stateDir, isPackaged: true, installVariant: "production" as const };
+    const home = {
+      baseDir,
+      stateDir,
+      isPackaged: true,
+      installVariant: "production" as const,
+      appVersion: "0.1.10-nightly.20261214.1",
+    };
+    const stable = { ...home, appVersion: "0.1.10" };
     const settings = { localEnvironmentEnabled: true, wslOnly: false, wslBackendEnabled: true };
     const preview = { ...home, installVariant: "preview" as const };
-    assert.equal(moveMode(undefined, home, settings, false, true), "local");
-    assert.equal(moveMode("0", home, settings, false, true), "off");
-    assert.equal(moveMode(undefined, { ...home, isPackaged: false }, settings, false, true), "off");
-    assert.equal(moveMode(undefined, preview, settings, false, true), "off");
+    assert.equal(moveMode(undefined, home, settings, false, "nightly"), "local");
+    assert.equal(moveMode("0", home, settings, false, "nightly"), "off");
+    assert.equal(
+      moveMode(undefined, { ...home, isPackaged: false }, settings, false, "nightly"),
+      "off",
+    );
+    assert.equal(moveMode(undefined, preview, settings, false, "nightly"), "off");
     assert.equal(moveMode(undefined, home, settings, true), "off");
     assert.equal(
       moveMode(undefined, { ...home, installVariant: "development" }, settings, true),
@@ -29,6 +39,10 @@ it.effect("gates Move by build and waits for older homes to upgrade", () =>
     assert.equal(moveMode(undefined, preview, settings, false), "off");
     assert.equal(moveMode(undefined, preview, settings, true), "local");
     assert.equal(moveMode("0", preview, settings, true), "off");
+    assert.equal(moveMode(undefined, stable, settings, false, "recovery"), "recovery");
+    assert.equal(moveMode(undefined, stable, settings, false, "nightly"), "recovery");
+    assert.equal(moveMode("1", stable, settings, false, "recovery"), "local");
+    assert.equal(moveMode("0", stable, settings, false, "recovery"), "off");
     const intro = farewellPages(baseDir, moveLaunch(preview));
     assert.isDefined(intro.intro);
     assert.isUndefined(intro.history);
@@ -47,6 +61,7 @@ it.effect("gates Move by build and waits for older homes to upgrade", () =>
     assert.equal(moveLaunch(preview).kind, "upgrade");
     yield* fs.writeFileString(path.join(stateDir, "statev2.sqlite"), "");
     assert.equal(moveLaunch(home).kind, "offer");
+    assert.equal(moveLaunch(stable, "recovery").kind, "start");
     const populated = farewellPages(baseDir, moveLaunch(preview));
     assert.isUndefined(populated.intro);
     assert.isDefined(populated.history);
@@ -71,7 +86,7 @@ it.effect(
         intro: undefined,
         history: undefined,
       });
-      assert.equal(moveLaunch(home).kind, "recover");
+      assert.equal(moveLaunch(home, "recovery").kind, "recover");
       yield* fs.writeFileString(path.join(stateDir, "moved-to-t3.json"), "{}");
       assert.equal(moveLaunch(home).kind, "recover");
       yield* fs.writeFileString(journal, '{"phase":"moved","t3Home":"custom"}');
@@ -79,6 +94,7 @@ it.effect(
         intro: undefined,
         history: undefined,
       });
+      assert.deepEqual(moveLaunch(home, "recovery"), { kind: "moved", destination: "custom" });
       assert.deepEqual(moveLaunch(home, "other"), { kind: "moved", destination: "custom" });
       yield* fs.writeFileString(journal, "{");
       assert.equal(moveLaunch(home).kind, "recover");

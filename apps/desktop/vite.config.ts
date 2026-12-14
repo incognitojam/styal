@@ -69,8 +69,9 @@ export default defineConfig({
         __STYAL_MOVE_RELEASE__: JSON.stringify(
           process.env.GITHUB_REPOSITORY === "incognitojam/styal" &&
             process.env.STYAL_RELEASE_BUILD === "1" &&
-            (process.env.GITHUB_WORKFLOW === "Fork Nightly" ||
-              process.env.GITHUB_WORKFLOW === "Fork Release"),
+            (process.env.GITHUB_WORKFLOW === "Fork Nightly"
+              ? "nightly"
+              : process.env.GITHUB_WORKFLOW === "Fork Release" && "recovery"),
         ),
         __STYAL_MOVE_PREVIEW__: JSON.stringify(
           process.env.GITHUB_REPOSITORY === "incognitojam/styal" &&
