@@ -8,15 +8,19 @@ import * as Path from "effect/Path";
 
 import { startHistory, farewellPages, moveMode, moveLaunch } from "./DesktopMoveToT3.ts";
 
-it.effect("offers only the opted-in local backend and waits for old homes to start once", () =>
+it.effect("gates Move by build and waits for older homes to upgrade", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const baseDir = yield* fs.makeTempDirectoryScoped();
     const stateDir = path.join(baseDir, "userdata");
-    const home = { baseDir, stateDir, installVariant: "production" as const };
+    const home = { baseDir, stateDir, isPackaged: true, installVariant: "production" as const };
     const settings = { localEnvironmentEnabled: true, wslOnly: false, wslBackendEnabled: true };
     const preview = { ...home, installVariant: "preview" as const };
+    assert.equal(moveMode(undefined, home, settings, false, true), "local");
+    assert.equal(moveMode("0", home, settings, false, true), "off");
+    assert.equal(moveMode(undefined, { ...home, isPackaged: false }, settings, false, true), "off");
+    assert.equal(moveMode(undefined, preview, settings, false, true), "off");
     assert.equal(moveMode(undefined, home, settings, true), "off");
     assert.equal(
       moveMode(undefined, { ...home, installVariant: "development" }, settings, true),

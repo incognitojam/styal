@@ -20,12 +20,15 @@ type Home = Pick<
 
 export function moveMode(
   flag: string | undefined,
-  home: Pick<Home, "baseDir" | "stateDir" | "installVariant">,
+  home: Pick<Home, "baseDir" | "stateDir" | "installVariant"> & { isPackaged: boolean },
   settings: { localEnvironmentEnabled: boolean; wslOnly: boolean; wslBackendEnabled: boolean },
   previewBuild = false,
+  releaseBuild = false,
 ) {
-  if (flag !== "1" && !(flag === undefined && previewBuild && home.installVariant === "preview"))
-    return "off";
+  const enabled =
+    (previewBuild && home.installVariant === "preview") ||
+    (releaseBuild && home.isPackaged && home.installVariant === "production");
+  if (flag === undefined ? !enabled : flag !== "1") return "off";
   if (!settings.localEnvironmentEnabled || (settings.wslOnly && settings.wslBackendEnabled))
     return "other";
   return NodePath.isAbsolute(home.baseDir) &&

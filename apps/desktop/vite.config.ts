@@ -66,6 +66,12 @@ export default defineConfig({
       outputOptions: { codeSplitting: false },
       entry: ["src/main.ts"],
       define: {
+        __STYAL_MOVE_RELEASE__: JSON.stringify(
+          process.env.GITHUB_REPOSITORY === "incognitojam/styal" &&
+            process.env.STYAL_RELEASE_BUILD === "1" &&
+            (process.env.GITHUB_WORKFLOW === "Fork Nightly" ||
+              process.env.GITHUB_WORKFLOW === "Fork Release"),
+        ),
         __STYAL_MOVE_PREVIEW__: JSON.stringify(
           process.env.GITHUB_REPOSITORY === "incognitojam/styal" &&
             process.env.GITHUB_REF === "refs/pull/1831/merge",
