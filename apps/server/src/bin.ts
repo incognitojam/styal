@@ -51,7 +51,10 @@ if (
   const launcher =
     process.argv[2] === "__service-launcher" ? await import("./cli/serviceLauncher.ts") : undefined;
   const launcherOptions = launcher?.parseServiceLauncherArgs(process.argv.slice(3));
-  if (launcher !== undefined && launcherOptions !== undefined) {
+  if (process.argv[2] === "__move-engine-launcher") {
+    const { engineLauncher } = await import("./moveToT3/parentGuard.ts");
+    engineLauncher(NodeModule.createRequire(import.meta.url));
+  } else if (launcher !== undefined && launcherOptions !== undefined) {
     await launcher.runServiceLauncherCli(launcherOptions);
   } else {
     const { runCliCommand } = await loadCliMain();

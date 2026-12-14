@@ -43,6 +43,7 @@ import {
   disabledServiceTask,
   SERVICE_BACKUP_CLAIM_FILE,
   SERVICE_ENV_FILE,
+  MOVED_MARKER_FILE,
   SERVICE_LAUNCHER_PROTOCOL,
   SERVICE_RESTART_PENDING_FILE,
   SERVICE_STOP_MARKER_FILE,
@@ -1006,6 +1007,64 @@ process.exit(0);
         const state = yield* Effect.promise(() => readServiceState(statePath));
         assert.strictEqual(state.update?.status, "pending");
       }),
+  );
+
+  serviceProcessTest("touches nothing and starts nothing on a styal home moved to T3 Code", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "styal-service-moved-" });
+      const statePath = path.join(root, "runtime", "service-state.json");
+      const databasePath = path.join(root, "userdata", "state.sqlite");
+      const markerPath = path.join(root, "userdata", MOVED_MARKER_FILE);
+      yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
+      yield* fs.writeFileString(databasePath, "before update");
+      yield* fs.writeFileString(markerPath, "{}\n");
+      yield* writeFakeRuntime(
+        fs,
+        path,
+        path.join(root, "runtime", "styal-executable", "versions", "1.1.0"),
+        "setInterval(() => {}, 1_000);\n",
+      );
+      const state = {
+        protocol: SERVICE_LAUNCHER_PROTOCOL,
+        activeVersion: "1.0.0",
+        update: {
+          id: "update-1",
+          fromVersion: "1.0.0",
+          targetVersion: "1.1.0",
+          dbPath: databasePath,
+          status: "pending",
+        },
+      } as const;
+      yield* Effect.promise(() => writeServiceState(statePath, state));
+      const idled = Promise.withResolvers<void>();
+      yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+            if (String(chunk).includes("moved by `styal move-to-t3`")) idled.resolve();
+            return true;
+          }),
+        ),
+        (spy) => Effect.sync(() => spy.mockRestore()),
+      );
+      const spawnsBefore = spawnedChildren.length;
+      const launcher = new Launcher(
+        root,
+        yield* Effect.promise(() => readServiceState(statePath)),
+        { stateDirOwnerPollMs: 10 },
+      );
+      const running = launcher.run();
+      yield* Effect.promise(() => idled.promise);
+
+      assert.strictEqual(spawnedChildren.length, spawnsBefore);
+      assert.isFalse(yield* fs.exists(path.join(root, "runtime", "db-backup", "update-1")));
+      assert.strictEqual(yield* fs.readFileString(databasePath), "before update");
+      assert.deepStrictEqual(yield* Effect.promise(() => readServiceState(statePath)), state);
+
+      yield* Effect.promise(() => launcher.stop("SIGTERM"));
+      yield* Effect.promise(() => running);
+    }),
   );
 
   serviceProcessTest(

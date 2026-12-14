@@ -147,6 +147,20 @@ function canonicalPath(path: string): string {
   }
 }
 
+const eventColumns = `        SELECT
+          events.sequence,
+          events.event_id AS eventId,
+          events.event_type AS type,
+          events.aggregate_kind AS aggregateKind,
+          events.stream_id AS aggregateId,
+          events.occurred_at AS occurredAt,
+          events.command_id AS commandId,
+          events.causation_event_id AS causationEventId,
+          events.correlation_id AS correlationId,
+          events.payload_json AS payloadJson,
+          events.metadata_json AS metadataJson
+        FROM orchestration_events AS events
+`;
 function readProjectEvents(
   database: ReadonlyDatabase,
   projectId: ProjectId,
@@ -164,19 +178,7 @@ function readProjectEvents(
   const rows = decodeSourceEventRows(
     database.all(
       `
-        SELECT
-          events.sequence,
-          events.event_id AS eventId,
-          events.event_type AS type,
-          events.aggregate_kind AS aggregateKind,
-          events.stream_id AS aggregateId,
-          events.occurred_at AS occurredAt,
-          events.command_id AS commandId,
-          events.causation_event_id AS causationEventId,
-          events.correlation_id AS correlationId,
-          events.payload_json AS payloadJson,
-          events.metadata_json AS metadataJson
-        FROM orchestration_events AS events
+        ${eventColumns}
         WHERE
           (events.aggregate_kind = 'project' AND events.stream_id = ?)
           ${threadFilter}
@@ -186,30 +188,36 @@ function readProjectEvents(
     ),
   );
 
-  return rows.map((row) =>
-    decodeOrchestrationEvent({
-      sequence: row.sequence,
-      eventId: row.eventId,
-      type: row.type,
-      aggregateKind: row.aggregateKind,
-      aggregateId: row.aggregateId,
-      occurredAt: row.occurredAt,
-      commandId: row.commandId,
-      causationEventId: row.causationEventId,
-      correlationId: row.correlationId,
-      payload: JSON.parse(row.payloadJson),
-      metadata: JSON.parse(row.metadataJson),
-    }),
-  );
+  return rows.map(decodeEventRow);
 }
 
-function projectedProjectCreatedEvent(
+function decodeEventRow(row: (typeof SourceEventRows.Type)[number]) {
+  return decodeOrchestrationEvent({
+    sequence: row.sequence,
+    eventId: row.eventId,
+    type: row.type,
+    aggregateKind: row.aggregateKind,
+    aggregateId: row.aggregateId,
+    occurredAt: row.occurredAt,
+    commandId: row.commandId,
+    causationEventId: row.causationEventId,
+    correlationId: row.correlationId,
+    payload: JSON.parse(row.payloadJson),
+    metadata: JSON.parse(row.metadataJson),
+  });
+}
+
+export function projectedProjectCreatedEvent(
   database: ReadonlyDatabase,
   projectId: ProjectId,
+  historyOnly = false,
 ): OrchestrationEvent {
-  const rows = database.all("SELECT * FROM projection_projects WHERE project_id = ?", [
-    projectId,
-  ]) as ReadonlyArray<Record<string, unknown>>;
+  const rows = database.all(
+    historyOnly
+      ? "SELECT title, workspace_root, created_at, updated_at FROM projection_projects WHERE project_id=?"
+      : "SELECT * FROM projection_projects WHERE project_id = ?",
+    [projectId],
+  ) as ReadonlyArray<Record<string, unknown>>;
   const row = rows[0];
   if (row === undefined) {
     throw sourceFailure("unsupported-source", "The source project history is incomplete.");
@@ -358,45 +366,77 @@ function mergeMessageEvents(
   };
 }
 
-function compactHistoricalEvents(
-  events: ReadonlyArray<OrchestrationEvent>,
-): ReadonlyArray<OrchestrationEvent> {
-  const messages = new Map<
-    string,
-    {
-      readonly index: number;
-      readonly event: Extract<OrchestrationEvent, { readonly type: "thread.message-sent" }>;
+function readLegacyEventsFrom(events: Iterable<OrchestrationEvent>) {
+  const lifecycle: OrchestrationEvent[] = [];
+  const retained = new Map<number, OrchestrationEvent>();
+  const latest = new Map<string, number>();
+  for (const raw of events) {
+    if (raw.type === "thread.session-set" || raw.type === "thread.turn-start-requested")
+      lifecycle.push(raw);
+    let event = sanitizeHistoricalEvent(raw);
+    if (!event) continue;
+    if (event.type === "thread.message-sent" || event.type === "thread.activity-appended") {
+      const key =
+        event.type === "thread.message-sent"
+          ? "m:" + event.payload.messageId
+          : "a:" + event.payload.activity.id;
+      const sequence = latest.get(key);
+      const previous = sequence === undefined ? undefined : retained.get(sequence);
+      if (sequence !== undefined) retained.delete(sequence);
+      if (event.type === "thread.message-sent")
+        event = mergeMessageEvents(
+          previous?.type === "thread.message-sent" ? previous : undefined,
+          event,
+        );
+      latest.set(key, event.sequence);
     }
-  >();
-  const activities = new Map<
-    string,
-    { readonly index: number; readonly event: OrchestrationEvent }
-  >();
-
-  for (const [index, event] of events.entries()) {
-    if (event.type === "thread.message-sent") {
-      messages.set(event.payload.messageId, {
-        index,
-        event: mergeMessageEvents(messages.get(event.payload.messageId)?.event, event),
-      });
-      continue;
-    }
-    if (event.type === "thread.activity-appended") {
-      activities.set(event.payload.activity.id, { index, event });
-    }
+    retained.set(event.sequence, event);
   }
+  return prepareLegacyTurnPromptLinks(lifecycle, [...retained.values()]);
+}
 
-  return events.flatMap((event, index) => {
-    if (event.type === "thread.message-sent") {
-      const message = messages.get(event.payload.messageId);
-      return message?.index === index ? [message.event] : [];
-    }
-    if (event.type === "thread.activity-appended") {
-      const activity = activities.get(event.payload.activity.id);
-      return activity?.index === index ? [activity.event] : [];
-    }
-    return [event];
-  });
+function readLegacyEvents(
+  database: ReadonlyDatabase,
+  projectId: ProjectId,
+  threadIds: ReadonlyArray<ThreadId>,
+) {
+  return readLegacyEventsFrom(readProjectEvents(database, projectId, threadIds));
+}
+
+export function readLegacyThreadEvents(
+  database: ReadonlyDatabase & { iterate: (sql: string, id: string) => Iterable<unknown> },
+  projectId: ProjectId,
+  threadId: ThreadId,
+  targetProjectId: ProjectId,
+) {
+  const stream = database.iterate(
+    `${eventColumns} WHERE events.aggregate_kind='thread' AND events.stream_id=? ORDER BY events.sequence`,
+    threadId,
+  );
+  function* decoded() {
+    for (const row of stream) yield decodeEventRow(decodeSourceEventRows([row])[0]!);
+  }
+  const events = readLegacyEventsFrom(decoded());
+  if (
+    !events.some(
+      (e) =>
+        e.type === "thread.created" &&
+        e.payload.threadId === threadId &&
+        e.payload.projectId === projectId,
+    )
+  )
+    throw sourceFailure("unsupported-source", "Incomplete legacy thread.");
+  const continuation = readSourceContinuations(database, [threadId]).get(threadId);
+  return {
+    continuation,
+    events: prepareThreadEvents({
+      plan: { events },
+      targetProjectId,
+      threadId,
+      includeProject: false,
+      unavailableAttachmentPaths: new Set(),
+    }),
+  };
 }
 
 function inspectSelectedProjects(
@@ -597,13 +637,7 @@ function inspectSelectedProjects(
               }))
         );
       });
-      const sourceEvents = readProjectEvents(database, projectId, threadIds);
-      const retainedEvents = compactHistoricalEvents(
-        sourceEvents
-          .map(sanitizeHistoricalEvent)
-          .filter((event): event is OrchestrationEvent => event !== null),
-      );
-      const events = prepareLegacyTurnPromptLinks(sourceEvents, retainedEvents);
+      const events = readLegacyEvents(database, projectId, threadIds);
       if (!events.some((event) => event.type === "project.created")) {
         throw sourceFailure(
           "unsupported-source",
@@ -692,7 +726,7 @@ function withoutSequence(event: OrchestrationEvent): Omit<OrchestrationEvent, "s
 }
 
 function prepareThreadEvents(input: {
-  readonly plan: LegacySourceProjectPlan;
+  readonly plan: Pick<LegacySourceProjectPlan, "events">;
   readonly targetProjectId: ProjectId;
   readonly threadId: ThreadId;
   readonly includeProject: boolean;
