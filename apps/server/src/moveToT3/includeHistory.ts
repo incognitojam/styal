@@ -18,7 +18,8 @@ import {
   mcpAppFromToolItem,
   previewRecordingIdFromToolItem,
 } from "@t3tools/shared/toolOutput";
-import { attachmentRelativePath, resolveAttachmentPathById } from "../attachmentStore.ts";
+import { SAFE_IMAGE_FILE_EXTENSIONS } from "../imageMime.ts";
+import { attachmentRelativePath, parseAttachmentFileExtension } from "../attachmentStore.ts";
 import {
   readLegacyThreadEvents,
   projectedProjectCreatedEvent,
@@ -62,16 +63,77 @@ const decodeAttachments = Schema.decodeUnknownSync(
   Schema.fromJsonString(Schema.Array(ChatAttachment)),
 );
 const decodeFiles = Schema.decodeUnknownSync(
-  Schema.fromJsonString(Schema.Array(Schema.Tuple([Schema.String, Schema.String]))),
+  Schema.fromJsonString(
+    Schema.Array(
+      Schema.Union([
+        Schema.Tuple([Schema.String, Schema.String]),
+        Schema.Tuple([Schema.String, Schema.String, Schema.String]),
+      ]),
+    ),
+  ),
 );
 const manifestName = "included-files.json";
-function attachmentFile(dir: string, name: string) {
-  requireSafe(
-    /^[\w-][\w.-]*[\w-]$/.test(name) && !/^(con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(name),
-  );
+const reserved = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i;
+
+// Stock resolves assets by ID, so a second extension can shadow even an exact metadata match.
+function attachmentIndex(dir: string, side: "source" | "destination") {
   const folder = NodePath.join(dir, "attachments");
-  requireSafe(stat(folder)?.isDirectory(), "missing attachment folder");
-  return NodePath.join(folder, name);
+  const entries = new Map<string, string | null>();
+  if (stat(folder)) {
+    requireSafe(stat(folder)?.isDirectory(), "unsafe attachment folder");
+    for (const name of NodeFS.readdirSync(folder)) {
+      const key = NodePath.parse(name).name.toLowerCase();
+      entries.set(key, entries.has(key) ? null : name);
+    }
+  }
+  return (id: string, expected?: string, recorded?: string) => {
+    requireSafe(/^[\w-]+$/.test(id) && !reserved.test(id), "unsafe attachment ID");
+    const entry = entries.get(id.toLowerCase());
+    requireSafe(entry !== null, "ambiguous attachment");
+    let nested: string | undefined;
+    if (entry === id && side === "source") {
+      const sub = NodePath.join(folder, id);
+      requireSafe(stat(sub)?.isDirectory(), "unsafe attachment directory");
+      const names = NodeFS.readdirSync(sub);
+      requireSafe(names.length === 1, "ambiguous attachment");
+      nested = names[0]!;
+      requireSafe(
+        (recorded === undefined || nested === recorded) &&
+          !/[<>:"/\\|?*\p{Cc}]/u.test(nested) &&
+          !reserved.test(nested) &&
+          !/^[. ]|[. ]$/.test(nested),
+        "unsafe attachment filename",
+      );
+    }
+    const ext = NodePath.extname(nested ?? entry ?? "").toLowerCase();
+    const name = expected ?? id + ext;
+    const encoded = parseAttachmentFileExtension(id);
+    const suffix = NodePath.extname(name);
+    requireSafe(
+      name === id + suffix &&
+        /^\.[a-z0-9]{1,10}$/.test(suffix) &&
+        (encoded
+          ? suffix === "." + encoded
+          : SAFE_IMAGE_FILE_EXTENSIONS.has(suffix) || suffix === ".bin"),
+      "unsupported attachment extension",
+    );
+    if (nested !== undefined) {
+      requireSafe(
+        ext === suffix || (suffix === ".jpg" && ext === ".jpeg"),
+        "attachment extension mismatch",
+      );
+    } else {
+      requireSafe(
+        entry === name || (side === "destination" && entry === undefined),
+        "missing or conflicting attachment",
+      );
+    }
+    return {
+      name,
+      nested,
+      path: nested === undefined ? NodePath.join(folder, name) : NodePath.join(folder, id, nested),
+    };
+  };
 }
 
 export function fileHash(file: string, expectedSize?: number) {
@@ -107,7 +169,23 @@ function selectedFiles(
   v2: boolean,
   ids: ReadonlySet<string>,
 ) {
-  const files = new Map<string, string>();
+  const resolve = attachmentIndex(dir, "source");
+  const files = new Map<string, ReturnType<typeof decodeFiles>[number]>();
+  function add(id: string, expected?: string, recorded?: string, size?: number) {
+    const { name, nested, path } = resolve(id, expected, recorded);
+    const previous = files.get(id);
+    if (previous) {
+      requireSafe(
+        previous[0] === name &&
+          previous[2] === nested &&
+          (size === undefined || stat(path)?.size === BigInt(size)),
+        "conflicting attachment references",
+      );
+      return;
+    }
+    const hash = fileHash(path, size);
+    files.set(id, nested === undefined ? [name, hash] : [name, hash, nested]);
+  }
   const queries = v2
     ? [
         `SELECT t.thread_id,a.value AS refs FROM orchestration_v2_projection_turn_items t,json_each(t.payload_json,'$.questionAnswer.attachmentsByQuestionId') a WHERE t.type='user_input_request'`,
@@ -125,7 +203,7 @@ function selectedFiles(
       for (const a of decodeAttachments(row.refs)) {
         const name = attachmentRelativePath(a);
         requireSafe(name, "unsupported attachment");
-        if (!files.has(name)) files.set(name, fileHash(attachmentFile(dir, name), a.sizeBytes));
+        add(a.id, name, a.name, a.sizeBytes);
       }
     }
   if (v2)
@@ -142,16 +220,10 @@ function selectedFiles(
         previewRecordingIdFromToolItem(item),
       ]) {
         if (!attachmentId) continue;
-        const file = resolveAttachmentPathById({
-          attachmentsDir: NodePath.join(dir, "attachments"),
-          attachmentId,
-        });
-        requireSafe(file, "missing tool attachment");
-        const name = NodePath.basename(file);
-        files.set(name, fileHash(attachmentFile(dir, name)));
+        add(attachmentId);
       }
     }
-  return [...files].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return [...files.values()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
 export function verifyIncludedFiles(
@@ -165,10 +237,15 @@ export function verifyIncludedFiles(
   requireSafe(stat(file)?.isFile());
   const files = decodeFiles(NodeFS.readFileSync(file, "utf8"));
   requireSafe(digest(files) === token.slice(128));
-  for (const [name, hash] of files) {
+  const source = attachmentIndex(dir, "source");
+  const target = attachmentIndex(userdata, "destination");
+  for (const [name, hash, nested] of files) {
+    const id = NodePath.parse(name).name;
+    const from = source(id, name, nested);
     requireSafe(
-      fileHash(attachmentFile(userdata, name)) === hash &&
-        fileHash(attachmentFile(dir, name)) === hash,
+      from.nested === nested &&
+        fileHash(target(id, name).path) === hash &&
+        fileHash(from.path) === hash,
     );
   }
   requireSafe(historySource(dir)?.stamp === token.slice(0, 64));
@@ -388,10 +465,15 @@ export async function includeHistory(
       close: () => source.close(),
     } satisfies ReadonlyDatabase & { iterate: (sql: string, id: string) => Iterable<unknown> };
     const fresh: ProjectId[] = [];
-    for (const [name, hash] of plan.files) {
-      const from = attachmentFile(dir, name);
+    const src = attachmentIndex(dir, "source");
+    const dest = attachmentIndex(userdata, "destination");
+    for (const [name, hash, nested] of plan.files) {
+      const id = NodePath.parse(name).name;
+      const file = src(id, name, nested);
+      requireSafe(file.nested === nested);
+      const from = file.path;
       NodeFS.mkdirSync(NodePath.join(userdata, "attachments"), { recursive: true });
-      const to = attachmentFile(userdata, name);
+      const to = dest(id, name).path;
       requireSafe(stat(from)?.isFile(), "missing attachment");
       if (!stat(to)) NodeFS.copyFileSync(from, to, NodeFS.constants.COPYFILE_EXCL);
       requireSafe(fileHash(to) === hash, "attachment collision");

@@ -362,6 +362,18 @@ describe("stageMoveToT3", () => {
           NodePath.join(dir, fixture),
           "UPDATE orchestration_v2_projection_threads SET deleted_at=NULL WHERE thread_id='thread-archived'",
         );
+      const media = NodePath.join(dir, "attachments");
+      const expectedMedia = treeDigest(media);
+      if (scenario === "t3-code-v1" || scenario === "tools") {
+        const tool = scenario === "tools";
+        const flat = NodeFS.readdirSync(media).find((n) => n.endsWith(tool ? ".mp4" : ".png"))!;
+        const folder = NodePath.join(media, NodePath.parse(flat).name);
+        NodeFS.mkdirSync(folder);
+        NodeFS.renameSync(
+          NodePath.join(media, flat),
+          NodePath.join(folder, tool ? "clip.mp4" : "pixel.png"),
+        );
+      }
       const before = treeDigest(dir);
       if (fixture === "state-v2.sqlite") {
         const original = NodeFS.statfsSync;
@@ -479,9 +491,7 @@ describe("stageMoveToT3", () => {
         ).toBeUndefined();
         return;
       }
-      expect(treeDigest(NodePath.join(staged.userdataDir, "attachments"))).toEqual(
-        treeDigest(NodePath.join(dir, "attachments")),
-      );
+      expect(treeDigest(NodePath.join(staged.userdataDir, "attachments"))).toEqual(expectedMedia);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
   it.effect.each([
@@ -511,6 +521,17 @@ describe("stageMoveToT3", () => {
     "refs",
     "archive",
     "same size",
+    "named change",
+    "named sibling",
+    "named link",
+    "named mismatch",
+    "named extension",
+    "named size",
+    "named directory link",
+    "named hardlink",
+    "named duplicate",
+    "ambiguous source",
+    "shadowed destination",
     "linked input",
     "provider link",
     "fork membership",
@@ -519,19 +540,22 @@ describe("stageMoveToT3", () => {
     Effect.gen(function* () {
       const home = yield* makeHome((yield* tempRoot).path);
       const dir = NodePath.join(home.t3Home, "userdata");
-      const fixture = [
-        "unfinished",
-        "bad cursor",
-        "legacy transfer",
-        "missing message",
-        "text",
-        "reasoning",
-        "refs",
-        "archive",
-        "provenance",
-      ].includes(problem)
-        ? "t3-code-v1"
-        : "t3-code";
+      const fixture =
+        [
+          "unfinished",
+          "bad cursor",
+          "legacy transfer",
+          "missing message",
+          "text",
+          "reasoning",
+          "refs",
+          "archive",
+          "provenance",
+          "ambiguous source",
+          "shadowed destination",
+        ].includes(problem) || problem.startsWith("named ")
+          ? "t3-code-v1"
+          : "t3-code";
       NodeFS.cpSync(
         NodePath.join(import.meta.dirname, "../dataImport/testFixtures", fixture),
         dir,
@@ -639,6 +663,61 @@ describe("stageMoveToT3", () => {
         );
       const attachments = NodePath.join(dir, "attachments");
 
+      if (problem.startsWith("named ")) {
+        const flat = NodePath.join(attachments, NodeFS.readdirSync(attachments)[0]!);
+        const folder = flat.slice(0, -4);
+        const nested = NodePath.join(folder, "pixel.png");
+        const outside = NodePath.join(dir, "outside");
+        NodeFS.mkdirSync(folder);
+        NodeFS.renameSync(flat, nested);
+        if (problem === "named sibling")
+          NodeFS.writeFileSync(NodePath.join(folder, "other.png"), "other");
+        if (problem === "named duplicate") NodeFS.copyFileSync(nested, flat);
+        if (problem === "named mismatch")
+          NodeFS.renameSync(nested, NodePath.join(folder, "other.png"));
+        if (problem === "named extension") {
+          const name = "pixel.jpg";
+          db.prepare(
+            "UPDATE projection_thread_messages SET attachments_json=json_set(attachments_json,'$[0].name',?) WHERE message_id='fixture-message-9'",
+          ).run(name);
+          NodeFS.renameSync(nested, NodePath.join(folder, name));
+        }
+        if (problem === "named size") NodeFS.appendFileSync(nested, "!");
+        if (problem === "named hardlink") NodeFS.linkSync(nested, outside);
+        if (problem === "named link" || problem === "named directory link") {
+          const path = problem === "named link" ? nested : folder;
+          NodeFS.renameSync(path, outside);
+          NodeFS.symlinkSync(outside, path, problem === "named link" ? "file" : "junction");
+        }
+        if (problem !== "named change") {
+          expect(() => previewHistory(home.userdata, home.t3Home)).toThrow(/attachment/);
+          return;
+        }
+        const token = previewHistory(home.userdata, home.t3Home).token;
+        NodeFS.writeFileSync(nested, Buffer.alloc(NodeFS.statSync(nested).size));
+        expect((yield* Effect.flip(stage(home, { historyToken: token }))).message).toContain(
+          "attachments changed",
+        );
+        return;
+      }
+      if (problem === "ambiguous source" || problem === "shadowed destination") {
+        const folder =
+          problem === "ambiguous source"
+            ? attachments
+            : NodePath.join(home.userdata, "attachments");
+        NodeFS.mkdirSync(folder, { recursive: true });
+        const name = NodeFS.readdirSync(attachments)[0]!;
+        NodeFS.writeFileSync(
+          NodePath.join(folder, name.replace(/\.png$/, ".jpg")),
+          Buffer.alloc(NodeFS.statSync(NodePath.join(attachments, name)).size, 1),
+        );
+        if (problem === "ambiguous source") {
+          const originals = [treeDigest(home.userdata), treeDigest(dir)];
+          expect(() => previewHistory(home.userdata, home.t3Home)).toThrow(/ambiguous attachment/);
+          expect([treeDigest(home.userdata), treeDigest(dir)]).toEqual(originals);
+          return;
+        }
+      }
       if (problem === "collision")
         NodeFS.cpSync(attachments, NodePath.join(home.userdata, "attachments"), {
           recursive: true,

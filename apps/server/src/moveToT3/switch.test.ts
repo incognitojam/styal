@@ -371,6 +371,10 @@ describe("runMoveToT3", () => {
     "old journal",
     "source",
     "staged",
+    "nested edit",
+    "nested extra",
+    "nested unchanged",
+    "shadow",
     "missing",
     "restart",
     "unchanged",
@@ -389,7 +393,16 @@ describe("runMoveToT3", () => {
         };
         makeFile(homes.dest);
         const hash = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
-        const manifest = JSON.stringify([["image.png", hash("original")]]);
+        const nested = problem.startsWith("nested ");
+        const source = nested ? "image/pixel.png" : "image.png";
+        if (nested) {
+          const media = NodePath.join(homes.dest, "attachments");
+          NodeFS.mkdirSync(NodePath.join(media, "image"));
+          NodeFS.renameSync(NodePath.join(media, "image.png"), NodePath.join(media, source));
+        }
+        const manifest = JSON.stringify([
+          ["image.png", hash("original"), ...(nested ? ["pixel.png"] : [])],
+        ]);
         const token = historySource(homes.dest)!.stamp + "0".repeat(64) + hash(manifest);
         const interrupted = yield* move(homes, service, {
           setAsideT3Data: true,
@@ -430,6 +443,17 @@ describe("runMoveToT3", () => {
             "attachments",
             "image.png",
           );
+          if (problem === "nested edit" || problem === "nested extra")
+            NodeFS.writeFileSync(
+              NodePath.join(
+                journal.folders.setAside,
+                "attachments",
+                problem === "nested edit" ? source : "image/other.png",
+              ),
+              "modified",
+            );
+          if (problem === "shadow")
+            NodeFS.writeFileSync(NodePath.join(NodePath.dirname(file), "image.jpg"), "modified");
           if (problem === "missing") NodeFS.unlinkSync(file);
           if (problem === "source" || problem === "staged") NodeFS.writeFileSync(file, "modified");
           if (problem === "restart") {
@@ -440,7 +464,11 @@ describe("runMoveToT3", () => {
             expect(failure(yield* move(homes, service))).toContain("T3 Code is running");
           }
           const result = yield* move(homes, service, { undo: problem === "restart" });
-          if (problem === "unchanged" || problem === "old journal") {
+          if (
+            problem === "unchanged" ||
+            problem === "nested unchanged" ||
+            problem === "old journal"
+          ) {
             expect(failure(result)).toBe("");
             expect(marked(homes)).toBe(true);
             return;
@@ -453,9 +481,9 @@ describe("runMoveToT3", () => {
         expect(service.state.calls).toEqual(["suspend", "resume"]);
         expect(marked(homes)).toBe(false);
         expect(journalOf(homes)).toBeUndefined();
-        expect(
-          NodeFS.readFileSync(NodePath.join(homes.dest, "attachments", "image.png"), "utf8"),
-        ).toBe(problem === "source" ? "modified" : "original");
+        expect(NodeFS.readFileSync(NodePath.join(homes.dest, "attachments", source), "utf8")).toBe(
+          problem === "source" || problem === "nested edit" ? "modified" : "original",
+        );
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
   it.effect("requires desktop consent for zero-thread data at preflight and after staging", () =>
