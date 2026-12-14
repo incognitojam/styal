@@ -432,21 +432,21 @@ describe("runMoveToT3", () => {
           );
           if (problem === "missing") NodeFS.unlinkSync(file);
           if (problem === "source" || problem === "staged") NodeFS.writeFileSync(file, "modified");
-          using lock = new NodeSqlite.DatabaseSync(
-            NodePath.join(journal.folders.setAside, "server-owner.sqlite"),
-          );
-          if (problem === "restart") lock.exec("BEGIN EXCLUSIVE");
-          const result = yield* move(homes, service);
+          if (problem === "restart") {
+            using lock = new NodeSqlite.DatabaseSync(
+              NodePath.join(journal.folders.setAside, "server-owner.sqlite"),
+            );
+            lock.exec("BEGIN EXCLUSIVE");
+            expect(failure(yield* move(homes, service))).toContain("T3 Code is running");
+          }
+          const result = yield* move(homes, service, { undo: problem === "restart" });
           if (problem === "unchanged" || problem === "old journal") {
             expect(failure(result)).toBe("");
             expect(marked(homes)).toBe(true);
             return;
           }
-          if (problem === "restart") {
-            expect(failure(result)).toContain("running");
-            lock.exec("ROLLBACK");
-            expect(failure(yield* move(homes, service, { undo: true }))).toBe("");
-          } else if (problem === "database" || problem === "wal")
+          if (problem === "restart") expect(failure(result)).toBe("");
+          else if (problem === "database" || problem === "wal")
             expect(failure(result)).toContain("cannot be switched in");
           else expect(failure(result)).toContain("safely include");
         }
