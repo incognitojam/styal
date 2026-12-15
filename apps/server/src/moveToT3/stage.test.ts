@@ -653,8 +653,8 @@ describe("stageMoveToT3", () => {
           "ALTER TABLE orchestration_v2_projection_threads ADD COLUMN fork_run_ids_json TEXT;UPDATE orchestration_v2_projection_threads SET fork_run_ids_json='[]' WHERE thread_id='thread-completed'",
         );
       if (problem === "provider link") {
-        const providers = NodePath.join(home.userdata, "providers");
-        NodeFS.mkdirSync(providers);
+        const providers = NodePath.join(home.userdata, "providers", "example");
+        NodeFS.mkdirSync(providers, { recursive: true });
         NodeFS.symlinkSync(
           NodePath.join(dir, "attachments"),
           NodePath.join(providers, "linked"),
@@ -748,7 +748,16 @@ describe("stageMoveToT3", () => {
       const originals = [treeDigest(home.userdata), treeDigest(dir)];
       const failure = yield* Effect.flip(stage(home, { historyToken: scan.token }));
       expect(failure.message).toContain("Couldn’t safely include");
-      if (problem === "provider link") expect(failure.message).toContain("providers");
+      if (problem === "provider link") {
+        expect(failure.message).toContain(
+          NodePath.join(home.userdata, "providers", "example", "linked"),
+        );
+        const report = NodeFS.readFileSync(
+          NodePath.join(stageDir(home), "move-report.txt"),
+          "utf8",
+        );
+        expect(report).not.toContain("example");
+      }
       if (problem === "fork membership") expect(failure.message).toContain("fork");
       if (problem.startsWith("orphan run")) expect(failure.message).toContain("run ownership");
       if (problem.startsWith("unfinished")) expect(failure.message).toContain("unfinished");
@@ -1149,8 +1158,15 @@ describe("stageMoveToT3", () => {
         NodeFS.symlinkSync("work", NodePath.join(codex, "current"), "dir");
         const before = treeDigest(home.styalHome);
 
-        const { userdataDir, protectedValues } = yield* stage(home);
+        const copied: string[] = [];
+        const { userdataDir, protectedValues } = yield* stage(home, {
+          log: (line) => {
+            if (line === "Converting projects and threads.")
+              copied.push(...NodeFS.readdirSync(NodePath.join(stageDir(home), "userdata")));
+          },
+        });
 
+        expect(copied.toSorted()).toEqual(["attachments", "providers"]);
         expect(treeDigest(home.styalHome)).toEqual(before);
         const db = NodePath.join(userdataDir, "statev2.sqlite");
         const [scripts] = query(db, "SELECT scripts_json FROM projection_projects").map((row) =>

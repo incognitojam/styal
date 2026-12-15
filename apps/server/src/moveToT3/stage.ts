@@ -19,7 +19,7 @@ import { forkMigrationManifest } from "../persistence/ForkMigrations.ts";
 import { migrationManifest } from "../persistence/Migrations.ts";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
 import { UNIMPORTED_THREADS, convertSnapshot, isInside, normalizeScriptIcons } from "./convert.ts";
-import { historySource, includeHistory, historyRefusal, refusalFor } from "./includeHistory.ts";
+import { historySource, includeHistory, historyRefusal } from "./includeHistory.ts";
 import { MoveToT3Refusal } from "./refusal.ts";
 
 export interface StageInput {
@@ -115,6 +115,12 @@ const encode = (value: string) => Buffer.from(value, "utf8").toString("base64url
 
 const refuse = (detail: string, report: ReadonlyArray<string> = [detail]) =>
   new MoveToT3Refusal({ detail, report });
+
+const linkedData = (path: string) =>
+  refuse(
+    `Couldn’t safely include T3 conversations because of this symbolic link.\n${path}\nRetry and choose Skip to keep the histories separate.`,
+    ["Cannot include T3 conversations with linked data."],
+  );
 
 /** The kit's settings installer plus every restriction: a conservative base and what was set. */
 function stagedSettings(original: JsonRecord) {
@@ -454,9 +460,9 @@ function treeBytes(path: string): number {
 async function copyTree(
   from: string,
   to: string,
-  platform: NodeJS.Platform,
+  input: StageInput,
   skipped: string[],
-  refuseLinks: "providers" | "attachments" | undefined,
+  onFile: () => void,
   relative = "",
 ) {
   NodeFS.mkdirSync(to, { mode: 0o700 });
@@ -464,18 +470,19 @@ async function copyTree(
     const source = NodePath.join(from, entry.name);
     const target = NodePath.join(to, entry.name);
     const name = relative ? `${relative}/${entry.name}` : entry.name;
-    if (entry.isDirectory()) await copyTree(source, target, platform, skipped, refuseLinks, name);
+    if (entry.isDirectory()) await copyTree(source, target, input, skipped, onFile, name);
     else if (entry.isFile()) {
       await copyFileBytesPromise(source, target, { flags: "wx" });
       const { atime, mtime } = NodeFS.statSync(source);
       NodeFS.utimesSync(target, atime, mtime);
+      onFile();
     } else if (entry.isSymbolicLink()) {
-      if (refuseLinks) throw refusalFor(`link in styal’s ${refuseLinks} folder`);
+      if (input.historyToken) throw linkedData(source);
       const link = NodeFS.readlinkSync(source);
       // Windows needs the link's kind. A junction needs no privilege but only holds absolute targets.
       const directory = NodeFS.statSync(source, { throwIfNoEntry: false })?.isDirectory();
       const kind =
-        platform !== "win32"
+        input.platform !== "win32"
           ? undefined
           : !directory
             ? "file"
@@ -526,9 +533,7 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
   if (input.historyToken) {
     for (const file of [stateDir, linkedDb, settingsPath, providersDir, attachmentsDir, moveRoot]) {
       if (NodeFS.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink())
-        throw refusalFor(
-          file === providersDir ? "linked styal providers folder" : "linked styal data",
-        );
+        throw linkedData(file);
     }
   }
   if (
@@ -549,6 +554,7 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
       ["The T3 Code home is inside styal's data."],
     );
 
+  log("Checking available space for the copy.");
   const carried = [attachmentsDir, providersDir].map((path) =>
     NodeFS.existsSync(path) ? NodeFS.realpathSync.native(path) : undefined,
   );
@@ -597,6 +603,7 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
       !names.some((name) => NodeFS.existsSync(`${name}-journal`));
     const changed =
       "styal's data changed while it was copied. Quit styal, including its background service, then retry.";
+    log("Copying styal’s database.");
     await copyFileBytesPromise(dbPath, snapshot, { flags: "wx" });
     NodeFS.chmodSync(snapshot, 0o600);
     // A forced stop, the normal case on Windows, leaves committed rows only in the WAL.
@@ -718,18 +725,19 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
       ["providers", carried[1]],
     ] as const) {
       step = stepName;
-      if (source)
-        await copyTree(
-          source,
-          NodePath.join(userdataDir, stepName),
-          input.platform,
-          skipped,
-          input.historyToken ? stepName : undefined,
-        );
+      if (source) {
+        log(`Copying ${stepName}.`);
+        let copied = 0;
+        await copyTree(source, NodePath.join(userdataDir, stepName), input, skipped, () => {
+          copied++;
+          if (copied % 500 === 0) log(`Copying ${stepName} · ${copied} files copied.`);
+        });
+      }
     }
     for (const name of skipped) log(`  Skipped ${name}: not a file, folder or link.`);
     if (input.historyToken) {
       step = "including T3 history";
+      log("Including selected T3 conversations.");
       try {
         const fresh = await includeHistory(snapshot, input.t3Home, input.historyToken, userdataDir);
         const overrides = record(settings.projectSettingsOverrides);
@@ -742,6 +750,7 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
       }
     }
     step = "convert";
+    log("Converting projects and threads.");
     const staged = NodePath.join(userdataDir, "statev2.sqlite");
     const changes = await convertSnapshot({
       source: snapshot,
