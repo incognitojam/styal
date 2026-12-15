@@ -219,6 +219,7 @@ describe("stageMoveToT3", () => {
     "matched streaming",
     "order",
     "provider",
+    "linked provider skills",
     "identical",
     "settings",
   ])("adds only missing %s conversations to the copy", (scenario) =>
@@ -384,6 +385,20 @@ describe("stageMoveToT3", () => {
           NodePath.join(folder, tool ? "clip.mp4" : jpeg ? "photo.jpg" : "pixel.png"),
         );
       }
+      const profile = NodePath.join("providers", "antigravity", "example", "config");
+      const shared = NodePath.join(NodePath.dirname(home.styalHome), "shared");
+      if (scenario === "linked provider skills") {
+        const config = NodePath.join(home.userdata, profile);
+        NodeFS.mkdirSync(config, { recursive: true });
+        NodeFS.mkdirSync(shared);
+        NodeFS.writeFileSync(NodePath.join(shared, "instructions.md"), "shared");
+        NodeFS.symlinkSync(shared, NodePath.join(config, "skills"), "junction");
+        NodeFS.symlinkSync(
+          NodePath.join(shared, "instructions.md"),
+          NodePath.join(config, "instructions.md"),
+          "file",
+        );
+      }
       const before = treeDigest(dir);
       if (fixture === "state-v2.sqlite") {
         const original = NodeFS.statfsSync;
@@ -402,6 +417,17 @@ describe("stageMoveToT3", () => {
         projects: 2,
       });
       const staged = yield* stage(home, { historyToken: scan.token });
+      if (scenario === "linked provider skills") {
+        for (const name of ["skills", "instructions.md"]) {
+          const link = NodePath.join(staged.userdataDir, profile, name);
+          expect(NodeFS.readlinkSync(link)).toBe(
+            NodeFS.readlinkSync(NodePath.join(home.userdata, profile, name)),
+          );
+        }
+        expect(NodeFS.readFileSync(NodePath.join(shared, "instructions.md"), "utf8")).toBe(
+          "shared",
+        );
+      }
       if (scenario === "runless") {
         const next = yield* Effect.gen(function* () {
           const positions = yield* Positions.TurnItemPositionStoreV2;
@@ -543,7 +569,7 @@ describe("stageMoveToT3", () => {
     "ambiguous source",
     "shadowed destination",
     "linked input",
-    "provider link",
+    "attachment link",
     "fork membership",
     "provenance",
   ])("refuses a %s problem without changing either history", (problem) =>
@@ -652,12 +678,12 @@ describe("stageMoveToT3", () => {
         db.exec(
           "ALTER TABLE orchestration_v2_projection_threads ADD COLUMN fork_run_ids_json TEXT;UPDATE orchestration_v2_projection_threads SET fork_run_ids_json='[]' WHERE thread_id='thread-completed'",
         );
-      if (problem === "provider link") {
-        const providers = NodePath.join(home.userdata, "providers", "example");
-        NodeFS.mkdirSync(providers, { recursive: true });
+      if (problem === "attachment link") {
+        const folder = NodePath.join(home.userdata, "attachments", "example");
+        NodeFS.mkdirSync(folder, { recursive: true });
         NodeFS.symlinkSync(
           NodePath.join(dir, "attachments"),
-          NodePath.join(providers, "linked"),
+          NodePath.join(folder, "linked"),
           "junction",
         );
       }
@@ -748,9 +774,9 @@ describe("stageMoveToT3", () => {
       const originals = [treeDigest(home.userdata), treeDigest(dir)];
       const failure = yield* Effect.flip(stage(home, { historyToken: scan.token }));
       expect(failure.message).toContain("Couldn’t safely include");
-      if (problem === "provider link") {
+      if (problem === "attachment link") {
         expect(failure.message).toContain(
-          NodePath.join(home.userdata, "providers", "example", "linked"),
+          NodePath.join(home.userdata, "attachments", "example", "linked"),
         );
         const report = NodeFS.readFileSync(
           NodePath.join(stageDir(home), "move-report.txt"),
