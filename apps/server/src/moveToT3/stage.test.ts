@@ -1826,7 +1826,11 @@ describe("stageMoveToT3", () => {
 
   it.effect("refuses a new WAL between discovery and copying", () =>
     Effect.gen(function* () {
-      const home = yield* makeHome((yield* tempRoot).path);
+      const root = yield* tempRoot;
+      const home = yield* makeHome(root.path);
+      const target = NodePath.join(root.path, "relocated");
+      NodeFS.renameSync(home.userdata, target);
+      NodeFS.symlinkSync(target, home.userdata, "junction");
       const error = yield* refusal(
         stage(home, {
           log: (line) => {
@@ -1835,10 +1839,12 @@ describe("stageMoveToT3", () => {
         }),
       );
       expect(error.detail).toContain("changed while it was copied");
-      expect(error.detail).toContain("statev2.sqlite-wal appeared");
       const report = NodeFS.readFileSync(NodePath.join(stageDir(home), "move-report.txt"), "utf8");
       expect(report).toContain("stopped at step: snapshot");
-      expect(report).toContain("statev2.sqlite-wal appeared");
+      for (const text of [error.detail, report]) {
+        expect(text.match(/statev2\.sqlite-wal appeared/g)).toHaveLength(1);
+        expect(text).not.toContain("linked database");
+      }
       expect(NodeFS.readdirSync(stageDir(home))).toEqual(["move-report.txt"]);
       expect(NodeFS.statSync(home.dbPath + "-wal").size).toBeGreaterThan(0);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
@@ -1866,15 +1872,18 @@ describe("stageMoveToT3", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("finds the WAL of a database reached through a file link", () =>
+  it.effect.each(["file", "directory"])("finds the WAL through a %s link", (kind) =>
     Effect.gen(function* () {
       const root = yield* tempRoot;
       const home = yield* makeHome(root.path);
-      const target = NodePath.join(root.path, "elsewhere.sqlite");
-      NodeFS.renameSync(home.dbPath, target);
-      NodeFS.symlinkSync(target, home.dbPath, "file");
+      const source = kind === "file" ? home.dbPath : home.userdata;
+      const target = NodePath.join(root.path, "relocated");
+      NodeFS.renameSync(source, target);
+      NodeFS.symlinkSync(target, source, kind === "file" ? "file" : "junction");
       killedWriter(home.dbPath, project("wal", "Only in the WAL"));
 
+      const linked = yield* refusal(stage(home, { historyToken: "include" }));
+      expect(linked.report).toEqual(["Cannot include T3 conversations with linked data."]);
       const { userdataDir } = yield* stage(home);
 
       expect(
@@ -1883,6 +1892,22 @@ describe("stageMoveToT3", () => {
           "SELECT title FROM projection_projects",
         ),
       ).toEqual([{ title: "Only in the WAL" }]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("refuses nonempty WALs beside both a database link and its target", () =>
+    Effect.gen(function* () {
+      const root = yield* tempRoot;
+      const home = yield* makeHome(root.path);
+      const target = NodePath.join(root.path, "elsewhere.sqlite");
+      NodeFS.renameSync(home.dbPath, target);
+      NodeFS.symlinkSync(target, home.dbPath, "file");
+      // Two distinct directory entries are ambiguous even when they share an inode.
+      NodeFS.writeFileSync(home.dbPath + "-wal", "wal");
+      NodeFS.linkSync(home.dbPath + "-wal", target + "-wal");
+      const error = yield* refusal(stage(home));
+      expect(error.detail).toContain("beside both its link and its target");
+      expect(NodeFS.existsSync(home.t3Home)).toBe(false);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 

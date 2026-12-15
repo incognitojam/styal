@@ -532,19 +532,22 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
   // SQLite on Unix keeps the WAL and journal beside the real file of a linked database; on
   // Windows they stay beside the name it opened. Look beside both.
   const dbPath = NodeFS.realpathSync.native(linkedDb);
+  const fileLink = NodeFS.lstatSync(linkedDb).isSymbolicLink();
   const names = [...new Set([dbPath, linkedDb])];
   const sidecars = names.flatMap((name) => [
     {
       path: `${name}-wal`,
       label:
-        name === linkedDb ? "statev2.sqlite-wal" : "The write-ahead log beside the linked database",
+        fileLink && name !== linkedDb
+          ? "The write-ahead log beside the linked database"
+          : "statev2.sqlite-wal",
     },
     {
       path: `${name}-journal`,
       label:
-        name === linkedDb
-          ? "statev2.sqlite-journal"
-          : "The rollback journal beside the linked database",
+        fileLink && name !== linkedDb
+          ? "The rollback journal beside the linked database"
+          : "statev2.sqlite-journal",
     },
   ]);
   const sources = [
@@ -569,10 +572,16 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
     throw refuse(
       "styal's database has an unfinished rollback journal. Start styal once and quit it, then retry.",
     );
-  const wals = names.map((name) => name + "-wal").filter((file) => before.get(file)?.size);
-  if (wals.length > 1)
+  const [walPath, otherWal] = names
+    .map((name) => name + "-wal")
+    .filter((file) => before.get(file)?.size);
+  // A directory alias exposes the same WAL twice. Keep watching both paths in case either changes.
+  if (
+    walPath &&
+    otherWal &&
+    (fileLink || before.get(walPath)?.stamp !== before.get(otherWal)?.stamp)
+  )
     throw refuse("styal's database has a write-ahead log beside both its link and its target.");
-  const walPath = wals[0];
   if ([...styalHomes, attachmentsDir, providersDir].some((root) => isInside(root, stageDir)))
     throw refuse(
       `The T3 Code home ${input.t3Home} is inside styal's data. Choose another with --t3-home.`,
@@ -630,16 +639,16 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
     const snapshot = NodePath.join(snapshotDir, "statev2.sqlite");
 
     const checkSources = () => {
-      const changes: string[] = [];
+      const changes = new Set<string>();
       for (const { path, label } of sources) {
         const original = before.get(path);
         const current = fileStamp(path);
         if (current?.stamp !== original?.stamp) {
           const action = !original ? "appeared" : !current ? "disappeared" : "changed";
-          changes.push(`${label} ${action}.`);
+          changes.add(`${label} ${action}.`);
         }
       }
-      if (changes.length)
+      if (changes.size)
         throw refuse(
           [
             "styal's data changed while it was copied.",
