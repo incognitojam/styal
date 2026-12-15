@@ -7,6 +7,7 @@ import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
 import { isSecretReference } from "@t3tools/contracts";
+import { getPhysicalFileSystem } from "@t3tools/shared/physicalFileSystemNode";
 import * as Schema from "effect/Schema";
 
 import { copyFileBytesPromise } from "../fileCopy.ts";
@@ -508,10 +509,13 @@ const describeError = (error: unknown) => {
   return code ? `${error.name} ${code}` : error.name;
 };
 
-/**
- * Stages a stock T3 Code home from a stopped styal home. Writes only inside a new
- * `<t3Home>/.styal-move/<timestamp>` folder and leaves it there, converted or not.
- */
+const directoryId = (path: string) => {
+  const info = NodeFS.lstatSync(path, { bigint: true });
+  if (!info.isDirectory()) throw refuse("The staging folder changed during the move.");
+  return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
+};
+
+/** Stages a stock T3 Code home from a stopped styal home in a new folder per attempt. */
 export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
   const { log } = input;
   const stateDir = NodePath.join(input.styalHome, "userdata");
@@ -528,10 +532,30 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
   // SQLite on Unix keeps the WAL and journal beside the real file of a linked database; on
   // Windows they stay beside the name it opened. Look beside both.
   const dbPath = NodeFS.realpathSync.native(linkedDb);
+  const fileLink = NodeFS.lstatSync(linkedDb).isSymbolicLink();
   const names = [...new Set([dbPath, linkedDb])];
-  const sidecars = names.flatMap((name) => [`${name}-wal`, `${name}-journal`]);
-  const sources = [dbPath, ...sidecars, settingsPath];
-  const before = new Map(sources.map((file) => [file, fileStamp(file)]));
+  const sidecars = names.flatMap((name) => [
+    {
+      path: `${name}-wal`,
+      label:
+        fileLink && name !== linkedDb
+          ? "The write-ahead log beside the linked database"
+          : "statev2.sqlite-wal",
+    },
+    {
+      path: `${name}-journal`,
+      label:
+        fileLink && name !== linkedDb
+          ? "The rollback journal beside the linked database"
+          : "statev2.sqlite-journal",
+    },
+  ]);
+  const sources = [
+    { path: dbPath, label: "statev2.sqlite" },
+    ...sidecars,
+    { path: settingsPath, label: "settings.json" },
+  ];
+  const before = new Map(sources.map(({ path }) => [path, fileStamp(path)]));
   if (input.historyToken) {
     for (const file of [stateDir, linkedDb, settingsPath, attachmentsDir, moveRoot]) {
       if (NodeFS.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink())
@@ -539,17 +563,25 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
     }
   }
   if (
-    sidecars.some((path) => NodeFS.lstatSync(path, { throwIfNoEntry: false })?.isFile() === false)
+    sidecars.some(
+      ({ path }) => NodeFS.lstatSync(path, { throwIfNoEntry: false })?.isFile() === false,
+    )
   )
     throw refuse("A file beside styal's database is not a regular file.");
-  if (names.some((name) => NodeFS.existsSync(`${name}-journal`)))
+  if (names.some((name) => before.get(`${name}-journal`) || NodeFS.existsSync(`${name}-journal`)))
     throw refuse(
       "styal's database has an unfinished rollback journal. Start styal once and quit it, then retry.",
     );
-  const wals = names.map((name) => name + "-wal").filter((file) => before.get(file)?.size);
-  if (wals.length > 1)
+  const [walPath, otherWal] = names
+    .map((name) => name + "-wal")
+    .filter((file) => before.get(file)?.size);
+  // A directory alias exposes the same WAL twice. Keep watching both paths in case either changes.
+  if (
+    walPath &&
+    otherWal &&
+    (fileLink || before.get(walPath)?.stamp !== before.get(otherWal)?.stamp)
+  )
     throw refuse("styal's database has a write-ahead log beside both its link and its target.");
-  const walPath = wals[0];
   if ([...styalHomes, attachmentsDir, providersDir].some((root) => isInside(root, stageDir)))
     throw refuse(
       `The T3 Code home ${input.t3Home} is inside styal's data. Choose another with --t3-home.`,
@@ -591,20 +623,40 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
 
   NodeFS.mkdirSync(moveRoot, { recursive: true, mode: 0o700 });
   NodeFS.mkdirSync(stageDir, { mode: 0o700 });
+  const stageId = directoryId(stageDir);
+  const copies = new Map<string, string>();
+  const makeCopyDir = (name: string) => {
+    const dir = NodePath.join(stageDir, name);
+    NodeFS.mkdirSync(dir, { mode: 0o700 });
+    copies.set(dir, directoryId(dir));
+    return dir;
+  };
   log(`Staging in ${stageDir}`);
   let step = "snapshot";
   try {
     // The main file and its WAL, unchanged throughout the copy and until staging ends.
-    const snapshotDir = NodePath.join(stageDir, "snapshot");
+    const snapshotDir = makeCopyDir("snapshot");
     const snapshot = NodePath.join(snapshotDir, "statev2.sqlite");
-    NodeFS.mkdirSync(snapshotDir, { mode: 0o700 });
 
-    // A journal that appeared after the first check and stayed would stamp the same both times.
-    const unchanged = () =>
-      sources.every((file) => fileStamp(file)?.stamp === before.get(file)?.stamp) &&
-      !names.some((name) => NodeFS.existsSync(`${name}-journal`));
-    const changed =
-      "styal's data changed while it was copied. Quit styal, including its background service, then retry.";
+    const checkSources = () => {
+      const changes = new Set<string>();
+      for (const { path, label } of sources) {
+        const original = before.get(path);
+        const current = fileStamp(path);
+        if (current?.stamp !== original?.stamp) {
+          const action = !original ? "appeared" : !current ? "disappeared" : "changed";
+          changes.add(`${label} ${action}.`);
+        }
+      }
+      if (changes.size)
+        throw refuse(
+          [
+            "styal's data changed while it was copied.",
+            ...changes,
+            "Close any other copies of styal and tools using its data, then retry.",
+          ].join("\n"),
+        );
+    };
     log("Copying styal’s database.");
     await copyFileBytesPromise(dbPath, snapshot, { flags: "wx" });
     NodeFS.chmodSync(snapshot, 0o600);
@@ -614,7 +666,7 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
       await copyFileBytesPromise(walPath, `${snapshot}-wal`, { flags: "wx" });
       NodeFS.chmodSync(`${snapshot}-wal`, 0o600);
     }
-    if (!unchanged()) throw refuse(changed);
+    checkSources();
     step = "fold";
     {
       const db = new NodeSqlite.DatabaseSync(snapshot, { readOnly: !withWal });
@@ -719,8 +771,7 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
         missing.map(([, slot]) => `Missing protected value at ${slot.indexed}`),
       );
 
-    const userdataDir = NodePath.join(stageDir, "userdata");
-    NodeFS.mkdirSync(userdataDir, { mode: 0o700 });
+    const userdataDir = makeCopyDir("userdata");
     const skipped: string[] = [];
     for (const [stepName, source] of [
       ["attachments", carried[0]],
@@ -821,19 +872,41 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
     });
     // A writer that ignores styal's lock would have changed these while they were carried.
     step = "recheck";
-    if (!unchanged()) throw refuse(changed);
+    checkSources();
     log(`Carried attachments, provider folders, settings and ${slots.size} protected values.`);
     return { stageDir, userdataDir, protectedValues: slots.size };
   } catch (error) {
+    // Only this attempt's private copies, before first boot can open them or Undo can reuse them.
+    let incomplete = false;
+    for (const [dir, id] of copies) {
+      try {
+        if (directoryId(stageDir) === stageId && directoryId(dir) === id)
+          getPhysicalFileSystem().rmSync(dir, { recursive: true });
+        else incomplete = true;
+      } catch {
+        incomplete = true;
+      }
+    }
     const lines = isRefusal(error) ? error.report : [`Failed: ${describeError(error)}`];
+    const warning = "Could not remove all copies from this failed staging attempt.";
     try {
-      NodeFS.writeFileSync(
-        NodePath.join(stageDir, "move-report.txt"),
-        [`styal move-to-t3 --stage-only stopped at step: ${step}`, ...lines].join("\n") + "\n",
-        { flag: "wx", mode: 0o600 },
-      );
+      if (directoryId(stageDir) === stageId)
+        NodeFS.writeFileSync(
+          NodePath.join(stageDir, "move-report.txt"),
+          [
+            `styal move-to-t3 --stage-only stopped at step: ${step}`,
+            ...lines,
+            ...(incomplete ? [warning] : []),
+          ].join("\n") + "\n",
+          { flag: "wx", mode: 0o600 },
+        );
     } catch {
       // A full disk must not hide the error that stopped staging.
+    }
+    try {
+      if (incomplete) log(warning);
+    } catch {
+      // A closed log must not hide the error either.
     }
     throw error;
   }

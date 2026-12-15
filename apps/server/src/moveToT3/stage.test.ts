@@ -1635,6 +1635,12 @@ describe("stageMoveToT3", () => {
       const root = yield* tempRoot;
       const home = yield* makeHome(root.path);
       const settings = NodePath.join(home.userdata, "settings.json");
+      const earlier = NodePath.join(home.t3Home, ".styal-move", "earlier", "userdata");
+      NodeFS.mkdirSync(earlier, { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(earlier, "keep"), "previous attempt");
+      const providers = NodePath.join(home.userdata, "providers");
+      NodeFS.mkdirSync(providers);
+      NodeFS.symlinkSync(earlier, NodePath.join(providers, "shared"), "junction");
       // Progress is reported between steps, so a write here lands after the copy was compared.
       const log = (line: string) => {
         if (line.startsWith("Snapshot taken")) NodeFS.appendFileSync(settings, " ");
@@ -1645,6 +1651,70 @@ describe("stageMoveToT3", () => {
       expect(error.detail).toContain("changed while it was copied");
       const report = NodeFS.readFileSync(NodePath.join(stageDir(home), "move-report.txt"), "utf8");
       expect(report).toContain("stopped at step: recheck");
+      expect(error.detail).toContain("settings.json changed");
+      expect(report).toContain("settings.json changed");
+      expect(report).not.toContain("statev2.sqlite");
+      expect(NodeFS.existsSync(NodePath.join(stageDir(home), "snapshot"))).toBe(false);
+      expect(NodeFS.existsSync(NodePath.join(stageDir(home), "userdata"))).toBe(false);
+      expect(NodeFS.readFileSync(NodePath.join(earlier, "keep"), "utf8")).toBe("previous attempt");
+      expect(NodeFS.readFileSync(settings, "utf8")).toBe('{"projectSettingsFolded":true} ');
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("reports every changed source without exposing a linked database's path", () =>
+    Effect.gen(function* () {
+      const root = yield* tempRoot;
+      const home = yield* makeHome(root.path);
+      const target = NodePath.join(root.path, "private-canary.sqlite");
+      NodeFS.renameSync(home.dbPath, target);
+      NodeFS.symlinkSync(target, home.dbPath, "file");
+      NodeFS.writeFileSync(target + "-wal", "");
+      const log = (line: string) => {
+        if (!line.startsWith("Converted:")) return;
+        NodeFS.utimesSync(target, 1, 1);
+        NodeFS.unlinkSync(target + "-wal");
+        NodeFS.writeFileSync(home.dbPath + "-journal", "private-content");
+        NodeFS.unlinkSync(NodePath.join(home.userdata, "settings.json"));
+      };
+
+      const error = yield* refusal(stage(home, { log }));
+
+      const report = NodeFS.readFileSync(NodePath.join(stageDir(home), "move-report.txt"), "utf8");
+      for (const text of [error.detail, report]) {
+        expect(text).toContain("statev2.sqlite changed");
+        expect(text).toContain("write-ahead log beside the linked database disappeared");
+        expect(text).toContain("statev2.sqlite-journal appeared");
+        expect(text).toContain("settings.json disappeared");
+        expect(text).not.toContain(root.path);
+        expect(text).not.toContain("private-");
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("leaves a replaced copy alone without masking the staging refusal", () =>
+    Effect.gen(function* () {
+      const home = yield* makeHome((yield* tempRoot).path);
+      const snapshot = NodePath.join(stageDir(home), "snapshot");
+      const lines: string[] = [];
+      const log = (line: string) => {
+        lines.push(line);
+        if (line.startsWith("Could not remove all copies")) throw new Error("log closed");
+        if (!line.startsWith("Converted:")) return;
+        NodeFS.renameSync(snapshot, snapshot + "-moved");
+        NodeFS.mkdirSync(snapshot);
+        NodeFS.writeFileSync(NodePath.join(snapshot, "keep"), "another folder");
+        home.writeSettings({});
+      };
+
+      const error = yield* refusal(stage(home, { log }));
+
+      expect(error.detail).toContain("changed while it was copied");
+      expect(lines.join("\n")).toContain("Could not remove all copies");
+      expect(NodeFS.readFileSync(NodePath.join(snapshot, "keep"), "utf8")).toBe("another folder");
+      expect(NodeFS.existsSync(NodePath.join(stageDir(home), "userdata"))).toBe(false);
+      const report = NodeFS.readFileSync(NodePath.join(stageDir(home), "move-report.txt"), "utf8");
+      expect(report).toContain("Could not remove all copies");
+      expect(report).toContain("settings.json changed");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
@@ -1734,13 +1804,17 @@ describe("stageMoveToT3", () => {
       };
       home.writeSettings(written);
 
-      const error = yield* refusal(stage(home));
-      expect(error.report).toEqual(["settings.json $.defaultProjectScripts"]);
       const userdataDir = NodePath.join(stageDir(home), "userdata");
+      let staged: unknown;
+      const log = (line: string) => {
+        if (line.includes("Provider instance"))
+          staged = JSON.parse(
+            NodeFS.readFileSync(NodePath.join(userdataDir, "settings.json"), "utf8"),
+          );
+      };
 
-      const staged = JSON.parse(
-        NodeFS.readFileSync(NodePath.join(userdataDir, "settings.json"), "utf8"),
-      );
+      const error = yield* refusal(stage(home, { log }));
+      expect(error.report).toEqual(["settings.json $.defaultProjectScripts"]);
       expect(staged).toMatchObject({
         defaultRuntimeMode: written.defaultRuntimeMode,
         defaultProjectScripts: written.defaultProjectScripts,
@@ -1752,7 +1826,11 @@ describe("stageMoveToT3", () => {
 
   it.effect("refuses a new WAL between discovery and copying", () =>
     Effect.gen(function* () {
-      const home = yield* makeHome((yield* tempRoot).path);
+      const root = yield* tempRoot;
+      const home = yield* makeHome(root.path);
+      const target = NodePath.join(root.path, "relocated");
+      NodeFS.renameSync(home.userdata, target);
+      NodeFS.symlinkSync(target, home.userdata, "junction");
       const error = yield* refusal(
         stage(home, {
           log: (line) => {
@@ -1761,6 +1839,14 @@ describe("stageMoveToT3", () => {
         }),
       );
       expect(error.detail).toContain("changed while it was copied");
+      const report = NodeFS.readFileSync(NodePath.join(stageDir(home), "move-report.txt"), "utf8");
+      expect(report).toContain("stopped at step: snapshot");
+      for (const text of [error.detail, report]) {
+        expect(text.match(/statev2\.sqlite-wal appeared/g)).toHaveLength(1);
+        expect(text).not.toContain("linked database");
+      }
+      expect(NodeFS.readdirSync(stageDir(home))).toEqual(["move-report.txt"]);
+      expect(NodeFS.statSync(home.dbPath + "-wal").size).toBeGreaterThan(0);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
   it.effect("keeps committed rows that exist only in the WAL of a killed server", () =>
@@ -1786,15 +1872,18 @@ describe("stageMoveToT3", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("finds the WAL of a database reached through a file link", () =>
+  it.effect.each(["file", "directory"])("finds the WAL through a %s link", (kind) =>
     Effect.gen(function* () {
       const root = yield* tempRoot;
       const home = yield* makeHome(root.path);
-      const target = NodePath.join(root.path, "elsewhere.sqlite");
-      NodeFS.renameSync(home.dbPath, target);
-      NodeFS.symlinkSync(target, home.dbPath, "file");
+      const source = kind === "file" ? home.dbPath : home.userdata;
+      const target = NodePath.join(root.path, "relocated");
+      NodeFS.renameSync(source, target);
+      NodeFS.symlinkSync(target, source, kind === "file" ? "file" : "junction");
       killedWriter(home.dbPath, project("wal", "Only in the WAL"));
 
+      const linked = yield* refusal(stage(home, { historyToken: "include" }));
+      expect(linked.report).toEqual(["Cannot include T3 conversations with linked data."]);
       const { userdataDir } = yield* stage(home);
 
       expect(
@@ -1803,6 +1892,22 @@ describe("stageMoveToT3", () => {
           "SELECT title FROM projection_projects",
         ),
       ).toEqual([{ title: "Only in the WAL" }]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("refuses nonempty WALs beside both a database link and its target", () =>
+    Effect.gen(function* () {
+      const root = yield* tempRoot;
+      const home = yield* makeHome(root.path);
+      const target = NodePath.join(root.path, "elsewhere.sqlite");
+      NodeFS.renameSync(home.dbPath, target);
+      NodeFS.symlinkSync(target, home.dbPath, "file");
+      // Two distinct directory entries are ambiguous even when they share an inode.
+      NodeFS.writeFileSync(home.dbPath + "-wal", "wal");
+      NodeFS.linkSync(home.dbPath + "-wal", target + "-wal");
+      const error = yield* refusal(stage(home));
+      expect(error.detail).toContain("beside both its link and its target");
+      expect(NodeFS.existsSync(home.t3Home)).toBe(false);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 

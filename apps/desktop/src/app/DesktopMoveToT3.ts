@@ -119,7 +119,8 @@ export function farewellPages(profile: string, state: MoveState) {
       !NodeFS.existsSync(intro)
         ? intro
         : undefined,
-    history: state.kind === "offer" && !NodeFS.existsSync(history) ? history : undefined,
+    history:
+      state.kind === "offer" ? { marker: history, seen: NodeFS.existsSync(history) } : undefined,
   };
 }
 
@@ -175,7 +176,7 @@ export function startHistory(
     {
       ...options,
       env: tmp ? { ...options.env, TMPDIR: tmp, TEMP: tmp, TMP: tmp } : options.env,
-      timeout: comparison ? 0 : 3000,
+      timeout: comparison ? 0 : 30_000,
       killSignal: "SIGKILL",
     },
   );
@@ -368,6 +369,7 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
   .number{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
   dd [aria-hidden]{user-select:none;width:20px;text-align:center;border-radius:3px;background:linear-gradient(#384749 49%,#152327 49% 53%,#304144 53%)}
   small{display:block;margin-top:12px;color:light-dark(#546266,#b3c4c6)}
+  @media(max-width:560px){footer:has(button:nth-child(4)) button{padding-inline:8px}}
   @media(max-height:400px){body{padding:14px 18px}main,ol{line-height:1.35}button{padding:9px 12px}
     body:has(details[open]:not([hidden])) h1{margin:7px 0}details{margin-top:8px}}
   </style><header><svg aria-hidden="true" width="42" height="24" viewBox="0 0 42 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -409,6 +411,7 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
       // A read-only profile must still be able to move.
     }
   };
+  let reviewingStats = false;
   const render = async (
     title: string,
     detail: string,
@@ -421,6 +424,7 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
       document.querySelector("h1").textContent=title;
       const main=document.querySelector("main");
       main.textContent=detail;
+      document.querySelector("details").hidden=${reviewingStats}||!document.querySelector("pre").textContent;
       const section=document.querySelector("section");
       section.scrollTop=0;
       if(!step || step===1)document.querySelector("h1").focus();
@@ -465,7 +469,7 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
       window.choice=new Promise(resolve=>buttons.forEach(label=>{
         const button=document.createElement("button");
         button.textContent=label;
-        if(label==="Skip" && buttons.length===1)button.style.marginRight="auto";
+        if(label==="View stats" || (label==="Skip" && buttons.length===1))button.style.marginRight="auto";
         button.onclick=()=>resolve(label);
         footer.append(button);
       }));
@@ -510,16 +514,25 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
     );
     if (choice === "Maybe later") return start();
   }
-  if (ready && pages.history) {
+  const showHistory = Effect.fn("desktop.showMoveHistory")(function* (marker?: string) {
     const history = yield* Effect.promise((signal) =>
       readHistory(home, signal).catch(() => undefined),
     ).pipe(
       Effect.raceFirst(
-        show("A look back", "Counting your local history…", ["Skip"]).pipe(Effect.as(undefined)),
+        show("A look back", "Counting your local history…", ["Skip"]).pipe(
+          Effect.as("skip" as const),
+        ),
       ),
     );
-    if (!history) remember(pages.history);
-    else {
+    if (!history || history === "skip") {
+      if (marker) remember(marker);
+      else if (!history)
+        yield* show(
+          "Stats unavailable",
+          "There are no counts to show right now. You can try again or move without them.",
+          ["Back"],
+        );
+    } else {
       const detail =
         (preview ? "This preview" : "This profile") +
         " on this computer, including archives." +
@@ -533,17 +546,33 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
           render(
             "We’ve been busy together.",
             detail,
-            ["What changes", "Continue"],
+            ["What changes", marker ? "Continue" : "Back"],
             undefined,
             history,
-            pages.history,
+            marker,
           ),
         );
-        if (answer === "Continue") break;
+        if (answer !== "What changes") break;
         yield* show("What changes", changes, ["Back"]);
       }
     }
-  }
+  });
+  const stats = ready ? pages.history : undefined;
+  if (stats && !stats.seen) yield* showHistory(stats.marker);
+  const promptWithStats = Effect.fn("desktop.promptWithMoveStats")(function* (
+    title: string,
+    detail: string,
+    buttons: string[],
+  ) {
+    if (!stats || state.kind !== "offer") return yield* show(title, detail, buttons);
+    for (;;) {
+      const answer = yield* show(title, detail, ["View stats", ...buttons]);
+      if (answer !== "View stats") return answer;
+      reviewingStats = true;
+      yield* showHistory();
+      reviewingStats = false;
+    }
+  });
   if (state.kind === "other") {
     yield* show(
       "Move on the computer that holds your data",
@@ -626,7 +655,7 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
       const intro = preview
         ? `You’re moving preview data (${source}). Your regular styal history stays separate. ${target}`
         : `styal is ending. Move local projects and threads from ${source} to ${destination}.`;
-      const answer = yield* show(
+      const answer = yield* promptWithStats(
         "Move to T3 Code",
         setup
           ? `This preview has its own history. Your regular styal projects stay separate. There’s no preview project to move yet.\n\nOpen the preview and choose Add project → Local folder to add a test folder. You can start without an agent. Then reopen the preview or choose Help → ${moveMenuLabel}${alt}\n\n${target} Use a separate test account.`
@@ -735,9 +764,11 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
     state = moveLaunch(home);
     const canStart = state.kind !== "moved" && state.kind !== "recover";
     if (error) {
-      yield* show(undo ? "Couldn’t undo the move" : "Couldn’t move yet", display(error), [
-        canStart ? "Open styal" : "Back",
-      ]);
+      yield* promptWithStats(
+        undo ? "Couldn’t undo the move" : "Couldn’t move yet",
+        display(error),
+        [canStart ? "Open styal" : "Back"],
+      );
       if (canStart) return start();
     } else if (canStart) {
       yield* show(
