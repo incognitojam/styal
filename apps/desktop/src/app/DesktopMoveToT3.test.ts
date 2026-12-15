@@ -65,8 +65,11 @@ it.effect("gates Move by build and waits for older homes to upgrade", () =>
     const populated = farewellPages(baseDir, moveLaunch(preview));
     assert.isUndefined(populated.intro);
     assert.isDefined(populated.history);
-    yield* fs.writeFileString(populated.history!, "");
-    assert.isUndefined(farewellPages(baseDir, moveLaunch(preview)).history);
+    yield* fs.writeFileString(path.join(baseDir, "move-history-seen"), "");
+    const retry = farewellPages(baseDir, moveLaunch(preview));
+    assert.isDefined(retry.history, "stats remain available on request after the first visit");
+    assert.isTrue(retry.history!.seen);
+    assert.isFalse(populated.history!.seen);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
