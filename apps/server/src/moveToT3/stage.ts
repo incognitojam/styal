@@ -461,6 +461,7 @@ async function copyTree(
   from: string,
   to: string,
   input: StageInput,
+  refuseLinks: boolean,
   skipped: string[],
   onFile: () => void,
   relative = "",
@@ -470,14 +471,15 @@ async function copyTree(
     const source = NodePath.join(from, entry.name);
     const target = NodePath.join(to, entry.name);
     const name = relative ? `${relative}/${entry.name}` : entry.name;
-    if (entry.isDirectory()) await copyTree(source, target, input, skipped, onFile, name);
+    if (entry.isDirectory())
+      await copyTree(source, target, input, refuseLinks, skipped, onFile, name);
     else if (entry.isFile()) {
       await copyFileBytesPromise(source, target, { flags: "wx" });
       const { atime, mtime } = NodeFS.statSync(source);
       NodeFS.utimesSync(target, atime, mtime);
       onFile();
     } else if (entry.isSymbolicLink()) {
-      if (input.historyToken) throw linkedData(source);
+      if (refuseLinks) throw linkedData(source);
       const link = NodeFS.readlinkSync(source);
       // Windows needs the link's kind. A junction needs no privilege but only holds absolute targets.
       const directory = NodeFS.statSync(source, { throwIfNoEntry: false })?.isDirectory();
@@ -531,7 +533,7 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
   const sources = [dbPath, ...sidecars, settingsPath];
   const before = new Map(sources.map((file) => [file, fileStamp(file)]));
   if (input.historyToken) {
-    for (const file of [stateDir, linkedDb, settingsPath, providersDir, attachmentsDir, moveRoot]) {
+    for (const file of [stateDir, linkedDb, settingsPath, attachmentsDir, moveRoot]) {
       if (NodeFS.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink())
         throw linkedData(file);
     }
@@ -728,10 +730,19 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
       if (source) {
         log(`Copying ${stepName}.`);
         let copied = 0;
-        await copyTree(source, NodePath.join(userdataDir, stepName), input, skipped, () => {
-          copied++;
-          if (copied % 500 === 0) log(`Copying ${stepName} · ${copied} files copied.`);
-        });
+        // Including T3 conversations writes into the attachments copy; a link there could redirect it.
+        const refuseLinks = Boolean(input.historyToken) && stepName === "attachments";
+        await copyTree(
+          source,
+          NodePath.join(userdataDir, stepName),
+          input,
+          refuseLinks,
+          skipped,
+          () => {
+            copied++;
+            if (copied % 500 === 0) log(`Copying ${stepName} · ${copied} files copied.`);
+          },
+        );
       }
     }
     for (const name of skipped) log(`  Skipped ${name}: not a file, folder or link.`);
