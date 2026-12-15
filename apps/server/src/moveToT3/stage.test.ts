@@ -1635,6 +1635,12 @@ describe("stageMoveToT3", () => {
       const root = yield* tempRoot;
       const home = yield* makeHome(root.path);
       const settings = NodePath.join(home.userdata, "settings.json");
+      const earlier = NodePath.join(home.t3Home, ".styal-move", "earlier", "userdata");
+      NodeFS.mkdirSync(earlier, { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(earlier, "keep"), "previous attempt");
+      const providers = NodePath.join(home.userdata, "providers");
+      NodeFS.mkdirSync(providers);
+      NodeFS.symlinkSync(earlier, NodePath.join(providers, "shared"), "junction");
       // Progress is reported between steps, so a write here lands after the copy was compared.
       const log = (line: string) => {
         if (line.startsWith("Snapshot taken")) NodeFS.appendFileSync(settings, " ");
@@ -1645,6 +1651,34 @@ describe("stageMoveToT3", () => {
       expect(error.detail).toContain("changed while it was copied");
       const report = NodeFS.readFileSync(NodePath.join(stageDir(home), "move-report.txt"), "utf8");
       expect(report).toContain("stopped at step: recheck");
+      expect(NodeFS.existsSync(NodePath.join(stageDir(home), "snapshot"))).toBe(false);
+      expect(NodeFS.existsSync(NodePath.join(stageDir(home), "userdata"))).toBe(false);
+      expect(NodeFS.readFileSync(NodePath.join(earlier, "keep"), "utf8")).toBe("previous attempt");
+      expect(NodeFS.readFileSync(settings, "utf8")).toBe('{"projectSettingsFolded":true} ');
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("leaves a replaced copy alone without masking the staging refusal", () =>
+    Effect.gen(function* () {
+      const home = yield* makeHome((yield* tempRoot).path);
+      const snapshot = NodePath.join(stageDir(home), "snapshot");
+      const lines: string[] = [];
+      const log = (line: string) => {
+        lines.push(line);
+        if (!line.startsWith("Converted:")) return;
+        NodeFS.renameSync(snapshot, snapshot + "-moved");
+        NodeFS.mkdirSync(snapshot);
+        NodeFS.writeFileSync(NodePath.join(snapshot, "keep"), "another folder");
+        home.writeSettings({});
+      };
+
+      const error = yield* refusal(stage(home, { log }));
+
+      expect(error.detail).toContain("changed while it was copied");
+      expect(lines.join("\n")).toContain("Could not remove all copies");
+      expect(NodeFS.readFileSync(NodePath.join(snapshot, "keep"), "utf8")).toBe("another folder");
+      expect(NodeFS.existsSync(NodePath.join(stageDir(home), "userdata"))).toBe(false);
+      expect(NodeFS.existsSync(NodePath.join(stageDir(home), "move-report.txt"))).toBe(true);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
@@ -1734,13 +1768,17 @@ describe("stageMoveToT3", () => {
       };
       home.writeSettings(written);
 
-      const error = yield* refusal(stage(home));
-      expect(error.report).toEqual(["settings.json $.defaultProjectScripts"]);
       const userdataDir = NodePath.join(stageDir(home), "userdata");
+      let staged: unknown;
+      const log = (line: string) => {
+        if (line.includes("Provider instance"))
+          staged = JSON.parse(
+            NodeFS.readFileSync(NodePath.join(userdataDir, "settings.json"), "utf8"),
+          );
+      };
 
-      const staged = JSON.parse(
-        NodeFS.readFileSync(NodePath.join(userdataDir, "settings.json"), "utf8"),
-      );
+      const error = yield* refusal(stage(home, { log }));
+      expect(error.report).toEqual(["settings.json $.defaultProjectScripts"]);
       expect(staged).toMatchObject({
         defaultRuntimeMode: written.defaultRuntimeMode,
         defaultProjectScripts: written.defaultProjectScripts,
@@ -1761,6 +1799,8 @@ describe("stageMoveToT3", () => {
         }),
       );
       expect(error.detail).toContain("changed while it was copied");
+      expect(NodeFS.readdirSync(stageDir(home))).toEqual(["move-report.txt"]);
+      expect(NodeFS.statSync(home.dbPath + "-wal").size).toBeGreaterThan(0);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
   it.effect("keeps committed rows that exist only in the WAL of a killed server", () =>

@@ -7,6 +7,7 @@ import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
 import { isSecretReference } from "@t3tools/contracts";
+import { getPhysicalFileSystem } from "@t3tools/shared/physicalFileSystemNode";
 import * as Schema from "effect/Schema";
 
 import { copyFileBytesPromise } from "../fileCopy.ts";
@@ -508,10 +509,13 @@ const describeError = (error: unknown) => {
   return code ? `${error.name} ${code}` : error.name;
 };
 
-/**
- * Stages a stock T3 Code home from a stopped styal home. Writes only inside a new
- * `<t3Home>/.styal-move/<timestamp>` folder and leaves it there, converted or not.
- */
+const directoryId = (path: string) => {
+  const info = NodeFS.lstatSync(path, { bigint: true });
+  if (!info.isDirectory()) throw refuse("The staging folder changed during the move.");
+  return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
+};
+
+/** Stages a stock T3 Code home from a stopped styal home in a new folder per attempt. */
 export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
   const { log } = input;
   const stateDir = NodePath.join(input.styalHome, "userdata");
@@ -591,13 +595,20 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
 
   NodeFS.mkdirSync(moveRoot, { recursive: true, mode: 0o700 });
   NodeFS.mkdirSync(stageDir, { mode: 0o700 });
+  const stageId = directoryId(stageDir);
+  const copies = new Map<string, string>();
+  const makeCopyDir = (name: string) => {
+    const dir = NodePath.join(stageDir, name);
+    NodeFS.mkdirSync(dir, { mode: 0o700 });
+    copies.set(dir, directoryId(dir));
+    return dir;
+  };
   log(`Staging in ${stageDir}`);
   let step = "snapshot";
   try {
     // The main file and its WAL, unchanged throughout the copy and until staging ends.
-    const snapshotDir = NodePath.join(stageDir, "snapshot");
+    const snapshotDir = makeCopyDir("snapshot");
     const snapshot = NodePath.join(snapshotDir, "statev2.sqlite");
-    NodeFS.mkdirSync(snapshotDir, { mode: 0o700 });
 
     // A journal that appeared after the first check and stayed would stamp the same both times.
     const unchanged = () =>
@@ -719,8 +730,7 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
         missing.map(([, slot]) => `Missing protected value at ${slot.indexed}`),
       );
 
-    const userdataDir = NodePath.join(stageDir, "userdata");
-    NodeFS.mkdirSync(userdataDir, { mode: 0o700 });
+    const userdataDir = makeCopyDir("userdata");
     const skipped: string[] = [];
     for (const [stepName, source] of [
       ["attachments", carried[0]],
@@ -825,13 +835,26 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
     log(`Carried attachments, provider folders, settings and ${slots.size} protected values.`);
     return { stageDir, userdataDir, protectedValues: slots.size };
   } catch (error) {
+    // Only this attempt's private copies, before first boot can open them or Undo can reuse them.
+    let incomplete = false;
+    for (const [dir, id] of copies) {
+      try {
+        if (directoryId(stageDir) === stageId && directoryId(dir) === id)
+          getPhysicalFileSystem().rmSync(dir, { recursive: true });
+        else incomplete = true;
+      } catch {
+        incomplete = true;
+      }
+    }
     const lines = isRefusal(error) ? error.report : [`Failed: ${describeError(error)}`];
     try {
-      NodeFS.writeFileSync(
-        NodePath.join(stageDir, "move-report.txt"),
-        [`styal move-to-t3 --stage-only stopped at step: ${step}`, ...lines].join("\n") + "\n",
-        { flag: "wx", mode: 0o600 },
-      );
+      if (incomplete) log("Could not remove all copies from this failed staging attempt.");
+      if (directoryId(stageDir) === stageId)
+        NodeFS.writeFileSync(
+          NodePath.join(stageDir, "move-report.txt"),
+          [`styal move-to-t3 --stage-only stopped at step: ${step}`, ...lines].join("\n") + "\n",
+          { flag: "wx", mode: 0o600 },
+        );
     } catch {
       // A full disk must not hide the error that stopped staging.
     }
