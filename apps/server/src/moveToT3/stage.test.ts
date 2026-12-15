@@ -1651,10 +1651,43 @@ describe("stageMoveToT3", () => {
       expect(error.detail).toContain("changed while it was copied");
       const report = NodeFS.readFileSync(NodePath.join(stageDir(home), "move-report.txt"), "utf8");
       expect(report).toContain("stopped at step: recheck");
+      expect(error.detail).toContain("settings.json changed");
+      expect(report).toContain("settings.json changed");
+      expect(report).not.toContain("statev2.sqlite");
       expect(NodeFS.existsSync(NodePath.join(stageDir(home), "snapshot"))).toBe(false);
       expect(NodeFS.existsSync(NodePath.join(stageDir(home), "userdata"))).toBe(false);
       expect(NodeFS.readFileSync(NodePath.join(earlier, "keep"), "utf8")).toBe("previous attempt");
       expect(NodeFS.readFileSync(settings, "utf8")).toBe('{"projectSettingsFolded":true} ');
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("reports every changed source without exposing a linked database's path", () =>
+    Effect.gen(function* () {
+      const root = yield* tempRoot;
+      const home = yield* makeHome(root.path);
+      const target = NodePath.join(root.path, "private-canary.sqlite");
+      NodeFS.renameSync(home.dbPath, target);
+      NodeFS.symlinkSync(target, home.dbPath, "file");
+      NodeFS.writeFileSync(target + "-wal", "");
+      const log = (line: string) => {
+        if (!line.startsWith("Converted:")) return;
+        NodeFS.utimesSync(target, 1, 1);
+        NodeFS.unlinkSync(target + "-wal");
+        NodeFS.writeFileSync(home.dbPath + "-journal", "private-content");
+        NodeFS.unlinkSync(NodePath.join(home.userdata, "settings.json"));
+      };
+
+      const error = yield* refusal(stage(home, { log }));
+
+      const report = NodeFS.readFileSync(NodePath.join(stageDir(home), "move-report.txt"), "utf8");
+      for (const text of [error.detail, report]) {
+        expect(text).toContain("statev2.sqlite changed");
+        expect(text).toContain("write-ahead log beside the linked database disappeared");
+        expect(text).toContain("statev2.sqlite-journal appeared");
+        expect(text).toContain("settings.json disappeared");
+        expect(text).not.toContain(root.path);
+        expect(text).not.toContain("private-");
+      }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
@@ -1665,6 +1698,7 @@ describe("stageMoveToT3", () => {
       const lines: string[] = [];
       const log = (line: string) => {
         lines.push(line);
+        if (line.startsWith("Could not remove all copies")) throw new Error("log closed");
         if (!line.startsWith("Converted:")) return;
         NodeFS.renameSync(snapshot, snapshot + "-moved");
         NodeFS.mkdirSync(snapshot);
@@ -1678,7 +1712,9 @@ describe("stageMoveToT3", () => {
       expect(lines.join("\n")).toContain("Could not remove all copies");
       expect(NodeFS.readFileSync(NodePath.join(snapshot, "keep"), "utf8")).toBe("another folder");
       expect(NodeFS.existsSync(NodePath.join(stageDir(home), "userdata"))).toBe(false);
-      expect(NodeFS.existsSync(NodePath.join(stageDir(home), "move-report.txt"))).toBe(true);
+      const report = NodeFS.readFileSync(NodePath.join(stageDir(home), "move-report.txt"), "utf8");
+      expect(report).toContain("Could not remove all copies");
+      expect(report).toContain("settings.json changed");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
@@ -1799,6 +1835,10 @@ describe("stageMoveToT3", () => {
         }),
       );
       expect(error.detail).toContain("changed while it was copied");
+      expect(error.detail).toContain("statev2.sqlite-wal appeared");
+      const report = NodeFS.readFileSync(NodePath.join(stageDir(home), "move-report.txt"), "utf8");
+      expect(report).toContain("stopped at step: snapshot");
+      expect(report).toContain("statev2.sqlite-wal appeared");
       expect(NodeFS.readdirSync(stageDir(home))).toEqual(["move-report.txt"]);
       expect(NodeFS.statSync(home.dbPath + "-wal").size).toBeGreaterThan(0);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),

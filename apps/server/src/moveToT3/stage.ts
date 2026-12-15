@@ -533,9 +533,26 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
   // Windows they stay beside the name it opened. Look beside both.
   const dbPath = NodeFS.realpathSync.native(linkedDb);
   const names = [...new Set([dbPath, linkedDb])];
-  const sidecars = names.flatMap((name) => [`${name}-wal`, `${name}-journal`]);
-  const sources = [dbPath, ...sidecars, settingsPath];
-  const before = new Map(sources.map((file) => [file, fileStamp(file)]));
+  const sidecars = names.flatMap((name) => [
+    {
+      path: `${name}-wal`,
+      label:
+        name === linkedDb ? "statev2.sqlite-wal" : "The write-ahead log beside the linked database",
+    },
+    {
+      path: `${name}-journal`,
+      label:
+        name === linkedDb
+          ? "statev2.sqlite-journal"
+          : "The rollback journal beside the linked database",
+    },
+  ]);
+  const sources = [
+    { path: dbPath, label: "statev2.sqlite" },
+    ...sidecars,
+    { path: settingsPath, label: "settings.json" },
+  ];
+  const before = new Map(sources.map(({ path }) => [path, fileStamp(path)]));
   if (input.historyToken) {
     for (const file of [stateDir, linkedDb, settingsPath, attachmentsDir, moveRoot]) {
       if (NodeFS.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink())
@@ -543,10 +560,12 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
     }
   }
   if (
-    sidecars.some((path) => NodeFS.lstatSync(path, { throwIfNoEntry: false })?.isFile() === false)
+    sidecars.some(
+      ({ path }) => NodeFS.lstatSync(path, { throwIfNoEntry: false })?.isFile() === false,
+    )
   )
     throw refuse("A file beside styal's database is not a regular file.");
-  if (names.some((name) => NodeFS.existsSync(`${name}-journal`)))
+  if (names.some((name) => before.get(`${name}-journal`) || NodeFS.existsSync(`${name}-journal`)))
     throw refuse(
       "styal's database has an unfinished rollback journal. Start styal once and quit it, then retry.",
     );
@@ -610,12 +629,25 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
     const snapshotDir = makeCopyDir("snapshot");
     const snapshot = NodePath.join(snapshotDir, "statev2.sqlite");
 
-    // A journal that appeared after the first check and stayed would stamp the same both times.
-    const unchanged = () =>
-      sources.every((file) => fileStamp(file)?.stamp === before.get(file)?.stamp) &&
-      !names.some((name) => NodeFS.existsSync(`${name}-journal`));
-    const changed =
-      "styal's data changed while it was copied. Quit styal, including its background service, then retry.";
+    const checkSources = () => {
+      const changes: string[] = [];
+      for (const { path, label } of sources) {
+        const original = before.get(path);
+        const current = fileStamp(path);
+        if (current?.stamp !== original?.stamp) {
+          const action = !original ? "appeared" : !current ? "disappeared" : "changed";
+          changes.push(`${label} ${action}.`);
+        }
+      }
+      if (changes.length)
+        throw refuse(
+          [
+            "styal's data changed while it was copied.",
+            ...changes,
+            "Close any other copies of styal and tools using its data, then retry.",
+          ].join("\n"),
+        );
+    };
     log("Copying styal’s database.");
     await copyFileBytesPromise(dbPath, snapshot, { flags: "wx" });
     NodeFS.chmodSync(snapshot, 0o600);
@@ -625,7 +657,7 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
       await copyFileBytesPromise(walPath, `${snapshot}-wal`, { flags: "wx" });
       NodeFS.chmodSync(`${snapshot}-wal`, 0o600);
     }
-    if (!unchanged()) throw refuse(changed);
+    checkSources();
     step = "fold";
     {
       const db = new NodeSqlite.DatabaseSync(snapshot, { readOnly: !withWal });
@@ -831,7 +863,7 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
     });
     // A writer that ignores styal's lock would have changed these while they were carried.
     step = "recheck";
-    if (!unchanged()) throw refuse(changed);
+    checkSources();
     log(`Carried attachments, provider folders, settings and ${slots.size} protected values.`);
     return { stageDir, userdataDir, protectedValues: slots.size };
   } catch (error) {
@@ -847,16 +879,25 @@ export async function stageMoveToT3(input: StageInput): Promise<StageResult> {
       }
     }
     const lines = isRefusal(error) ? error.report : [`Failed: ${describeError(error)}`];
+    const warning = "Could not remove all copies from this failed staging attempt.";
     try {
-      if (incomplete) log("Could not remove all copies from this failed staging attempt.");
       if (directoryId(stageDir) === stageId)
         NodeFS.writeFileSync(
           NodePath.join(stageDir, "move-report.txt"),
-          [`styal move-to-t3 --stage-only stopped at step: ${step}`, ...lines].join("\n") + "\n",
+          [
+            `styal move-to-t3 --stage-only stopped at step: ${step}`,
+            ...lines,
+            ...(incomplete ? [warning] : []),
+          ].join("\n") + "\n",
           { flag: "wx", mode: 0o600 },
         );
     } catch {
       // A full disk must not hide the error that stopped staging.
+    }
+    try {
+      if (incomplete) log(warning);
+    } catch {
+      // A closed log must not hide the error either.
     }
     throw error;
   }
