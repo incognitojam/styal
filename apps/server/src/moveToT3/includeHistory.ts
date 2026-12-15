@@ -42,7 +42,7 @@ export function historyRefusal(cause?: unknown) {
       : "incomplete or unsupported history",
   );
 }
-export function refusalFor(reason: string) {
+function refusalFor(reason: string) {
   return new MoveToT3Refusal({
     detail:
       "Couldn’t safely include all selected T3 conversations (" +

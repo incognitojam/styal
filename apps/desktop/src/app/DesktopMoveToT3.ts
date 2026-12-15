@@ -239,6 +239,7 @@ async function runMover(
   undo: boolean,
   consent: boolean,
   historyToken: string,
+  log: (line: string) => void,
   progress: (step: number) => void,
 ) {
   const undoLines: string[] = [];
@@ -261,24 +262,29 @@ async function runMover(
       stderr += chunk;
     });
     NodeReadline.createInterface({ input: child.stdout }).on("line", (line) => {
+      log(line);
       if (undo) undoLines.push(line);
       if (line.startsWith("Downloading the T3 Code")) progress(-1);
       if (line.startsWith("Staging in ")) progress(0);
-      if (line.startsWith("Snapshot taken")) progress(1);
+      if (line === "Converting projects and threads.") progress(1);
       if (line.startsWith("Converted:")) progress(2);
       if (line.startsWith("Carried attachments")) progress(3);
       if (line.startsWith("Checking the upgraded copy")) progress(4);
     });
-    child.once("error", (cause) => resolve(cause.message));
-    child.once("close", (code) =>
+    child.once("error", (cause) => {
+      log(cause.message);
+      resolve(cause.message);
+    });
+    child.once("close", (code, signal) => {
+      const detail = stderr.trim();
+      if (detail) log(detail);
+      if (code === 0) return resolve("");
+      if (detail && !/^\s+at /m.test(detail)) return resolve(detail);
+      log(signal ? `Mover stopped by ${signal}.` : `Mover exited with code ${code}.`);
       resolve(
-        code === 0
-          ? ""
-          : stderr.trim() && !/^\s+at /m.test(stderr)
-            ? stderr.trim()
-            : "The mover stopped unexpectedly. Keep both data folders and restart styal to check the move.",
-      ),
-    );
+        "The mover stopped unexpectedly. Keep both data folders and restart styal to check the move.",
+      );
+    });
   });
   return { error, undoLines };
 }
@@ -293,7 +299,7 @@ export const offerMove = Effect.fn("desktop.offerMove")(function* (
   const win = yield* windows.create(
     {
       width: 600,
-      height: 448,
+      height: 520,
       minWidth: 490,
       minHeight: 380,
       show: false,
@@ -316,10 +322,8 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
   win: Electron.BrowserWindow,
   state: MoveState,
 ) {
-  const display = (path: string) =>
-    path.startsWith(NodePath.join(home.homeDirectory, "/"))
-      ? "~" + path.slice(home.homeDirectory.length)
-      : path;
+  const display = (text: string) =>
+    text.replaceAll(home.homeDirectory + NodePath.sep, "~" + NodePath.sep);
   const quit = () => Electron.app.quit();
   win.once("closed", quit);
   const desktop = yield* DesktopState;
@@ -340,7 +344,16 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
   footer{display:flex;flex-wrap:wrap;flex-shrink:0;gap:10px;justify-content:end;margin-top:auto;padding-top:16px}
   button{font:500 14px system-ui;border:1px solid #8886;border-radius:8px;background:transparent;padding:9px 16px;cursor:pointer}
   button:hover{background:#8882}button:last-child{background:CanvasText;color:Canvas}button:last-child:hover{opacity:.85}
-  ol{list-style:none;padding:0;margin:14px 0 0;line-height:1.7;color:light-dark(#666,#aaa)}li.active{font-weight:650;color:CanvasText}
+  ol{list-style:none;padding:0;margin:12px 0 0;color:light-dark(#666,#aaa)}li.active{font-weight:650;color:CanvasText}
+  footer:empty{display:none}
+  details{margin-top:14px;flex:none}
+  details[open]:not([hidden]){display:flex;flex-direction:column;flex:1 0 90px;min-height:0}
+  details::details-content{flex:1;min-height:0}
+  summary{font-size:13px;font-weight:600;cursor:pointer;width:fit-content}
+  summary::marker{color:light-dark(#206b74,#81d6cf)}
+  pre{box-sizing:border-box;margin:6px 0 0;height:calc(100% - 6px);overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;
+    border:1px solid #8884;border-radius:8px;padding:8px 12px;font:12px/1.5 ui-monospace,monospace;
+    color:light-dark(#354447,#c4d3d4);background:light-dark(#f5f7f7,#1a2021)}
   svg{color:light-dark(#206b74,#81d6cf)}
   h1{font-size:26px;line-height:1.2;letter-spacing:-.7px;margin:15px 0}
   h1:focus{outline:none}
@@ -355,13 +368,40 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
   .number{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
   dd [aria-hidden]{user-select:none;width:20px;text-align:center;border-radius:3px;background:linear-gradient(#384749 49%,#152327 49% 53%,#304144 53%)}
   small{display:block;margin-top:12px;color:light-dark(#546266,#b3c4c6)}
-  @media(max-height:400px){body{padding:14px 18px}main{line-height:1.35}button{padding:9px 12px}}
+  @media(max-height:400px){body{padding:14px 18px}main,ol{line-height:1.35}button{padding:9px 12px}
+    body:has(details[open]:not([hidden])) h1{margin:7px 0}details{margin-top:8px}}
   </style><header><svg aria-hidden="true" width="42" height="24" viewBox="0 0 42 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-  <path d="M3 3h15v3H3zM3 18h15v3H3zM5 6v12m11-12v12M5 11l11-4M5 15l11-4M8 18l8-3c8-2 8 8 15 4s-1-10-2-4 7 4 11 0"/></svg>styal → T3 Code${home.installVariant === "preview" ? " · Preview" : ""}</header><h1 tabindex="-1"></h1><section><main aria-live="polite" aria-atomic="true"></main><ol hidden aria-live="polite"></ol></section><footer></footer>`;
+  <path d="M3 3h15v3H3zM3 18h15v3H3zM5 6v12m11-12v12M5 11l11-4M5 15l11-4M8 18l8-3c8-2 8 8 15 4s-1-10-2-4 7 4 11 0"/></svg>styal → T3 Code${home.installVariant === "preview" ? " · Preview" : ""}</header><h1 tabindex="-1"></h1><section><main aria-live="polite" aria-atomic="true"></main><ol hidden aria-live="polite"></ol></section>
+  <details hidden open><summary>Move log</summary><pre role="log" aria-live="off" aria-label="Move log" tabindex="0"></pre></details><footer></footer>`;
   yield* Effect.promise(() =>
     win.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(html)),
   );
   win.show();
+  yield* Effect.promise(() =>
+    win.webContents.executeJavaScript(`(()=>{
+      const details=document.querySelector("details");
+      const output=document.querySelector("pre");
+      const reveal=()=>{output.scrollTop=output.scrollHeight};
+      new ResizeObserver(reveal).observe(output);
+      window.appendLog=text=>{
+        details.hidden=false;
+        const follow=output.scrollHeight-output.clientHeight-output.scrollTop<2;
+        output.append(text);
+        if(follow)reveal();
+      };
+    })()`),
+  );
+  let pending = "";
+  const log = (line: string) => {
+    if (!pending)
+      queueMicrotask(() => {
+        void win.webContents.executeJavaScript(
+          `window.appendLog(${JSON.stringify(display(pending))})`,
+        );
+        pending = "";
+      });
+    pending += line + "\n";
+  };
   const remember = (path: string) => {
     try {
       NodeFS.writeFileSync(path, "", { flag: "wx" });
@@ -664,7 +704,8 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
         "Keep styal open. This can take several minutes.",
         [],
       );
-      return runMover(home, undo, consent, historyToken, (index) => {
+      log(undo ? "Restoring app data folders." : "Preparing the move.");
+      return runMover(home, undo, consent, historyToken, log, (index) => {
         if (index === -1) {
           void render(
             "Downloading the T3 Code engine",
@@ -694,7 +735,7 @@ const presentMove = Effect.fn("desktop.presentMove")(function* (
     state = moveLaunch(home);
     const canStart = state.kind !== "moved" && state.kind !== "recover";
     if (error) {
-      yield* show(undo ? "Couldn’t undo the move" : "Couldn’t move yet", error, [
+      yield* show(undo ? "Couldn’t undo the move" : "Couldn’t move yet", display(error), [
         canStart ? "Open styal" : "Back",
       ]);
       if (canStart) return start();
